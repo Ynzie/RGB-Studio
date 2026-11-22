@@ -3,7 +3,7 @@ const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, powerMonit
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const launcher = require('./launcher');
 app.setAppUserModelId('com.anthony.rgbstudio');
 // Vendored + patched openrgb-sdk (see src/vendor/openrgb-sdk/device.js): the
@@ -16,6 +16,7 @@ const SDK_SETTINGS = { forceProtocolVersion: 4 };
 const { renderEffect, listEffects, packRgbw, rgbwSlots } = require('./effects');
 const lcd = require('./lcd');
 const monsgeek = require('./monsgeek');
+const updater = require('./updater');
 const hwdetect = require('./hwdetect');
 const peripherals = require('./peripherals');
 
@@ -319,6 +320,28 @@ ipcMain.handle('periph:saveMouse', (_e, id, cfg) =>
 ipcMain.handle('periph:restoreMouse', (_e, id) =>
   periphCall(() => peripherals.restoreMouse(id, periphBackups())));
 
+// ---------- Updates from GitHub Releases (updater.js) ----------
+ipcMain.handle('update:status', () => updater.getStatus());
+ipcMain.handle('update:check', () => updater.check(true));
+ipcMain.handle('update:install', () => updater.install());
+function startUpdater() {
+  const ok = updater.init({
+    pkg: require('../package.json'),
+    version: app.getVersion(),
+    dir: path.join(app.getPath('userData'), 'updates'),
+    log: applog,
+    onStatus: (s) => {
+      if (win && !win.isDestroyed()) win.webContents.send('update-status', s);
+      buildTrayMenu();
+    },
+    quit: () => { app.isQuitting = true; app.quit(); },
+  });
+  if (!ok) return;
+  const auto = () => { if (getSettings().autoUpdateCheck !== false) updater.check(false); };
+  setTimeout(auto, 45 * 1000);                 // shortly after start (boot is busy enough)
+  setInterval(auto, 6 * 60 * 60 * 1000);       // then every 6 hours
+}
+
 // MonsGeek keyboard settings go through the keyboard's own driver process
 // (it already holds the keyboard for lighting).
 ipcMain.handle('periph:kbScan', () => monsgeek.request('kb_scan', { backupDir: periphBackups() }));
@@ -337,7 +360,9 @@ function accelFor(hk) {
   return [...mods, 'F' + (13 + hk.key - 0x68)].join('+');
 }
 function runAction(act) {
-  if (!act || !act.target) return;
+  if (!act || typeof act.target !== 'string' || !act.target) return;
+  // A path or a web address only - nothing that explorer.exe would read as a switch.
+  if (act.target.startsWith('/') || act.target.startsWith('-')) return;
   try {
     const child = spawn('explorer.exe', [act.target], { detached: true, stdio: 'ignore' });
     child.on('error', (e) => applog(`action "${act.name}" failed: ${e.message}`));
@@ -356,7 +381,14 @@ function registerActions() {
     } catch (e) { applog(`hotkey ${acc}: ${e.message}`); }
   }
 }
-ipcMain.handle('periph:runAction', (_e, act) => { runAction(act); return { ok: true }; });
+// Only actions the user saved can run - the page passes an id, never a path.
+ipcMain.handle('periph:runAction', (_e, act) => {
+  const id = act && act.id;
+  const saved = (getSettings().periphActions || []).find((a) => a && a.id === id);
+  if (!saved) return { ok: false, error: 'unknown action' };
+  runAction(saved);
+  return { ok: true };
+});
 ipcMain.handle('periph:pickApp', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Choose an app, game or shortcut',
@@ -439,6 +471,7 @@ ipcMain.handle('settings:set', (_e, partial) => {
   // Settings that need an action, not just a stored value:
   if ('autoStart' in partial && partial.autoStart !== prev.autoStart) { syncTask(); buildTrayMenu(); }
   if ('periphActions' in partial) registerActions();
+  if (partial.autoUpdateCheck === true && prev.autoUpdateCheck === false) updater.check(false);
   if ('krakenRingMode' in partial && partial.krakenRingMode !== prev.krakenRingMode) {
     delete lastSent[KRAKEN_RING_ID];
     ringReinit = true;
@@ -634,9 +667,16 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+      spellcheck: false,
     },
   });
   win.setMenuBarVisibility(false);
+  // The UI is one local page: it never navigates away or opens windows.
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   // Behave like a background tray app: minimizing or closing hides to the tray
@@ -654,6 +694,7 @@ function buildTrayMenu() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open RGB Studio', click: showWindow },
+    ...(updater.getLatest() ? [{ label: `Install update v${updater.getLatest().version}`, click: () => updater.install() }] : []),
     { type: 'separator' },
     {
       label: 'Start with Windows',
@@ -747,6 +788,24 @@ function findOpenRGBExe() {
   return candidates.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
 }
 
+// OpenRGB's SDK server (port 6742) is only meant for RGB Studio on this PC.
+// Block inbound network traffic to OpenRGB.exe so nothing else on the
+// network can drive it; Windows Firewall never filters localhost, so
+// RGB Studio's own connection is unaffected.
+function keepOpenRGBLocal(exe) {
+  if (process.platform !== 'win32') return;
+  const name = 'RGBStudio-OpenRGB-LocalOnly';
+  const opts = { windowsHide: true, encoding: 'utf8', timeout: 15000 };
+  try {
+    const show = spawnSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + name, 'verbose'], opts);
+    if (show.status === 0 && (show.stdout || '').toLowerCase().includes(exe.toLowerCase())) return;
+    spawnSync('netsh', ['advfirewall', 'firewall', 'delete', 'rule', 'name=' + name], opts);
+    const r = spawnSync('netsh', ['advfirewall', 'firewall', 'add', 'rule', 'name=' + name, 'dir=in', 'action=block',
+      'program=' + exe, 'enable=yes', 'profile=any'], opts);
+    applog('firewall: OpenRGB SDK kept local (' + (r.status === 0 ? 'ok' : 'failed: ' + ((r.stdout || '') + (r.stderr || '')).trim()) + ')');
+  } catch (e) { applog('firewall rule failed: ' + e.message); }
+}
+
 // Start OpenRGB as a hidden background server if nothing is listening yet.
 let lastSpawn = 0;
 // Turn one OpenRGB device detector on/off in its config (read at startup).
@@ -797,6 +856,7 @@ async function ensureOpenRGB(host, port) {
   await hwReady;
   if (hw.kraken) setOpenRGBDetector(cfgDir, 'NZXT Kraken 2024 ELITE Series RGB', false);
   applog('starting OpenRGB: ' + exe);
+  keepOpenRGBLocal(exe);
   let exitInfo = null;
   // windowsHide: never borrow a console window (OpenRGB 1.1 prints its log to
   // whatever console it inherits, e.g. the build window).
@@ -1475,7 +1535,10 @@ function readProfiles() {
 
 ipcMain.handle('profiles:load', () => readProfiles());
 
+const badProfileName = (n) => typeof n !== 'string' || !n.trim() || n.length > 60
+  || ['__proto__', 'constructor', 'prototype'].includes(n);
 ipcMain.handle('profiles:save', (_e, name) => {
+  if (badProfileName(name)) return { ok: false, error: 'Pick a different profile name' };
   const all = readProfiles();
   const byKey = {};
   for (const d of devices) {
@@ -1492,7 +1555,8 @@ ipcMain.handle('profiles:save', (_e, name) => {
 
 ipcMain.handle('profiles:apply', (_e, name) => {
   try {
-    const p = readProfiles()[name];
+    if (badProfileName(name)) return { ok: false, error: 'Profile not found' };
+    const p = Object.prototype.hasOwnProperty.call(readProfiles(), name) ? readProfiles()[name] : null;
     if (!p) return { ok: false, error: 'Profile not found' };
     if (p.version === 2 && p.byKey) {
       for (const d of devices) {
@@ -1551,7 +1615,11 @@ ipcMain.handle('giphy:download', async (_e, url, id) => {
     if (!fs.existsSync(dest)) {
       const res = await fetch(url);
       if (!res.ok) return { ok: false, error: 'Download failed: HTTP ' + res.status };
-      fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+      const len = +res.headers.get('content-length') || 0;
+      if (len > 60 * 1024 * 1024) return { ok: false, error: 'That GIF is too big (over 60 MB)' };
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 60 * 1024 * 1024) return { ok: false, error: 'That GIF is too big (over 60 MB)' };
+      fs.writeFileSync(dest, buf);
     }
     return { ok: true, path: dest };
   } catch (e) {
@@ -1586,6 +1654,7 @@ app.whenReady().then(() => {
   syncTask();
   startSensors();
   registerActions();
+  startUpdater();
   // Special hardware (Kraken, MonsGeek HE) only gets its driver on PCs that
   // actually have it. Re-checked every 3 minutes so a newly plugged device is
   // picked up without a restart.

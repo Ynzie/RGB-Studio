@@ -7,6 +7,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { driverScript } = require('./paths');
 
 let proc = null;
 let available = false;
@@ -16,16 +17,7 @@ let buf = '';
 let onChange = () => {};
 
 function scriptPath() {
-  const candidates = [];
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, '..', 'kraken', 'monsgeek_he.py'));
-  }
-  candidates.push(path.join(__dirname, '..', 'kraken', 'monsgeek_he.py'));
-  if (process.resourcesPath) {
-    candidates.push(path.join(process.resourcesPath, '..', '..', '..', 'kraken', 'monsgeek_he.py'));
-    candidates.push(path.join(process.resourcesPath, 'kraken', 'monsgeek_he.py'));
-  }
-  return candidates.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+  return driverScript('kraken', 'monsgeek_he.py');
 }
 
 // Settings requests (Peripherals page) are answered with the same rid.

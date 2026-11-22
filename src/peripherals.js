@@ -5,6 +5,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { driverScript } = require('./paths');
 const { pythonFor } = require('./python');
 
 let proc = null;
@@ -12,12 +13,7 @@ let buf = '';
 const pending = [];
 
 function scriptPath() {
-  const c = [path.join(__dirname, '..', 'peripherals', 'logi_hidpp.py')]; // npm start
-  if (process.resourcesPath) {
-    c.push(path.join(process.resourcesPath, '..', '..', '..', 'peripherals', 'logi_hidpp.py')); // live copy
-    c.push(path.join(process.resourcesPath, 'peripherals', 'logi_hidpp.py'));                   // bundled
-  }
-  return c.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+  return driverScript('peripherals', 'logi_hidpp.py');
 }
 
 function ensure() {

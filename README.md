@@ -44,6 +44,28 @@ Start. It handles admin rights itself:
   **Start with Windows**.
 - Opening it while it's already running just brings the window up.
 
+## Updates (GitHub Releases)
+
+| Double-click | What it does |
+|---|---|
+| **Publish Update.bat** | Builds a new version and publishes it as a GitHub release. |
+
+Every installed RGB Studio checks the repo's latest release (a minute after
+start, then every 6 hours; Settings > Updates > Check now) and shows
+**Install & restart**. The installer is downloaded from GitHub only, checked
+against the release's SHA-256 file, run silently, and the new version starts
+by itself. Nothing installs without a click.
+
+Publishing needs a GitHub fine-grained token (this repo only, Contents: read
+and write). The script opens the GitHub page the first time and stores the
+token encrypted for your Windows user (`%APPDATA%\rgb-studio\github-publish-key.txt`,
+DPAPI) - it never goes in the repo. Push your code in GitHub Desktop first;
+afterwards commit the version bump in `package.json`.
+
+Updates install the regular (installed) copy. The dev build in
+`dist\win-unpacked` doesn't update itself - install a published version once
+(the script offers to) and use that day to day.
+
 ## Other PCs
 
 Run **Build Installer.bat**, copy `dist\RGB-Studio-Setup.exe` over, run it.
@@ -120,6 +142,23 @@ _archive\              old scripts/backups, no longer used (safe to delete)
   (the MonsGeek app fills from 0). The Fn key is never remapped.
 - Logs: `%APPDATA%\rgb-studio\app.log`, `kraken\driver.log`, `kraken\monsgeek.log`,
   `peripherals\peripherals.log`.
+
+## Security notes
+
+RGB Studio runs with admin rights (OpenRGB needs them for RAM/motherboard
+SMBus access), so it is careful about what it starts:
+
+- Driver scripts only come from the app's own folder (or the project folder
+  for a dev build) - never from folders other programs can create.
+- OpenRGB's SDK server is for this PC only: a Windows Firewall rule blocks
+  network access to OpenRGB.exe (localhost is unaffected).
+- The UI is a single local page with a content security policy; it can't
+  navigate away or open windows, and only talks to GIPHY.
+- Mouse/keyboard "open app or website" actions only run targets you saved,
+  and they start through Explorer as your normal user, not as admin.
+- Updates are verified against the published SHA-256 before running.
+- Known limit: the Python drivers run with the app's rights. Install Python
+  "for all users" (Program Files) so ordinary programs can't modify it.
 
 ## License
 

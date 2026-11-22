@@ -2,6 +2,8 @@
 <html>
 <head>
 <meta charset="utf-8">
+<!-- Only this app's own files may run; network access is limited to GIPHY (GIF picker). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data: blob: https://*.giphy.com; media-src 'self' file: blob: https://*.giphy.com; connect-src https://api.giphy.com; font-src 'self' file: data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
 <title>RGB Studio</title>
 <style>
   /* Theme variables are filled in from the chosen preset (THEMES in the script,
@@ -28,6 +30,12 @@
       var(--bg);
   }
   /* Top bar: drag the window from here; Windows draws min/max/close on the right */
+  .upd-banner { display: flex; align-items: center; gap: 12px; margin: 0 32px 10px; padding: 10px 14px; border-radius: 12px;
+    background: var(--glass-sheen), var(--accent-soft); border: 1px solid var(--accent); box-shadow: 0 6px 20px var(--accent-soft); }
+  .upd-banner[hidden] { display: none; }
+  .upd-banner svg { width: 22px; height: 22px; stroke: var(--accent); fill: none; stroke-width: 2; flex: none; }
+  .upd-banner .upd-text { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .upd-banner .upd-text span { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .titlebar { height: 36px; flex: none; -webkit-app-region: drag; }
   nav .brand { -webkit-app-region: drag; }
   .pages { flex: 1; display: flex; overflow: hidden; min-height: 0; }
@@ -432,6 +440,12 @@
 
 <main>
   <div class="titlebar"></div>
+  <div class="upd-banner" id="updBanner" hidden>
+    <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+    <div class="upd-text"><b id="updTitle"></b><span id="updSub"></span></div>
+    <button class="btn secondary" id="updLater">Later</button>
+    <button class="btn" id="updInstall">Install &amp; restart</button>
+  </div>
   <div class="pages">
 
   <!-- DEVICES -->
@@ -655,6 +669,20 @@
           <div class="sub" id="aboutKraken"></div>
         </div>
         <button class="btn secondary" id="btnOpenLogs">Open logs folder</button>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="lbl">Updates</div>
+          <div class="sub" id="updStatus">New versions come from GitHub and install in one click.</div>
+        </div>
+        <button class="btn secondary" id="btnUpdCheck">Check now</button>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="lbl">Check for updates automatically</div>
+          <div class="sub">A few seconds after start, then every 6 hours. Nothing installs without your click.</div>
+        </div>
+        <label class="toggle"><input type="checkbox" id="setAutoUpd"><span></span></label>
       </div>
     </div>
   </section>
@@ -2871,6 +2899,9 @@ async function initSettings() {
   document.querySelectorAll('#setRingMode button').forEach((b) => {
     b.onclick = async () => { await saveSetting({ krakenRingMode: b.dataset.v }); applyRingUi(); renderDevices(); };
   });
+  // Updates
+  $('#setAutoUpd').checked = appSettings.autoUpdateCheck !== false;
+  $('#setAutoUpd').onchange = (e) => saveSetting({ autoUpdateCheck: e.target.checked });
   // GIF search key
   $('#setGiphyKey').value = appSettings.giphyKey || '';
   $('#setGiphyKey').onchange = async (e) => {
@@ -2893,6 +2924,40 @@ async function refreshAbout() {
     : '';
 }
 document.querySelector('nav button[data-page="settings"]').addEventListener('click', refreshAbout);
+
+// ---- Updates (GitHub Releases) ----
+let updDismissed = null;
+function showUpdate(st) {
+  const ban = $('#updBanner');
+  const line = $('#updStatus');
+  const btn = $('#updInstall');
+  if (!st) return;
+  if (st.state === 'available' || st.state === 'downloading' || st.state === 'installing' || (st.state === 'error' && st.version)) {
+    ban.hidden = st.state === 'available' && updDismissed === st.version;
+    $('#updTitle').textContent = st.state === 'downloading' ? `Downloading RGB Studio v${st.version}\u2026 ${st.progress || 0}%`
+      : st.state === 'installing' ? `Installing v${st.version} \u2014 RGB Studio will reopen by itself`
+      : st.state === 'error' ? 'Update failed: ' + st.error
+      : `RGB Studio v${st.version} is available (you have v${st.current})`;
+    $('#updSub').textContent = st.state === 'available' ? (st.notes ? st.notes.split('\n')[0] : 'Click Install to update.') : '';
+    btn.disabled = st.state === 'downloading' || st.state === 'installing';
+    btn.textContent = st.state === 'error' ? 'Try again' : 'Install & restart';
+    $('#updLater').hidden = st.state !== 'available';
+  } else {
+    ban.hidden = true;
+  }
+  line.textContent = st.state === 'checking' ? 'Checking GitHub\u2026'
+    : st.state === 'none' ? (st.note || `You're up to date (v${st.current}).`)
+    : st.state === 'available' ? `v${st.version} is ready to install.`
+    : st.state === 'downloading' ? `Downloading v${st.version}\u2026 ${st.progress || 0}%`
+    : st.state === 'installing' ? 'Installing\u2026'
+    : st.state === 'error' ? st.error
+    : line.textContent;
+}
+window.rgb.update.onStatus(showUpdate);
+window.rgb.update.status().then(showUpdate);
+$('#updInstall').onclick = () => window.rgb.update.install();
+$('#updLater').onclick = async () => { const st = await window.rgb.update.status(); updDismissed = st.version; $('#updBanner').hidden = true; };
+$('#btnUpdCheck').onclick = () => window.rgb.update.check();
 
 // ---- Init ----
 initSettings();

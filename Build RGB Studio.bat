@@ -12,9 +12,11 @@ if errorlevel 1 (
 )
 cd /d "%~dp0"
 
-if not exist "node_modules\electron-builder" (
-    echo First run: installing build tools...
-    call npm install
+node "%~dp0tools\deps-ok.js"
+if errorlevel 2 goto failed
+if errorlevel 1 (
+    echo Installing / updating build tools...
+    call npm install --no-audit --no-fund
     if errorlevel 1 goto failed
 )
 if not exist "bin\OpenRGB\OpenRGB.exe" (

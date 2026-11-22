@@ -31,6 +31,12 @@ contextBridge.exposeInMainWorld('rgb', {
     runAction: (act) => ipcRenderer.invoke('periph:runAction', act),
   },
   appInfo: () => ipcRenderer.invoke('app:info'),
+  update: {
+    status: () => ipcRenderer.invoke('update:status'),
+    check: () => ipcRenderer.invoke('update:check'),
+    install: () => ipcRenderer.invoke('update:install'),
+    onStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s)),
+  },
   setTitleBar: (bg) => ipcRenderer.invoke('app:titlebar', bg),
   openLogs: () => ipcRenderer.invoke('app:openLogs'),
   getSettings: () => ipcRenderer.invoke('settings:get'),

@@ -8,6 +8,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { driverScript } = require('./paths');
 
 let proc = null;
 let currentScript = null;  // resolved driver path, shown in init/errors for debugging
@@ -15,23 +16,8 @@ let stdoutBuf = '';
 const pending = [];        // FIFO of { resolve, reject } awaiting a response line
 
 function scriptPath() {
-  const candidates = [];
-  // The portable exe lives in <root>\dist, so <root>\kraken is the LIVE source
-  // driver. Prefer it so edits to the driver take effect on relaunch without a
-  // full rebuild (the bundled copy is only a fallback).
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, '..', 'kraken', 'nzxt_kraken.py'));
-  }
-  candidates.push(path.join(__dirname, '..', 'kraken', 'nzxt_kraken.py'));             // npm start / dev
-  if (process.resourcesPath) {
-    // dist\win-unpacked\resources -> ..\..\.. = project root (live driver when
-    // launching win-unpacked\RGB Studio.exe directly)
-    candidates.push(path.join(process.resourcesPath, '..', '..', '..', 'kraken', 'nzxt_kraken.py'));
-    candidates.push(path.join(process.resourcesPath, 'kraken', 'nzxt_kraken.py'));     // bundled fallback
-  }
-  return candidates.find((p) => {
-    try { return fs.existsSync(p); } catch (_) { return false; }
-  });
+  // Dev build: the project's live driver (edits apply on relaunch); installed: the bundled one.
+  return driverScript('kraken', 'nzxt_kraken.py');
 }
 
 // Use a Python that actually has the driver's packages (plain `py` may point

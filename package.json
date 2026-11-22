@@ -4,6 +4,10 @@
   "description": "Personal all-in-one RGB manager: OpenRGB devices + NZXT Kraken Elite LCD",
   "author": "Anthony",
   "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ynzie/RGB-Studio"
+  },
   "main": "src/boot.js",
   "scripts": {
     "start": "electron .",
@@ -11,8 +15,8 @@
     "installer": "node tools/build.js --installer"
   },
   "devDependencies": {
-    "electron": "^31.0.0",
-    "electron-builder": "^24.13.0"
+    "electron": "45.4.1",
+    "electron-builder": "26.18.0"
   },
   "dependencies": {
     "bufferpack": "0.0.6",
