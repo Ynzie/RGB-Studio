@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('rgb', {
     scan: () => ipcRenderer.invoke('periph:scan'),
     saveMouse: (id, cfg) => ipcRenderer.invoke('periph:saveMouse', id, cfg),
     restoreMouse: (id) => ipcRenderer.invoke('periph:restoreMouse', id),
+    liveDpi: (id, dpi) => ipcRenderer.invoke('periph:liveDpi', id, dpi),
     integrations: () => ipcRenderer.invoke('periph:integrations'),
     kbScan: () => ipcRenderer.invoke('periph:kbScan'),
     kbSave: (want) => ipcRenderer.invoke('periph:kbSave', want),

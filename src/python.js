@@ -37,9 +37,12 @@ function pythonFor(imports) {
       }
     } catch (_) { /* try next */ }
   }
-  // Nothing has the packages: fall back to the default so the driver can
-  // report the missing-package error itself.
-  const fallback = { cmd: process.platform === 'win32' ? 'py' : 'python3', args: [] };
+  // Nothing has the packages yet: fall back to the FIRST candidate (3.12 on
+  // Windows) rather than plain `py`. That way the driver's own pip auto-install
+  // runs under a Python that actually has wheels — not a bleeding-edge 3.15 that
+  // tries (and fails) to compile from source.
+  const [fcmd, fargs] = candidates()[0];
+  const fallback = { cmd: fcmd, args: fargs };
   cache[imports] = fallback;
   return fallback;
 }

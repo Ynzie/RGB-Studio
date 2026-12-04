@@ -319,6 +319,30 @@ ipcMain.handle('periph:saveMouse', (_e, id, cfg) =>
   periphCall(() => peripherals.saveMouse(id, cfg || {}, periphBackups())));
 ipcMain.handle('periph:restoreMouse', (_e, id) =>
   periphCall(() => peripherals.restoreMouse(id, periphBackups())));
+ipcMain.handle('periph:liveDpi', async (_e, id, dpi) => {
+  const r = await periphCall(() => peripherals.setLiveDpi(id, dpi));
+  if (r && r.ok) {                 // remember it so we can re-apply at launch/wake
+    const s = getSettings();
+    s.mouseDpi = { ...(s.mouseDpi || {}), [id]: Number(dpi) };
+    try { fs.writeFileSync(settingsPath(), JSON.stringify(s, null, 2)); } catch (_) {}
+  }
+  return r;
+});
+
+// Live DPI is not stored in the mouse (its onboard profile is read-only), so it
+// resets whenever the mouse sleeps or powers off. Re-apply the saved value at
+// app launch and after the PC wakes. Retries a few times because a wireless
+// mouse can take a moment to answer.
+async function applyStoredMouseDpi() {
+  const map = getSettings().mouseDpi;
+  if (!map || !Object.keys(map).length) return;
+  for (const [id, dpi] of Object.entries(map)) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try { await peripherals.setLiveDpi(id, dpi); break; }
+      catch (_) { await new Promise((r) => setTimeout(r, 3000)); }
+    }
+  }
+}
 
 // ---------- Updates from GitHub Releases (updater.js) ----------
 ipcMain.handle('update:status', () => updater.getStatus());
@@ -1685,6 +1709,10 @@ app.whenReady().then(() => {
   // GPUs revert to onboard RGB after sleep/unlock — re-assert Direct mode.
   powerMonitor.on('resume', reassertAfterResume);
   powerMonitor.on('unlock-screen', reassertAfterResume);
+  // Re-apply the saved live mouse DPI — it's lost when the mouse sleeps/powers
+  // off, so push it a few seconds after launch and after the PC wakes.
+  setTimeout(applyStoredMouseDpi, 8000);
+  powerMonitor.on('resume', () => setTimeout(applyStoredMouseDpi, 5000));
 });
 // We hide to the tray instead of closing, so only quit when the user asked to.
 app.on('window-all-closed', () => { if (app.isQuitting) app.quit(); });

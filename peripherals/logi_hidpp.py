@@ -152,6 +152,19 @@ class Mouse:
         mask = self.call(i, 0)[0]
         return [1000 // (b + 1) for b in range(8) if mask & (1 << b)]
 
+    def set_live_dpi(self, dpi, sensor=0):
+        """Set the sensor DPI immediately via feature 0x2201 (setSensorDpi). This
+        does NOT touch the onboard profile, so it works even when the mouse is in
+        host mode or on its read-only factory profile - the case where the onboard
+        save path fails with 'can't be edited safely' / feature-8 errors."""
+        i = self.f(F_DPI)
+        if not i:
+            raise HidppError("this mouse has no adjustable-DPI feature")
+        dpi = int(dpi)
+        self.call(i, 3, bytes([sensor, (dpi >> 8) & 255, dpi & 255]))
+        r = self.call(i, 2, bytes([sensor]))        # read back what stuck
+        return (r[1] << 8) | r[2]
+
     def onboard(self):
         i = self.f(F_ONBOARD)
         if not i:
@@ -672,6 +685,20 @@ def serve():
                     m.close()
                 print(json.dumps({"ok": True, **res}), flush=True)
                 continue
+            if cmd == "liveDpi":
+                target = None
+                for path, idx, pid in find_mice(hidmod):
+                    if f"{pid:04x}-{idx}" == req.get("id"):
+                        target = (path, idx, pid)
+                if not target:
+                    raise HidppError("mouse not found - move it to wake it up")
+                m = Mouse(hidmod, *target)
+                try:
+                    got = m.set_live_dpi(int(req["dpi"]), int(req.get("sensor", 0)))
+                finally:
+                    m.close()
+                print(json.dumps({"ok": True, "dpi": got}), flush=True)
+                continue
             print(json.dumps({"ok": False, "error": f"unknown cmd {cmd}"}), flush=True)
         except Exception as e:
             flog(f"{req.get('cmd')}: {e}")
@@ -682,4 +709,19 @@ def serve():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         sys.exit(serve())
+    # Quick test:  logi_hidpp.py dpi 1600   (set the first Logitech mouse live)
+    if len(sys.argv) > 2 and sys.argv[1] == "dpi":
+        hid = _load_hid()
+        mice = find_mice(hid)
+        if not mice:
+            print("no Logitech mouse found (move it to wake it up, and close RGB Studio first)")
+            sys.exit(1)
+        path, idx, pid = mice[0]
+        m = Mouse(hid, path, idx, pid)
+        try:
+            got = m.set_live_dpi(int(sys.argv[2]))
+            print(f"OK: DPI set live to {got}")
+        finally:
+            m.close()
+        sys.exit(0)
     print(__doc__)

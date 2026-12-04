@@ -20,7 +20,7 @@ function ensure() {
   if (proc) return;
   const script = scriptPath();
   if (!script) throw new Error('Peripheral driver missing (peripherals/logi_hidpp.py).');
-  const py = pythonFor('usb, libusb_package, PIL');
+  const py = pythonFor('hid'); // the mouse driver talks HID++ through hidapi
   proc = spawn(py.cmd, [...py.args, script, 'serve'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   proc.stdout.on('data', (chunk) => {
     buf += chunk.toString();
@@ -64,6 +64,9 @@ module.exports = {
   // cfg: { dpis, defaultIndex, shiftIndex, rateHz, buttons: [{kind, ...}] }
   saveMouse: (id, cfg, backupDir) => send({ ...cfg, cmd: 'save', id, backupDir }, 60000),
   restoreMouse: (id, backupDir) => send({ cmd: 'restore', id, backupDir }),
+  // Set DPI live (feature 0x2201) without rewriting onboard memory — works when
+  // the onboard save path is refused (host mode / factory profile).
+  setLiveDpi: (id, dpi) => send({ cmd: 'liveDpi', id, dpi }),
   shutdown() {
     if (!proc) return;
     try { proc.stdin.write('{"cmd":"quit"}\n'); } catch (_) {}

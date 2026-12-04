@@ -1988,6 +1988,45 @@ function renderPeriph() {
   }
   const e = m.edit;
   if (!e) {
+    // The onboard profile isn't writable (factory/host profile), but we can
+    // still set the sensor DPI live via feature 0x2201. Offer that instead of
+    // a dead-end message.
+    const rng = m.dpi;
+    if (rng && m.id) {
+      const step = rng.step || 50;
+      const start = Math.max(rng.min, Math.min(rng.max, 1600));
+      const presets = [400, 800, 1600, 3200].filter((v) => v >= rng.min && v <= rng.max);
+      grid.innerHTML = `<div class="card"><h2>${esc(m.name)}</h2>
+        <div class="msg hint">${esc(m.why || 'On its factory profile.')} You can still set the DPI live below &ndash; it changes right away, but resets if the mouse sleeps or powers off.</div>
+        <div class="dpi-editor">
+          <div class="top">
+            <button class="btn stepbtn ld-dn">&minus;</button>
+            <input class="dval ld-v" type="number" min="${rng.min}" max="${rng.max}" step="${step}" value="${start}">
+            <button class="btn stepbtn ld-up">+</button>
+            <div class="presets">${presets.map((v) => `<button class="btn secondary ld-p" data-v="${v}">${v}</button>`).join('')}</div>
+          </div>
+          <input type="range" class="ld-r" min="${rng.min}" max="${rng.max}" step="${step}" value="${start}">
+          <div class="scale"><span>${rng.min}</span><span>${rng.max}</span></div>
+          <div class="acts"><button class="btn ld-apply">Apply DPI now</button><span class="msg pmsg" style="margin:0"></span></div>
+        </div></div>`;
+      const card = grid.firstChild;
+      const vin = card.querySelector('.ld-v');
+      const rin = card.querySelector('.ld-r');
+      const pmsg = card.querySelector('.pmsg');
+      const setv = (v) => { v = Math.max(rng.min, Math.min(rng.max, Math.round(v))); vin.value = v; rin.value = v; };
+      vin.oninput = () => { rin.value = vin.value; };
+      rin.oninput = () => { vin.value = rin.value; };
+      card.querySelector('.ld-dn').onclick = () => setv((+vin.value) - step);
+      card.querySelector('.ld-up').onclick = () => setv((+vin.value) + step);
+      card.querySelectorAll('.ld-p').forEach((b) => { b.onclick = () => setv(+b.dataset.v); });
+      card.querySelector('.ld-apply').onclick = async () => {
+        pmsg.className = 'msg pmsg'; pmsg.textContent = 'Setting…';
+        const r = await window.rgb.periph.liveDpi(m.id, +vin.value);
+        if (r.ok) { pmsg.className = 'msg pmsg ok'; pmsg.textContent = `DPI set to ${r.dpi}.`; }
+        else { pmsg.className = 'msg pmsg err'; pmsg.textContent = r.error; }
+      };
+      return;
+    }
     grid.innerHTML = `<div class="card"><h2>${esc(m.name)}</h2><div class="msg hint">${esc(m.why || 'This mouse can’t be edited.')}</div></div>`;
     return;
   }
@@ -2027,7 +2066,18 @@ function renderPeriph() {
     if (e.buttons) cfg.buttons = e.buttons.map(resolveBinding);
     const r = await window.rgb.periph.saveMouse(m.id, cfg);
     if (r.ok) { m.orig = periphSig(m); renderPeriph(); const n = $('#periphGrid .pmsg'); if (n) { n.className = 'msg pmsg ok'; n.textContent = 'Saved to the mouse.'; } }
-    else { msg.className = 'msg pmsg err'; msg.textContent = r.error; }
+    else {
+      // Onboard write refused (mouse in host mode / on its factory profile).
+      // Fall back to a live DPI set so the speed at least changes right now.
+      const liveVal = (e.dpis || [])[e.active] ?? (e.dpis || [])[0];
+      const lr = liveVal ? await window.rgb.periph.liveDpi(m.id, liveVal) : { ok: false };
+      if (lr.ok) {
+        msg.className = 'msg pmsg ok';
+        msg.textContent = `Couldn't write the mouse's onboard memory, so DPI was set live to ${lr.dpi}. Heads up: a live set resets if the mouse sleeps or powers off — just hit Save again to reapply.`;
+      } else {
+        msg.className = 'msg pmsg err'; msg.textContent = r.error;
+      }
+    }
   };
   wrap.querySelector('.restore').onclick = async () => {
     stopRecording();
@@ -2076,7 +2126,14 @@ function renderPerfView(view, m) {
                 .map((p) => `<button class="btn secondary preset" data-p="${p}">${p}</button>`).join('')}</div>
             </div>
             <input type="range" class="dslide" min="${rng.min}" max="${Math.min(rng.max, 6400)}" step="${step}" value="${Math.min(e.dpis[e.sel], 6400)}">
-            <div class="scale"><span>${rng.min}</span><span>800</span><span>1600</span><span>3200</span><span>6400</span></div>
+            <div class="scale" style="position:relative; display:block; height:14px">${
+              (() => { const smax = Math.min(rng.max, 6400);
+                return [rng.min, 800, 1600, 3200, 6400].filter((v) => v >= rng.min && v <= smax).map((v) => {
+                  const pct = ((v - rng.min) / (smax - rng.min)) * 100;
+                  const pos = pct <= 1 ? 'left:0' : pct >= 99 ? 'right:0' : `left:${pct.toFixed(2)}%; transform:translateX(-50%)`;
+                  return `<span style="position:absolute; ${pos}">${v}</span>`;
+                }).join(''); })()
+            }</div>
             <div class="acts">
               ${e.sel !== e.active ? '<button class="btn secondary mkstart">Start on this speed</button>' : ''}
               ${e.dpis.length > 1 ? '<button class="btn secondary rmspeed">Remove this speed</button>' : ''}
