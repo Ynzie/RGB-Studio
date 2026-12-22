@@ -198,14 +198,19 @@ impl Engine {
             }
             // Only what the profile changed: the page may have changed another
             // device while the files were being read.
-            let states = &mut lock(&self.0.core).looks.states;
+            let mut core = lock(&self.0.core);
+            let states = &mut core.looks.states;
             states.retain(|id, _| after.contains_key(id));
             for (id, st) in after {
                 if before.get(&id) != Some(&st) {
                     states.insert(id, st);
                 }
             }
+            // Saved already, unless that failed: then the next scan would bring
+            // the old look back.
+            core.looks.changes += 1;
         }
+        self.save_soon();
         lock(&self.0.sent).clear(); // show it right away
         self.tell_extras(|_| true, false);
         json!({"ok": true, "state": lock(&self.0.core).looks.states})

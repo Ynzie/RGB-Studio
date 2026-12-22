@@ -745,6 +745,185 @@ async fn shutdown_does_not_look_like_a_lost_connection() {
     assert_eq!(rig.engine.snapshot()["connected"], false);
 }
 
+// ---------- quitting ----------
+
+/// OpenRGB that takes a while to start. `block` holds the thread as well, so
+/// that nothing can cut in before the call returns.
+struct SlowStarter {
+    calls: AtomicUsize,
+    block: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl SlowStarter {
+    fn new(block: Option<std::sync::mpsc::Receiver<()>>) -> Arc<SlowStarter> {
+        Arc::new(SlowStarter {
+            calls: AtomicUsize::new(0),
+            block: Mutex::new(block),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for SlowStarter {
+    async fn ensure_running(&self) -> Result<(), String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let block = self.block.lock().unwrap().take();
+        match block {
+            Some(block) => drop(block.recv_timeout(Duration::from_secs(5))),
+            None => sleep(NEVER).await,
+        }
+        Ok(())
+    }
+}
+
+fn engine_with(starter: Arc<SlowStarter>, dir: &DataDir, addr: &str) -> Engine {
+    Engine::with_timings(
+        Shared::new(dir.0.clone()),
+        starter,
+        Arc::new(Own::default()),
+        addr.into(),
+        quick(),
+    )
+}
+
+async fn shut_down(engine: &Engine) {
+    timeout(Duration::from_secs(3), engine.shutdown())
+        .await
+        .expect("shutdown hangs");
+}
+
+#[tokio::test]
+async fn quitting_while_starting_does_not_start_openrgb_again() {
+    let dir = DataDir::new();
+    let mut fake = Fake::start(Script::default()).await;
+    let starter = SlowStarter::new(None);
+    let engine = engine_with(starter.clone(), &dir, &fake.addr);
+    engine.start();
+    until("starting", || starter.calls() == 1).await;
+    // The page waits for the attempt that is running.
+    let page = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.connect().await }
+    });
+    sleep(ms(20)).await;
+    shut_down(&engine).await;
+    let reply = timeout(Duration::from_secs(1), page).await;
+    assert_eq!(reply.expect("still waiting").unwrap()["ok"], false);
+    // Nor does anything asked for later.
+    engine.start();
+    assert_eq!(engine.connect().await["ok"], false);
+    sleep(ms(50)).await;
+    assert_eq!(starter.calls(), 1);
+    assert_eq!(engine.snapshot()["connected"], false);
+    assert!(fake.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_just_before_openrgb_is_up_does_not_connect() {
+    let dir = DataDir::new();
+    // OpenRGB 1.1 mishandles a connection that is dropped without a word, so
+    // there must not even be one.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    let (up, block) = std::sync::mpsc::channel();
+    let starter = SlowStarter::new(Some(block));
+    let engine = engine_with(starter.clone(), &dir, &addr);
+    let page = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.connect().await }
+    });
+    until("starting", || starter.calls() == 1).await;
+    let quit = engine.shutdown();
+    tokio::pin!(quit);
+    // Begun, and perhaps waiting for the attempt.
+    let done = timeout(ms(20), &mut quit).await.is_ok();
+    up.send(()).unwrap();
+    if !done {
+        let quit = timeout(Duration::from_secs(3), quit).await;
+        quit.expect("shutdown hangs");
+    }
+    assert_eq!(page.await.unwrap()["ok"], false);
+    assert_eq!(engine.snapshot()["connected"], false);
+    assert!(timeout(ms(50), server.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn quitting_during_the_first_scan_does_not_connect() {
+    let mut off = strip("B", "b", 1);
+    off.active_mode = 0;
+    let devices = vec![strip("A", "a", 1), off];
+    let mut rig = Rig::new(DataDir::new(), devices, quick()).await;
+    rig.fake.script.lock().unwrap().delay.insert(DATA, ms(40));
+    let page = tokio::spawn({
+        let engine = rig.engine.clone();
+        async move { engine.connect().await }
+    });
+    rig.fake.packet_of(DATA).await;
+    shut_down(&rig.engine).await;
+    assert_eq!(page.await.unwrap()["ok"], false);
+    sleep(ms(150)).await;
+    assert!(
+        rig.fake.seen().iter().all(|p| p.command == NAME),
+        "wrote on"
+    );
+    assert_eq!(rig.engine.snapshot()["connected"], false);
+}
+
+#[tokio::test]
+async fn zone_changes_stop_at_shutdown() {
+    for call in 0..3 {
+        let mut timings = quick();
+        timings.settle_resize = ms(60);
+        timings.settle_auto = ms(60);
+        let mut rig = Rig::new(DataDir::new(), vec![board("b", 8)], timings).await;
+        ok(rig.engine.connect().await);
+        let engine = rig.engine.clone();
+        let change = tokio::spawn(async move {
+            match call {
+                0 => engine.resize_zone(0, 0, 30).await,
+                1 => engine.set_zone_format(0, 0, "rgbw", 30.0).await,
+                _ => engine.auto_set_zones("max").await,
+            }
+        });
+        rig.fake.packet_of(RESIZE).await;
+        shut_down(&rig.engine).await;
+        sleep(ms(20)).await; // for what was on its way
+        rig.fake.seen();
+        assert_eq!(
+            change.await.unwrap(),
+            json!({"ok": false, "error": "Not connected"})
+        );
+        sleep(ms(20)).await;
+        assert!(rig.fake.seen().is_empty(), "call {call}");
+        assert_eq!(rig.engine.refresh().await["ok"], false);
+    }
+}
+
+#[tokio::test]
+async fn resuming_stops_at_shutdown() {
+    let mut rig = Rig::connected(DataDir::new(), vec![strip("GPU", "g", 1)]).await;
+    *rig.own.devices.lock().unwrap() = vec![own_device("ring", true)];
+    ok(rig.engine.refresh().await);
+    rig.fake.seen();
+    rig.own.take_changed();
+    rig.fake.script.lock().unwrap().delay.insert(DATA, ms(40));
+    let resume = tokio::spawn({
+        let engine = rig.engine.clone();
+        async move { engine.after_resume().await }
+    });
+    rig.fake.packet_of(DATA).await; // the scan
+    rig.fake.packet_of(DATA).await; // putting the card back in Direct mode
+    shut_down(&rig.engine).await;
+    resume.await.unwrap();
+    sleep(ms(60)).await;
+    assert!(rig.fake.seen().iter().all(|p| p.command != MODE));
+    assert_eq!(rig.own.take_changed(), []);
+}
+
 // ---------- streaming ----------
 
 #[tokio::test]
@@ -1095,6 +1274,47 @@ async fn profiles_are_shown_at_once_and_saved() {
         rig.engine.save_profile(" "),
         json!({"ok": false, "error": "Pick a different profile name"})
     );
+}
+
+/// A connected rig showing red, whose "Green" profile was applied while
+/// state.json could not be written.
+async fn applied_but_not_saved(save: Duration) -> Rig {
+    let mut timings = quick();
+    timings.save = save;
+    let dir = DataDir::new();
+    dir.put("state.json", json!({"a": solid("#ff0000")}));
+    dir.put(
+        "profiles.json",
+        json!({"Green": {"version": 2, "byKey": {"a": solid("#00ff00")}}}),
+    );
+    let rig = Rig::new(dir, vec![strip("Fan", "a", 1)], timings).await;
+    ok(rig.engine.connect().await);
+    // Saving goes through this file; a folder in its place makes it fail.
+    let blocker = rig.dir.0.join("state.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let reply = ok(rig.engine.apply_profile("Green"));
+    assert_eq!(reply["state"]["0"], solid("#00ff00"));
+    assert_eq!(rig.dir.json("state.json")["a"], solid("#ff0000"));
+    std::fs::remove_dir(&blocker).unwrap();
+    rig
+}
+
+#[tokio::test]
+async fn a_profile_that_could_not_be_saved_survives_a_rescan() {
+    let rig = applied_but_not_saved(NEVER).await;
+    let reply = ok(rig.engine.refresh().await);
+    let colors = json!(["#00ff00"]);
+    assert_eq!(reply["state"]["0"]["params"]["colors"], colors);
+    assert_eq!(rig.dir.json("state.json")["a"]["params"]["colors"], colors);
+}
+
+#[tokio::test]
+async fn a_profile_that_could_not_be_saved_is_saved_later() {
+    let rig = applied_but_not_saved(ms(40)).await;
+    until("saved", || {
+        rig.dir.json("state.json")["a"]["params"]["colors"] == json!(["#00ff00"])
+    })
+    .await;
 }
 
 // ---------- zones ----------

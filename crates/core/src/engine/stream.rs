@@ -285,4 +285,14 @@ mod tests {
         assert!(b.connected());
         b.logged("second OpenRGB connection lost").await;
     }
+
+    #[tokio::test]
+    async fn no_connection_is_put_to_use_after_shutdown() {
+        let b = Bench::new("Fan").await;
+        let client = b.client.clone();
+        assert!(b.engine.link(client.clone(), None).is_ok());
+        b.engine.shutdown().await;
+        assert!(b.engine.link(client, None).is_err());
+        assert!(!b.connected());
+    }
 }

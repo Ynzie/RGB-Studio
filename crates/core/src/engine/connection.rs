@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
 
 const NOT_CONNECTED: &str = "Not connected";
+const CLOSING: &str = "RGB Studio is closing";
 
 #[derive(Clone)]
 pub(super) struct Link {
@@ -34,7 +35,7 @@ impl Engine {
     /// inside a tokio runtime.
     pub fn start(&self) {
         self.ensure_tasks();
-        if self.0.start_called.swap(true, Ordering::Relaxed) {
+        if self.0.start_called.swap(true, Ordering::Relaxed) || self.is_stopped() {
             return;
         }
         let engine = self.clone();
@@ -51,7 +52,7 @@ impl Engine {
                 }
             }
         });
-        lock(&self.0.tasks).push(first.abort_handle());
+        self.keep_task(first.abort_handle());
     }
 
     /// Connects, anew if there is a connection already. If an attempt is
@@ -79,9 +80,20 @@ impl Engine {
         ));
     }
 
+    /// Ends early when the app closes, wherever the attempt is by then.
     async fn connect_or_join(&self) -> Result<(), String> {
+        let mut stopped = self.0.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => Err(CLOSING.into()),
+            done = self.join_or_attempt() => done,
+        }
+    }
+
+    async fn join_or_attempt(&self) -> Result<(), String> {
         let before = self.0.attempts.load(Ordering::Acquire);
         let _turn = self.0.connecting.lock().await;
+        self.check_open()?;
         if self.0.attempts.load(Ordering::Acquire) != before {
             let core = lock(&self.0.core);
             return match (&core.link, &core.error) {
@@ -100,6 +112,7 @@ impl Engine {
 
     async fn attempt(&self) -> Result<(), String> {
         self.0.backend.ensure_running().await?;
+        self.check_open()?;
         self.unlink();
         let connect = |name| Client::connect_with(&self.0.addr, name, self.0.timings.client);
         let (fast, events) = connect("RGB Studio").await.map_err(|e| e.to_string())?;
@@ -114,19 +127,27 @@ impl Engine {
         }
         lock(&self.0.sent).clear();
         // Only now, so that no frame goes by the device list from before.
-        let id = {
-            let mut core = lock(&self.0.core);
-            let id = self.0.attempts.load(Ordering::Relaxed);
-            core.link = Some(Link {
-                id,
-                fast: fast.clone(),
-                slow,
-            });
-            core.error = None;
-            id
-        };
+        let id = self.link(fast.clone(), slow)?;
         self.tell_extras(|_| true, false);
         tokio::spawn(self.clone().watch(id, fast, events));
+        Ok(())
+    }
+
+    /// Puts a connection to use. Shutdown sets its flag before it takes the
+    /// connection away, so none can slip in behind it.
+    pub(super) fn link(&self, fast: Client, slow: Option<Client>) -> Result<u64, String> {
+        let mut core = lock(&self.0.core);
+        self.check_open()?;
+        let id = self.0.attempts.load(Ordering::Relaxed);
+        core.link = Some(Link { id, fast, slow });
+        core.error = None;
+        Ok(id)
+    }
+
+    fn check_open(&self) -> Result<(), String> {
+        if self.is_stopped() {
+            return Err(CLOSING.into());
+        }
         Ok(())
     }
 

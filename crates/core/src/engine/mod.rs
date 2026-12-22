@@ -23,11 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use stream::Sent;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 use tokio::task::AbortHandle;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
-/// Makes sure OpenRGB runs, starting it if needed.
+/// Makes sure OpenRGB runs, starting it if needed. The call is dropped halfway
+/// if the app closes meanwhile.
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
     async fn ensure_running(&self) -> Result<(), String>;
@@ -95,6 +96,9 @@ impl Default for Timings {
     }
 }
 
+/// How long shutdown waits for an attempt to connect to end.
+const ATTEMPT_END: Duration = Duration::from_secs(1);
+
 /// Everything the frame loop reads. Held only for moments: never while reading
 /// or writing a file, or waiting.
 #[derive(Default)]
@@ -137,6 +141,8 @@ struct Inner {
     refresh: Notify,
     start_called: AtomicBool,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// Set for good when the app closes. From then on nothing connects.
+    stopped: watch::Sender<bool>,
 }
 
 /// A handle; clones share one engine.
@@ -191,6 +197,7 @@ impl Engine {
             refresh: Notify::new(),
             start_called: AtomicBool::default(),
             tasks: Mutex::default(),
+            stopped: watch::Sender::new(false),
         }));
         engine.note_settings();
         engine
@@ -199,13 +206,26 @@ impl Engine {
     /// Starts the background work, once. Needs a tokio runtime.
     fn ensure_tasks(&self) {
         let mut tasks = lock(&self.0.tasks);
-        if tasks.is_empty() {
+        if tasks.is_empty() && !self.is_stopped() {
             let e = || self.clone();
             tasks.push(tokio::spawn(e().frame_loop(Effects::new())).abort_handle());
             tasks.push(tokio::spawn(e().save_loop()).abort_handle());
             tasks.push(tokio::spawn(e().reconnect_loop()).abort_handle());
             tasks.push(tokio::spawn(e().refresh_loop()).abort_handle());
         }
+    }
+
+    /// Has a task end at shutdown.
+    fn keep_task(&self, task: AbortHandle) {
+        let mut tasks = lock(&self.0.tasks);
+        if self.is_stopped() {
+            task.abort();
+        }
+        tasks.push(task);
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.0.stopped.borrow()
     }
 
     /// Everything a page needs when it opens. `error` says why there is no
@@ -268,6 +288,9 @@ impl Engine {
 
     /// Calls `Extras::changed` for the listed devices of our own.
     fn tell_extras(&self, which: impl Fn(&Device) -> bool, force: bool) {
+        if self.is_stopped() {
+            return; // their drivers are closing too
+        }
         let mut own = Vec::new();
         {
             let core = lock(&self.0.core);
@@ -307,12 +330,18 @@ impl Engine {
         tokio::task::spawn_blocking(move || engine.log(&msg));
     }
 
-    /// Stops everything and saves what isn't saved yet.
+    /// Stops everything for good and saves what isn't saved yet.
     pub async fn shutdown(&self) {
+        // First, so that whatever is still running can't connect again. Calls
+        // that change devices fail once the connection is closed.
+        self.0.stopped.send_replace(true);
         for task in lock(&self.0.tasks).iter() {
             task.abort();
         }
         self.unlink();
         self.blocking(Engine::save_now).await;
+        // An attempt to connect ends at its next step. Closing doesn't depend
+        // on it, so one that is stuck is left behind.
+        let _ = timeout(ATTEMPT_END, self.0.connecting.lock()).await;
     }
 }
