@@ -3,10 +3,11 @@
 //! more memory than all the rest.
 
 use rgb_core::settings::Shared;
+use rgb_studio_lib::bounds::{self, Bounds, Rect, Screen};
 use rgb_studio_lib::launcher;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::utils::config::Color;
 use tauri::webview::NewWindowResponse;
@@ -29,6 +30,9 @@ struct Inner {
     /// Counts how often it was shown or hidden, so that only the last time it
     /// was hidden leads to unloading.
     turn: AtomicU64,
+    /// Where the window was before it was taken away. Not kept for the next
+    /// start of the app.
+    last: Mutex<Option<Bounds>>,
 }
 
 impl MainWindow {
@@ -38,6 +42,7 @@ impl MainWindow {
             shared,
             changing: AsyncMutex::default(),
             turn: AtomicU64::new(0),
+            last: Mutex::default(),
         }))
     }
 }
@@ -126,6 +131,9 @@ impl Inner {
         let Some(window) = self.app.get_webview_window(LABEL) else {
             return;
         };
+        if let Some(bounds) = window.hwnd().ok().and_then(bounds::of) {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(bounds);
+        }
         let _ = window.destroy();
         // Until it is gone, a new one with its name can't be made.
         let gone = async {
@@ -142,11 +150,14 @@ impl Inner {
             let settings = settings.unwrap_or_else(PoisonError::into_inner);
             theme_background(settings.get().get("theme"))
         };
+        let last = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let back = last.and_then(|last| Some((last.place(&self.screens())?, last.maximized)));
         let app = self.app.clone();
         let window = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::default())
             .title("RGB Studio")
             .inner_size(1280.0, 820.0)
             .center()
+            .visible(back.is_none()) // or once it is in its place
             .decorations(false)
             .background_color(background)
             // The UI is one local page: it never navigates away, opens windows
@@ -178,7 +189,46 @@ impl Inner {
             }
             _ => {}
         });
+        if let Some((rect, maximized)) = back {
+            let there = window.clone();
+            window.run_on_main_thread(move || {
+                let _ = there.hwnd().map(|window| bounds::put(window, rect));
+            })?;
+            if maximized {
+                window.maximize()?;
+            }
+            window.show()?;
+            window.set_focus()?;
+        }
         Ok(window)
+    }
+
+    /// The screens there are now, the main one first.
+    fn screens(&self) -> Vec<Screen> {
+        let all = self.app.available_monitors().unwrap_or_default();
+        let mut screens: Vec<Screen> = all
+            .iter()
+            .map(|monitor| {
+                let work = monitor.work_area();
+                Screen {
+                    work: Rect::new(
+                        work.position.x,
+                        work.position.y,
+                        work.size.width as i32,
+                        work.size.height as i32,
+                    ),
+                    scale: monitor.scale_factor(),
+                }
+            })
+            .collect();
+        // The main screen's corner is where Windows counts from.
+        let main = all
+            .iter()
+            .position(|m| (m.position().x, m.position().y) == (0, 0));
+        if let Some(main) = main {
+            screens.swap(0, main);
+        }
+        screens
     }
 }
 
