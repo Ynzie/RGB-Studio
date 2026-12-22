@@ -10,6 +10,9 @@ and misbehaves on command.
     --name NAME        name in the "ready" line
     --silent           never answer (as the keyboard does with colors)
     --stay             ignore "quit" and the end of the input
+    --status FILE      "status" answers the JSON in FILE, null without one
+    --takes CMD S      "CMD" commands take S seconds
+    --refuse CMD N     the first N "CMD" commands fail
 
 In a command:
   delay S      answer after S seconds, and read nothing until then
@@ -45,6 +48,10 @@ lights = option("--lights", 2) or ["24", "0"]
 leds_take = float((option("--leds-take") or ["0"])[0])
 fail_leds = int((option("--fail-leds") or ["0"])[0])
 name = option("--name")
+status_file = option("--status")
+takes = option("--takes", 2)
+refuse = option("--refuse", 2)
+refusals = int(refuse[1]) if refuse else 0
 lock = threading.Lock()
 
 
@@ -98,6 +105,19 @@ while True:
         answer = {"ok": False, "error": req["fail"]}
     if cmd == "lightinfo":
         answer = {"ok": True, "info": {"ring": int(lights[0]), "fans": int(lights[1])}}
+    if status_file and cmd == "status":
+        try:
+            with open(status_file[0]) as f:
+                answer = {"ok": True, "status": json.load(f)}
+        except OSError:
+            answer = {"ok": True, "status": None}
+    if cmd == "lcdinfo":
+        answer = {"ok": True, "info": {"brightness": 60, "orientation": 90}}
+    if takes and cmd == takes[0]:
+        time.sleep(float(takes[1]))
+    if refusals and cmd == refuse[0]:
+        refusals -= 1
+        answer = {"ok": False, "error": "busy"}
     if cmd == "leds":
         time.sleep(leds_take)
         if fail_leds > 0:
