@@ -165,6 +165,8 @@ pub struct Script {
     pub numbered_counts: Option<u32>,
     /// Send replies a few bytes at a time.
     pub split: bool,
+    /// Take on the zone sizes and modes the client sets, as OpenRGB does.
+    pub obey: bool,
 }
 
 impl Default for Script {
@@ -177,12 +179,15 @@ impl Default for Script {
             delay: HashMap::new(),
             numbered_counts: None,
             split: false,
+            obey: false,
         }
     }
 }
 
 #[derive(Debug)]
 pub struct Packet {
+    /// Which connection it came in on, counted from 0.
+    pub conn: usize,
     pub device: u32,
     pub command: u32,
     pub body: Vec<u8>,
@@ -219,8 +224,11 @@ impl Fake {
         let (orders, _) = broadcast::channel(16);
         let (s, o) = (script.clone(), orders.clone());
         tokio::spawn(async move {
+            let mut conn = 0;
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, s.clone(), seen.clone(), o.subscribe()));
+                let orders = o.subscribe();
+                tokio::spawn(serve(stream, conn, s.clone(), seen.clone(), orders));
+                conn += 1;
             }
         });
         Fake {
@@ -249,6 +257,11 @@ impl Fake {
         }
     }
 
+    /// Everything received so far that hasn't been looked at.
+    pub fn seen(&mut self) -> Vec<Packet> {
+        std::iter::from_fn(|| self.packets.try_recv().ok()).collect()
+    }
+
     /// Sends raw bytes to every connected client.
     pub fn send(&self, bytes: Vec<u8>) {
         let _ = self.orders.send(Order::Send(bytes));
@@ -262,6 +275,7 @@ impl Fake {
 
 async fn serve(
     stream: TcpStream,
+    conn: usize,
     script: Arc<Mutex<Script>>,
     seen: mpsc::UnboundedSender<Packet>,
     mut orders: broadcast::Receiver<Order>,
@@ -280,6 +294,7 @@ async fn serve(
                 break;
             }
             let _ = incoming.send(Packet {
+                conn,
                 device: field(4),
                 command: field(8),
                 body,
@@ -317,6 +332,9 @@ async fn serve(
 
 fn answer(p: &Packet, script: &mut Script, held: &mut Vec<u8>) -> (Vec<u8>, bool) {
     let first = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    if script.obey {
+        obey(p, &mut script.controllers);
+    }
     let body = match p.command {
         VERSION => script.version.map(|v| v.to_le_bytes().to_vec()),
         COUNT => {
@@ -351,4 +369,22 @@ fn answer(p: &Packet, script: &mut Script, held: &mut Vec<u8>) -> (Vec<u8>, bool
     let mut out = std::mem::take(held);
     out.extend(reply);
     (out, script.split)
+}
+
+fn obey(p: &Packet, controllers: &mut [FakeController]) {
+    let Some(c) = controllers.get_mut(p.device as usize) else {
+        return;
+    };
+    let number = |at: usize| u32::from_le_bytes(p.body[at..at + 4].try_into().unwrap());
+    match p.command {
+        RESIZE => {
+            if let Some(z) = c.zones.get_mut(number(0) as usize) {
+                z.leds_count = number(4);
+            }
+            c.leds = c.zones.iter().map(|z| z.leds_count as usize).sum();
+        }
+        // The size of the packet comes first, then the mode's number.
+        MODE => c.active_mode = number(4) as i32,
+        _ => {}
+    }
 }
