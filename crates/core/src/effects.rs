@@ -6,7 +6,7 @@
 //! device shows the complete effect (a 24-LED ring shows the full palette, not
 //! a 20% slice of a 110-LED wave) and rings wrap around without a seam.
 //!
-//! This draws the same frames as `src/effects.js`, which the page still uses
+//! This draws the same frames as `ui/effects.js`, which the page still uses
 //! for its previews.
 
 use std::collections::HashMap;

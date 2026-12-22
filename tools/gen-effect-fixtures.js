@@ -1,8 +1,8 @@
-// Records what src/effects.js draws, so the Rust port can be checked against it.
+// Records what ui/effects.js draws, so the Rust port can be checked against it.
 //   node tools/gen-effect-fixtures.js
 const fs = require('fs');
 const path = require('path');
-const fx = require('../src/effects.js');
+const fx = require('../ui/effects.js');
 
 const SEED = 12345;
 // Small seeded generator; the Rust test runs the same one.

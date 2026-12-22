@@ -1,4 +1,4 @@
-//! The Rust effects must draw what src/effects.js draws.
+//! The Rust effects must draw what ui/effects.js draws.
 //! Regenerate the recorded frames with `node tools/gen-effect-fixtures.js`.
 
 use rgb_core::effects::{list, Effects, Params, Rgb};
