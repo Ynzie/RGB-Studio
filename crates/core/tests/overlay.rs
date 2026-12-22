@@ -7,13 +7,13 @@ use base64::Engine as _;
 use common::DataDir;
 use image::{Rgb, RgbImage};
 use rgb_core::driver::{Driver, DriverSpec, KRAKEN};
-use rgb_core::lcd::Lcd;
+use rgb_core::lcd::{Lcd, Limits};
 use rgb_core::overlay::{
     default_layout, draw, element_text, Clock, Element, FontVec, Overlay, Sensors,
 };
 use rgb_core::settings::{Shared, UiEvent};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -235,6 +235,18 @@ impl Screen {
         font: Option<FontVec>,
         clock: Box<dyn Fn() -> Clock + Send + Sync>,
     ) -> Screen {
+        let pc = Box::new(|| (Some(61.4), None));
+        Screen::build(dir, options, font, clock, pc, Limits::default())
+    }
+
+    fn build(
+        dir: Arc<DataDir>,
+        options: &[&str],
+        font: Option<FontVec>,
+        clock: Box<dyn Fn() -> Clock + Send + Sync>,
+        pc: Box<dyn Fn() -> (Option<f64>, Option<f64>) + Send + Sync>,
+        limits: Limits,
+    ) -> Screen {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/echo_driver.py");
         let mut args: Vec<String> = vec!["-S".into(), "-E".into(), script.into()];
         args.extend(["--log".into(), path(&dir, "log")]);
@@ -253,13 +265,7 @@ impl Screen {
         );
         let shared = Shared::new(dir.0.clone());
         let events = shared.events.subscribe();
-        let lcd = Lcd::new(
-            shared.clone(),
-            driver.clone(),
-            Box::new(|| (Some(61.4), None)),
-            clock,
-            font,
-        );
+        let lcd = Lcd::with_limits(shared.clone(), driver.clone(), pc, clock, font, limits);
         Screen {
             lcd,
             shared,
@@ -383,6 +389,77 @@ async fn unchanged_overlay_is_not_pushed_again() {
     s.until("two more looks", |s| s.count("status") >= seen + 2)
         .await;
     assert_eq!(s.count("frame"), 2);
+}
+
+#[tokio::test]
+async fn a_gauge_alone_sends_nothing() {
+    // The reading moves by less than the whole degrees the text shows.
+    let looks = Arc::new(AtomicUsize::new(0));
+    let count = looks.clone();
+    let pc = Box::new(move || {
+        let n = count.fetch_add(1, Ordering::SeqCst);
+        (Some(50.0 + 0.2 * (n % 2) as f64), None)
+    });
+    let dir = Arc::new(DataDir::new());
+    let s = Screen::build(
+        dir,
+        &[],
+        Some(font()),
+        Box::new(clock),
+        pc,
+        Limits::default(),
+    );
+    let layout = json!({"elements": [
+        {"type": "gauge", "metric": "cpu", "x": 320, "y": 320, "size": 270, "max": 90},
+        {"type": "metric", "metric": "cpu", "x": 320, "y": 350, "size": 150},
+    ]});
+    s.ok(
+        "overlaySet",
+        json!([{"layout": layout, "intervalMs": 2000}]),
+    )
+    .await;
+    s.run(true).await;
+    s.until("three looks", |_| looks.load(Ordering::SeqCst) >= 3)
+        .await;
+    // The third look may still be on its way to a push.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.count("frame"), 1);
+}
+
+#[tokio::test]
+async fn commands_wait_out_an_upload_ahead_of_them() {
+    let limits = Limits {
+        ask: Duration::from_secs(2),
+        upload: Duration::from_secs(5),
+    };
+    let dir = Arc::new(DataDir::new());
+    // The GIF takes longer than a command's own limit.
+    let s = Screen::build(
+        dir,
+        &["--takes", "gif", "3"],
+        Some(font()),
+        Box::new(clock),
+        Box::new(|| (None, None)),
+        limits,
+    );
+    s.ok("status", json!([])).await; // the driver is up
+    let behind = async {
+        s.until("the upload", |s| s.count("gif") == 1).await;
+        tokio::join!(
+            s.lcd.command("brightness", json!([50])),
+            s.lcd.command("orientation", json!([90])),
+            s.lcd.command("info", json!([])),
+            s.lcd.command("status", json!([])),
+            s.lcd.command("init", json!([])),
+            s.lcd.command("ring", json!(["fixed", "#ff0000", 2])),
+        )
+    };
+    let (gif, replies) = tokio::join!(s.lcd.command("gif", json!(["/a.gif"])), behind);
+    assert_eq!(gif["ok"], true, "{gif}");
+    let (a, b, c, d, e, f) = replies;
+    for reply in [a, b, c, d, e, f] {
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
 }
 
 #[tokio::test]

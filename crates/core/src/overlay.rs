@@ -213,16 +213,16 @@ fn fill(e: &Element, s: &Sensors) -> Option<f64> {
     (!fill.is_nan()).then(|| fill.clamp(0.0, 1.0))
 }
 
-/// Says what a frame would look like, without drawing it: two equal keys, two
-/// equal pictures. The media is the caller's to add.
+/// What has to change for a new frame to be sent; the media is the caller's to
+/// add. How full a gauge is stays out: the readings behind it move far more
+/// often than the words do, and frames sent that often can wedge the cooler.
 pub(crate) fn frame_key(o: &Overlay, s: &Sensors, c: &Clock) -> String {
     let shown: Vec<_> = o
         .elements
         .iter()
         .map(|e| {
-            let fill = (e.kind == "gauge").then(|| fill(e, s));
             let words = element_text(e, s, c);
-            (&e.kind, e.x, e.y, e.size, &e.color, words, fill)
+            (&e.kind, e.x, e.y, e.size, &e.color, words)
         })
         .collect();
     format!("{shown:?} {}", o.show_media)

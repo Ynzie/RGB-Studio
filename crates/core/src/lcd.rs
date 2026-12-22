@@ -11,7 +11,7 @@ use crate::overlay::{
 use crate::settings::{js_number, truthy, Shared};
 use base64::Engine as _;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -19,9 +19,6 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::{spawn_blocking, JoinHandle};
 use tokio::time::{interval_at, sleep, Instant, MissedTickBehavior};
 
-/// A picture or GIF takes the cooler a while to store.
-const UPLOAD: Duration = Duration::from_secs(180);
-const ASK: Duration = Duration::from_secs(60);
 /// The cooler is sometimes still busy right after boot.
 const BUSY_WAIT: Duration = Duration::from_secs(8);
 /// The shortest and longest the page offers, and what it starts with.
@@ -50,6 +47,23 @@ struct Media {
 impl Media {
     fn to_json(&self) -> Value {
         json!({"type": self.kind, "path": self.path})
+    }
+}
+
+/// How long the driver gets to answer.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub ask: Duration,
+    /// A picture or GIF takes the cooler a while to store.
+    pub upload: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            ask: Duration::from_secs(60),
+            upload: Duration::from_secs(180),
+        }
     }
 }
 
@@ -84,6 +98,7 @@ pub struct Lcd {
     pc_sensors: PcSensors,
     clock: ReadClock,
     font: Option<FontVec>,
+    limits: Limits,
     state: Mutex<State>,
     /// The media as the overlay draws it, by its number.
     decoded: Mutex<Option<(u64, Option<Arc<RgbImage>>)>>,
@@ -108,6 +123,18 @@ impl Lcd {
         clock: ReadClock,
         font: Option<FontVec>,
     ) -> Arc<Lcd> {
+        Lcd::with_limits(shared, kraken, pc_sensors, clock, font, Limits::default())
+    }
+
+    /// `new` with other time limits than the usual ones.
+    pub fn with_limits(
+        shared: Arc<Shared>,
+        kraken: Driver,
+        pc_sensors: PcSensors,
+        clock: ReadClock,
+        font: Option<FontVec>,
+        limits: Limits,
+    ) -> Arc<Lcd> {
         let media = saved_media(lock(&shared.settings).get());
         let state = State {
             media,
@@ -129,6 +156,7 @@ impl Lcd {
             pc_sensors,
             clock,
             font,
+            limits,
             state: Mutex::new(state),
             decoded: Mutex::default(),
             switching: AsyncMutex::default(),
@@ -153,10 +181,13 @@ impl Lcd {
         let arg = &args[0];
         let result = match name {
             "init" => self
-                .ask(json!({"cmd": "status"}))
+                .ask_in_line(json!({"cmd": "status"}))
                 .await
                 .map(|_| json!("Kraken driver connected.")),
-            "status" => self.ask(json!({"cmd": "status"})).await.map(cooler_status),
+            "status" => self
+                .ask_in_line(json!({"cmd": "status"}))
+                .await
+                .map(cooler_status),
             "liquid" => Ok(json!(
                 "Native liquid-temp mode is a liquidctl feature — use the sensor overlay instead."
             )),
@@ -167,11 +198,13 @@ impl Lcd {
                 let url = arg.as_str().unwrap_or("");
                 let png = url.strip_prefix("data:image/png;base64,").unwrap_or(url);
                 let _screen = self.screen.lock().await;
-                self.done("frame", "png", json!(png)).await
+                self.ask(json!({"cmd": "frame", "png": png}))
+                    .await
+                    .map(|_| json!("ok"))
             }
             "ring" => self.ring(&args).await,
             "info" => self
-                .ask(json!({"cmd": "lcdinfo"}))
+                .ask_in_line(json!({"cmd": "lcdinfo"}))
                 .await
                 .map(|r| r["info"].clone()),
             "overlayGet" => Ok(self.overlay_settings()),
@@ -204,14 +237,22 @@ impl Lcd {
     }
 
     async fn ask(&self, msg: Value) -> Result<Value, String> {
-        self.kraken.request(msg, ASK).await
+        self.kraken.request(msg, self.limits.ask).await
+    }
+
+    /// For commands that don't wait for the screen. The driver does one thing
+    /// at a time and the limit counts from now, so it has to cover an upload
+    /// that is ahead: the command is carried out after it all the same.
+    async fn ask_in_line(&self, msg: Value) -> Result<Value, String> {
+        let limit = self.limits.upload + self.limits.ask;
+        self.kraken.request(msg, limit).await
     }
 
     /// A command whose answer only says that it worked.
     async fn done(&self, cmd: &str, key: &str, value: Value) -> Result<Value, String> {
         let mut msg = json!({ "cmd": cmd });
         msg[key] = value;
-        self.ask(msg).await.map(|_| json!("ok"))
+        self.ask_in_line(msg).await.map(|_| json!("ok"))
     }
 
     async fn ring(&self, args: &Value) -> Result<Value, String> {
@@ -231,7 +272,7 @@ impl Lcd {
         if !args[2].is_null() {
             msg["speed"] = args[2].clone();
         }
-        self.ask(msg).await.map(|_| json!("ok"))
+        self.ask_in_line(msg).await.map(|_| json!("ok"))
     }
 
     // ---------- the picture or GIF ----------
@@ -267,7 +308,10 @@ impl Lcd {
 
     async fn upload(&self, kind: &str, path: Value) -> Result<(), String> {
         let msg = json!({"cmd": kind, "path": path});
-        self.kraken.request(msg, UPLOAD).await.map(|_| ())
+        self.kraken
+            .request(msg, self.limits.upload)
+            .await
+            .map(|_| ())
     }
 
     /// Writes a setting. It touches files, so not on an async worker.
@@ -547,15 +591,15 @@ impl Lcd {
             (overlay, state.sensors, state.media.clone())
         };
         let clock = (self.clock)();
-        let picture = media.as_ref().and_then(|m| self.picture(m));
         let key = format!(
             "{} {:?}",
             frame_key(&overlay, &sensors, &clock),
-            media.filter(|_| picture.is_some()).map(|m| m.number)
+            media.as_ref().map(|m| &m.path)
         );
         if shown == Some(&key) {
             return Ok(None);
         }
+        let picture = media.as_ref().and_then(|m| self.picture(m));
         let font = self.font.as_ref();
         let frame = render(&overlay, picture.as_deref(), &sensors, &clock, font);
         let mut png = Vec::new();
@@ -686,7 +730,7 @@ fn decode(path: &str) -> Result<RgbImage, String> {
     let mut reader = ImageReader::open(path)
         .and_then(ImageReader::with_guessed_format)
         .map_err(|e| e.to_string())?;
-    let mut limits = Limits::default();
+    let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_MEMORY);
