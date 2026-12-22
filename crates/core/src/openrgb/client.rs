@@ -109,6 +109,8 @@ struct State {
     /// In the order sent, which is the order OpenRGB answers in.
     pending: VecDeque<Pending>,
     answers_version: bool,
+    /// Replies received so far.
+    replies: u64,
 }
 
 impl State {
@@ -127,6 +129,7 @@ impl State {
     }
 
     fn deliver(&mut self, key: Key, body: Vec<u8>) {
+        self.replies += 1;
         if key == VERSION_KEY {
             self.answers_version = true;
         }
@@ -219,6 +222,7 @@ impl Client {
                 events: Some(events),
                 pending: VecDeque::new(),
                 answers_version: false,
+                replies: 0,
             }),
             queued_frames: AtomicUsize::new(0),
             stop,
@@ -315,7 +319,7 @@ impl Client {
         body: &[u8],
         limit: Duration,
     ) -> Result<Vec<u8>, ClientError> {
-        let answer = {
+        let (answer, replies_before) = {
             let mut state = self.handle.0.state();
             let abandoned = |p: &Pending| p.key == key && p.reply.is_closed();
             if state.pending.iter().any(abandoned) {
@@ -328,11 +332,22 @@ impl Client {
                     state.pending.retain(|p| !abandoned(p));
                 }
             }
-            state.ask(key, body)?
+            (state.ask(key, body)?, state.replies)
         };
-        match timeout(limit, answer).await {
+        // Bound first, so the receiver is gone by the time it is looked for.
+        let waited = timeout(limit, answer).await;
+        match waited {
             Ok(reply) => reply.map_err(|_| ClientError::Closed),
-            Err(_) => Err(ClientError::Timeout),
+            Err(_) => {
+                // OpenRGB is talking, just not to us: an abandoned request it
+                // dropped may be taking the replies meant for later ones, and
+                // would go on doing so. Forget them all to get back in step.
+                let mut state = self.handle.0.state();
+                if state.replies != replies_before {
+                    state.pending.retain(|p| !p.reply.is_closed());
+                }
+                Err(ClientError::Timeout)
+            }
         }
     }
 }

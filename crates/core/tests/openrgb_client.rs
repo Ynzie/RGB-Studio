@@ -308,6 +308,28 @@ async fn a_late_reply_is_dropped() {
 }
 
 #[tokio::test]
+async fn gets_back_in_step_after_a_stretch_of_silence() {
+    // How many count requests and marker requests the server drops.
+    for (counts, markers) in [(2, 1), (3, 2)] {
+        let fake = Fake::start(with_keyboard()).await;
+        let (client, _events) = connect(&fake).await;
+        fake.script.lock().unwrap().ignore = [(COUNT, counts), (VERSION, markers)].into();
+        for _ in 0..counts {
+            assert!(client.controller_count().await.is_err());
+        }
+        // The first call once it answers again may still be lost.
+        let _ = client.controller_count().await;
+        for call in 0..3 {
+            let count = client.controller_count().await;
+            assert!(
+                matches!(count, Ok(1)),
+                "{counts} lost, call {call}: {count:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn silent_server_without_a_version_still_recovers() {
     let fake = Fake::start(Script {
         version: None,
