@@ -6,6 +6,7 @@ pub mod effects;
 pub mod engine;
 pub mod kraken;
 pub mod lcd;
+pub mod migrate;
 pub mod openrgb;
 pub mod overlay;
 pub mod render;

@@ -110,6 +110,11 @@ impl Settings {
         &self.map
     }
 
+    /// True while settings.json has not been read, so what it holds is unknown.
+    pub(crate) fn unread(&self) -> bool {
+        self.unread.is_some()
+    }
+
     /// Lays `partial` over the settings and returns what they were before.
     pub fn merge(&mut self, partial: &Map<String, Value>) -> Map<String, Value> {
         let previous = self.map.clone();

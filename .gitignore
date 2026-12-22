@@ -24,3 +24,6 @@ desktop.ini
 
 # Rust build output
 target/
+
+# Saved LevelDB folders the tests read; their *.log files are data.
+!crates/core/tests/fixtures/**/*.log
