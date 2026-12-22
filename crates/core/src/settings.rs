@@ -12,11 +12,40 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 pub struct Settings {
     map: Map<String, Value>,
+    /// Set while settings.json has not been read: what this session changed, to
+    /// go on top of the file once it can be.
+    unread: Option<Map<String, Value>>,
 }
 
 impl Settings {
-    /// The saved settings over the defaults, after the one-time fixes.
+    /// The saved settings over the defaults, after the one-time fixes. If the
+    /// file can't be read the app still starts, on the defaults, and leaves the
+    /// file alone until it can.
     pub fn load(s: &Store) -> Self {
+        match s.try_read(SETTINGS) {
+            Ok(file) => {
+                let (mut settings, fixed) = Settings::from_file(file);
+                if fixed {
+                    if let (_, Err(e)) = settings.save(s) {
+                        s.log(&format!("could not save settings: {e}"));
+                    }
+                }
+                settings
+            }
+            Err(e) => {
+                s.log(&format!(
+                    "could not read {SETTINGS}, using the defaults: {e}"
+                ));
+                let (mut settings, _) = Settings::from_file(Map::new());
+                settings.unread = Some(Map::new());
+                settings
+            }
+        }
+    }
+
+    /// The defaults with the file's values over them. True if a one-time fix
+    /// changed something.
+    fn from_file(file: Map<String, Value>) -> (Self, bool) {
         let mut map = object(json!({
             "dramGapMs": 33,      // RAM refresh (SMBus write gap) - 30 fps
             "gpuKeepAliveMin": 0, // forced GPU Direct-mode re-apply interval; 0 = off
@@ -27,17 +56,13 @@ impl Settings {
             "krakenRingMode": "live",
             "krakenRingFps": 5,
         }));
-        map.extend(s.read(SETTINGS));
+        map.extend(file);
         // GPU keep-alive has no switch in the UI any more (the 2-minute check
         // re-applies Direct mode only when a card actually drops out of it).
         map.insert("gpuKeepAliveMin".into(), json!(0));
-        let mut settings = Settings { map };
-        if settings.apply_fixes() {
-            if let Err(e) = settings.save(s) {
-                s.log(&format!("could not save settings: {e}"));
-            }
-        }
-        settings
+        let mut settings = Settings { map, unread: None };
+        let fixed = settings.apply_fixes();
+        (settings, fixed)
     }
 
     /// Moves settings from older versions on, each step once. True if anything
@@ -88,8 +113,11 @@ impl Settings {
     /// Lays `partial` over the settings and returns what they were before.
     pub fn merge(&mut self, partial: &Map<String, Value>) -> Map<String, Value> {
         let previous = self.map.clone();
-        self.map
-            .extend(partial.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let changes = partial.iter().map(|(k, v)| (k.clone(), v.clone()));
+        if let Some(unread) = &mut self.unread {
+            unread.extend(changes.clone());
+        }
+        self.map.extend(changes);
         previous
     }
 
@@ -108,8 +136,25 @@ impl Settings {
         self.map.get("autoStart") != Some(&Value::Bool(false))
     }
 
-    fn save(&self, s: &Store) -> io::Result<()> {
-        s.write(SETTINGS, &Value::Object(self.map.clone()))
+    /// Writes settings.json, first reading it if that has not worked yet: the
+    /// defaults must never replace settings that were only out of reach. The
+    /// note is for the log, which the caller writes once it holds no lock.
+    fn save(&mut self, s: &Store) -> (Option<String>, io::Result<()>) {
+        let mut note = None;
+        if let Some(changes) = &self.unread {
+            let file = match s.read_quietly(SETTINGS) {
+                Ok((file, read_note)) => {
+                    note = read_note;
+                    file
+                }
+                Err(e) => return (None, Err(e)),
+            };
+            let (mut settings, _) = Settings::from_file(file);
+            settings.map.extend(changes.clone());
+            *self = settings;
+        }
+        let saved = s.write(SETTINGS, &Value::Object(self.map.clone()));
+        (note, saved)
     }
 }
 
@@ -147,11 +192,14 @@ impl Shared {
     /// Merges and saves under one lock, so that two callers can't undo each
     /// other's change. Returns the previous settings.
     pub fn update_settings(&self, partial: &Map<String, Value>) -> Map<String, Value> {
-        let (previous, saved) = {
+        let (previous, (note, saved)) = {
             let mut settings = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
             let previous = settings.merge(partial);
             (previous, settings.save(&self.store))
         };
+        if let Some(note) = note {
+            self.store.log(&note);
+        }
         if let Err(e) = saved {
             self.store.log(&format!("could not save settings: {e}"));
         }
@@ -324,5 +372,51 @@ mod tests {
         shared.emit("conn-lost", json!("gone"));
         let event = rx.try_recv().unwrap();
         assert_eq!((event.name, event.payload), ("conn-lost", json!("gone")));
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_not_replaced_by_defaults() {
+        let d = TestDir::new();
+        d.block(SETTINGS);
+        let shared = Shared::new(d.0.dir.clone());
+        assert_eq!(shared.settings.lock().unwrap().get()["theme"], "dark");
+
+        d.unblock(SETTINGS, r#"{"theme":"light","mine":1,"krakenRingFps":2}"#);
+        let prev = shared.update_settings(&partial(json!({"accent": "#000000"})));
+        assert_eq!(prev["theme"], "dark");
+        let saved = d.0.read(SETTINGS);
+        assert_eq!(saved["theme"], "light");
+        assert_eq!(saved["mine"], 1);
+        assert_eq!(saved["krakenRingFps"], 2);
+        assert_eq!(saved["accent"], "#000000");
+        // The file's older form gets its one-time fixes like any other load.
+        assert_eq!(saved["ringModeFix3"], true);
+        assert_eq!(shared.settings.lock().unwrap().get()["theme"], "light");
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_file_stays_unreadable() {
+        let d = TestDir::new();
+        d.block(SETTINGS);
+        let shared = Shared::new(d.0.dir.clone());
+
+        shared.update_settings(&partial(json!({"theme": "light"})));
+        let prev = shared.update_settings(&partial(json!({"accent": "#000000"})));
+        assert_eq!(prev["theme"], "light");
+        assert_eq!(shared.settings.lock().unwrap().get()["accent"], "#000000");
+        assert!(d.0.dir.join(SETTINGS).is_dir());
+        assert!(d.text("app.log").contains("could not save settings"));
+
+        d.unblock(
+            SETTINGS,
+            r##"{"theme":"dark","accent":"#111111","mine":1}"##,
+        );
+        shared.update_settings(&partial(json!({"autoStart": false})));
+        let saved = d.0.read(SETTINGS);
+        // Everything changed this session stays on top of the file.
+        assert_eq!(saved["theme"], "light");
+        assert_eq!(saved["accent"], "#000000");
+        assert_eq!(saved["autoStart"], false);
+        assert_eq!(saved["mine"], 1);
     }
 }

@@ -352,9 +352,26 @@ pub mod profiles {
             || ["__proto__", "constructor", "prototype"].contains(&name)
     }
 
-    /// Everything in profiles.json.
+    /// Everything in profiles.json, for showing. Saving goes through
+    /// `read_for_change`.
     pub fn load(store: &Store) -> Map<String, Value> {
         store.read(PROFILES)
+    }
+
+    /// A file that is going to be saved or acted on; `what` names it for the
+    /// user.
+    fn read_for_change(
+        store: &Store,
+        file: &str,
+        what: &str,
+    ) -> Result<Map<String, Value>, String> {
+        store.try_read(file).map_err(|e| {
+            store.log(&format!("could not read {file}: {e}"));
+            format!(
+                "Could not read {what} ({file}), so nothing was changed. \
+                 Another program may be using the file; try again."
+            )
+        })
     }
 
     /// Saves what the listed devices show now. Returns all the profile names.
@@ -368,7 +385,7 @@ pub mod profiles {
             return Err(BAD_NAME.into());
         }
         let by_key = merge_states(devices, states, Map::new());
-        let mut all = load(store);
+        let mut all = read_for_change(store, PROFILES, "your saved profiles")?;
         all.insert(name.into(), json!({"version": 2, "byKey": by_key}));
         let names = js_order(all.keys().map(|k| (k, ())))
             .into_iter()
@@ -390,8 +407,11 @@ pub mod profiles {
         if bad_name(name) {
             return Err(NOT_FOUND.into());
         }
-        let all = load(store);
+        let all = read_for_change(store, PROFILES, "your saved profiles")?;
         let profile = all.get(name).and_then(Value::as_object).ok_or(NOT_FOUND)?;
+        // Read before anything changes: the profile is only applied if it can
+        // also be saved without losing the looks of absent devices.
+        let saved = read_for_change(store, STATE, "your saved lighting")?;
         let by_key = profile
             .get("byKey")
             .filter(|v| truthy(v) && profile.get("version").and_then(Value::as_f64) == Some(2.0));
@@ -408,7 +428,7 @@ pub mod profiles {
                 .filter_map(|(id, s)| Some((id.clone(), s.as_object()?.clone().into())))
                 .collect();
         }
-        let saved = merge_states(devices, states, store.read(STATE));
+        let saved = merge_states(devices, states, saved);
         if let Err(e) = store.write(STATE, &saved) {
             store.log(&format!("could not save device states: {e}"));
         }
@@ -837,5 +857,54 @@ mod tests {
         let d = TestDir::new();
         std::fs::create_dir(d.0.dir.join("profiles.json.tmp")).unwrap();
         assert!(profiles::save(&d.0, "Night", &[], &States::new()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_profile_waits_out_a_short_lock() {
+        let d = TestDir::new();
+        let lock = d.block_briefly("profiles.json", r#"{"Kept":{"version":2,"byKey":{}}}"#);
+        let names = profiles::save(&d.0, "Night", &[], &States::new());
+        lock.join().unwrap();
+        assert_eq!(names.unwrap(), ["Kept", "Night"]);
+    }
+
+    #[test]
+    fn an_unreadable_profiles_file_is_not_saved_over() {
+        let d = TestDir::new();
+        d.block("profiles.json");
+        let error = profiles::save(&d.0, "Night", &[], &States::new()).unwrap_err();
+        assert!(
+            error.starts_with("Could not read your saved profiles"),
+            "{error}"
+        );
+        let error = profiles::apply(&d.0, "Night", &[], &mut States::new()).unwrap_err();
+        assert!(
+            error.starts_with("Could not read your saved profiles"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_profile_is_not_applied_over_unreadable_device_states() {
+        let d = TestDir::new();
+        let devices = vec![device(0, "A", "")];
+        let night = states(json!({"0": {"enabled": true, "effectId": "fire", "params": {}}}));
+        profiles::save(&d.0, "Night", &devices, &night).unwrap();
+        d.block("state.json");
+
+        let mut now = states(json!({"0": {"enabled": true, "effectId": "wave", "params": {}}}));
+        let error = profiles::apply(&d.0, "Night", &devices, &mut now).unwrap_err();
+        assert!(
+            error.starts_with("Could not read your saved lighting"),
+            "{error}"
+        );
+        assert_eq!(now["0"].effect_id, "wave");
+
+        d.unblock("state.json", r#"{"gone":{"effectId":"comet"}}"#);
+        profiles::apply(&d.0, "Night", &devices, &mut now).unwrap();
+        let saved = d.0.read("state.json");
+        assert_eq!(saved["gone"]["effectId"], "comet");
+        assert_eq!(saved["A"]["effectId"], "fire");
     }
 }

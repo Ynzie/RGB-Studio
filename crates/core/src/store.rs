@@ -7,7 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SETTINGS: &str = "settings.json";
 pub const STATE: &str = "state.json";
@@ -23,31 +24,48 @@ pub struct Store {
 }
 
 impl Store {
-    /// Never fails: a file that is missing or damaged reads as empty, so the app
-    /// starts with its defaults. A damaged one is first copied to `<file>.bad`.
+    /// For showing only: never fails, so a file that can't be read looks like
+    /// an empty one. Never write back what this returns - use `try_read`.
     pub fn read(&self, file: &str) -> Map<String, Value> {
-        let bytes = match fs::read(self.dir.join(file)) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    self.log(&format!("could not read {file}: {e}"));
-                }
-                return Map::new();
-            }
+        self.try_read(file).unwrap_or_else(|e| {
+            self.log(&format!("could not read {file}: {e}"));
+            Map::new()
+        })
+    }
+
+    /// For anything that saves the file again. Only a missing or damaged file
+    /// reads as empty; an error means the content is unknown and must be left
+    /// alone. A damaged file is first copied to `<file>.bad`.
+    pub fn try_read(&self, file: &str) -> io::Result<Map<String, Value>> {
+        let (map, note) = self.read_quietly(file)?;
+        if let Some(note) = note {
+            self.log(&note);
+        }
+        Ok(map)
+    }
+
+    /// `try_read` that hands back what there is to log, for a caller holding a
+    /// lock.
+    pub(crate) fn read_quietly(
+        &self,
+        file: &str,
+    ) -> io::Result<(Map<String, Value>, Option<String>)> {
+        let Some(bytes) = read_bytes(&self.dir.join(file))? else {
+            return Ok((Map::new(), None));
         };
         if let Some(map) = parse(&bytes) {
-            return map;
+            return Ok((map, None));
         }
         let kept = {
             let _lock = lock_writes();
             self.keep_damaged(file, &bytes)
         };
-        match kept {
-            Ok(true) => self.log(&format!("{file} is damaged, kept a copy as {file}.bad")),
-            Ok(false) => {} // copied on an earlier read
-            Err(e) => self.log(&format!("{file} is damaged and could not be copied: {e}")),
-        }
-        Map::new()
+        let note = match kept {
+            Ok(true) => Some(format!("{file} is damaged, kept a copy as {file}.bad")),
+            Ok(false) => None, // copied on an earlier read
+            Err(e) => Some(format!("{file} is damaged and could not be copied: {e}")),
+        };
+        Ok((Map::new(), note))
     }
 
     /// Replaces the file in one step: if anything fails the old one stays.
@@ -59,12 +77,10 @@ impl Store {
         let path = self.dir.join(file);
         // A damaged file is the only copy of the user's setup until it is
         // copied, and one that can't be read might be damaged.
-        match fs::read(&path) {
-            Ok(old) if parse(&old).is_none() => {
+        if let Some(old) = read_bytes(&path)? {
+            if parse(&old).is_none() {
                 self.keep_damaged(file, &old)?;
             }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
         }
         replace(&path, text.as_bytes())
     }
@@ -101,6 +117,22 @@ impl Store {
         }
         replace(&bad, bytes)?;
         Ok(true)
+    }
+}
+
+/// The file's content, or None if there is no file. Antivirus, backup and sync
+/// tools hold files for a moment, so an error is retried for about 250 ms.
+fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut waits = [10, 20, 40, 80, 100].into_iter();
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => match waits.next() {
+                Some(ms) => thread::sleep(Duration::from_millis(ms)),
+                None => return Err(e),
+            },
+        }
     }
 }
 
@@ -186,6 +218,33 @@ pub(crate) mod test_dir {
 
         pub(crate) fn text(&self, file: &str) -> String {
             std::fs::read_to_string(self.0.dir.join(file)).unwrap()
+        }
+
+        /// Puts something unreadable where the file should be: a folder gives
+        /// a real read error.
+        pub(crate) fn block(&self, file: &str) {
+            std::fs::create_dir(self.0.dir.join(file)).unwrap();
+        }
+
+        /// Ends the error, leaving the real file.
+        pub(crate) fn unblock(&self, file: &str, text: &str) {
+            std::fs::remove_dir(self.0.dir.join(file)).unwrap();
+            self.put(file, text);
+        }
+
+        /// A read error that clears by itself after a moment, as a short lock
+        /// does. A link to a folder can be swapped for the file in one step, so
+        /// the file is never seen as missing.
+        #[cfg(unix)]
+        pub(crate) fn block_briefly(&self, file: &str, text: &str) -> std::thread::JoinHandle<()> {
+            let path = self.0.dir.join(file);
+            std::os::unix::fs::symlink(&self.0.dir, &path).unwrap();
+            let ready = self.0.dir.join("ready");
+            std::fs::write(&ready, text).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::fs::rename(ready, path).unwrap();
+            })
         }
 
         pub(crate) fn has(&self, file: &str) -> bool {
