@@ -86,6 +86,15 @@ pub struct Release {
     pub page: String,
 }
 
+/// A downloaded installer that matched its checksum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Installer {
+    pub path: PathBuf,
+    /// What it has to match again when it is run: until then others could
+    /// change the file. Lower case.
+    pub sha256: String,
+}
+
 pub struct Updater {
     cfg: UpdaterConfig,
     fetch: Arc<dyn Fetch>,
@@ -219,7 +228,7 @@ impl Updater {
 
     /// Downloads the release the last check found and verifies it. The app then
     /// runs the file, and calls `install_failed` if it can't.
-    pub async fn download(&self) -> Result<PathBuf, String> {
+    pub async fn download(&self) -> Result<Installer, String> {
         let release = {
             let mut state = self.state();
             if state.phase != Phase::Idle {
@@ -394,7 +403,7 @@ impl Updater {
         Err("too many redirects".into())
     }
 
-    async fn fetch_installer(&self, release: &Release) -> Result<PathBuf, String> {
+    async fn fetch_installer(&self, release: &Release) -> Result<Installer, String> {
         const ANY: &str = "application/octet-stream";
         let response = self.open(&release.sum_url, ANY).await?;
         let sum = read_all(response, MAX_CHECKSUM).await?;
@@ -420,6 +429,7 @@ impl Updater {
             .join(format!("{SAVED_AS}{}.exe", release.version));
         // A few chunks may wait for a slow disk.
         let (parts, queue) = mpsc::channel(8);
+        let sha256 = expected.clone();
         let writer = spawn_blocking(move || save(turn, path, &expected, queue));
         let received = self.receive(release, response.body, total, parts).await;
         // Waited for even after a failure: the files are gone once it ends.
@@ -427,7 +437,10 @@ impl Updater {
         received?;
         let mut saved = saved.map_err(|e| save_error(io::Error::other(e)))??;
         saved.keep = true;
-        Ok(saved.path.clone())
+        Ok(Installer {
+            path: saved.path.clone(),
+            sha256,
+        })
     }
 
     /// Hands the installer to the writer as it arrives.
@@ -538,6 +551,9 @@ fn save(
     };
     if let Some(dir) = saved.path.parent() {
         fs::create_dir_all(dir).map_err(save_error)?;
+        if is_link(dir) {
+            return Err("the updates folder is a link - not installing from it".into());
+        }
     }
     // The app runs elevated and anyone can write to this folder, so what is at
     // these names (a link to some other file, say) is removed, never written
@@ -689,8 +705,17 @@ fn first_2000(text: &str) -> String {
         .collect()
 }
 
+/// True for a link or a junction. The app runs elevated, so it must not work in
+/// a folder that someone else picked by putting a link in place of ours.
+pub fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 /// Removes installers from earlier updates, and what was left of broken ones.
 fn clean_up(dir: &Path) {
+    if is_link(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

@@ -334,9 +334,11 @@ async fn status_json_matches_v111() {
         "application/vnd.github+json"
     );
 
-    let path = rig.updater.download().await.unwrap();
-    assert_eq!(path, rig.dir.join(NAME));
-    assert_eq!(std::fs::read(&path).unwrap(), INSTALLER);
+    let installer = rig.updater.download().await.unwrap();
+    assert_eq!(installer.path, rig.dir.join(NAME));
+    assert_eq!(std::fs::read(&installer.path).unwrap(), INSTALLER);
+    // for the app to check once more when it has the file to itself
+    assert_eq!(installer.sha256, hex(INSTALLER));
     assert_eq!(rig.files(), [NAME]);
     let step =
         |progress: u64| json!({"state": "downloading", "version": "1.2.0", "progress": progress});
@@ -1019,6 +1021,29 @@ async fn links_in_the_update_folder_are_not_followed() {
     rig.updater.download().await.unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
     assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+}
+
+/// The same for the folder itself: neither the clean-up nor a download may work
+/// in the folder it leads to.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_folder_that_is_a_link_is_refused() {
+    let data = DataDir::new();
+    let elsewhere = data.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join(NAME), "keep me").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, data.0.join("updates")).unwrap();
+
+    let rig = Rig::new(github(), &data);
+    assert_eq!(std::fs::read(elsewhere.join(NAME)).unwrap(), b"keep me");
+    rig.updater.check(false).await;
+    let error = rig.updater.download().await.unwrap_err();
+    assert_eq!(
+        error,
+        "the updates folder is a link - not installing from it"
+    );
+    assert_eq!(std::fs::read(elsewhere.join(NAME)).unwrap(), b"keep me");
+    assert_eq!(rig.files(), [NAME]);
 }
 
 #[tokio::test]
