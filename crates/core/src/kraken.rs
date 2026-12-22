@@ -158,10 +158,13 @@ impl SpecialDevices {
     }
 
     /// A settings command (kb_scan, kb_save, kb_restore) for the keyboard. Like
-    /// `keyboard().request`, but answers at once on a PC without one: its driver
+    /// `keyboard().request`, but starts no driver on a PC without a keyboard: it
     /// would leave the request open until it times out.
     pub async fn ask_keyboard(&self, msg: Value, limit: Duration) -> Result<Value, String> {
-        if lock(&self.known).keyboard == Some(false) {
+        // A driver that runs is asked all the same: it may have opened a keyboard
+        // that was plugged in since the last look at the hardware.
+        let absent = lock(&self.known).keyboard == Some(false);
+        if absent && !self.keyboard.running() {
             return Err("MonsGeek keyboard not found (plug it in with the cable).".into());
         }
         self.keyboard.request(msg, limit).await

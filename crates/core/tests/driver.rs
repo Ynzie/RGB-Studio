@@ -940,6 +940,34 @@ async fn an_absent_keyboard_is_not_asked() {
     assert_eq!(ask(2).await.unwrap()["echo"]["n"], 2);
 }
 
+#[tokio::test]
+async fn a_running_keyboard_driver_is_asked_whatever_the_last_check_said() {
+    let echo = Echo::new(KEYBOARD, &[]);
+    let bench = Bench::new("live", &no_driver(), &echo.driver);
+    let changes = || bench.list_changes.load(Ordering::SeqCst);
+    bench.special.set_present(None, Some(true));
+    until("listed", || changes() == 1).await;
+    // Unplugged during a check and plugged back in: the driver has it open
+    // again long before the next check.
+    bench.special.set_present(None, Some(false));
+    assert!(bench.device("monsgeek-he").is_some());
+    let ask = |msg: Value| bench.special.ask_keyboard(msg, LONG);
+    assert_eq!(ask(json!({"n": 1})).await.unwrap()["echo"]["n"], 1);
+    // Also while it is looking for it.
+    let gone = json!({"ok": false, "event": "error", "error": "unplugged"});
+    ask(json!({"event": gone})).await.unwrap();
+    until("gone", || changes() == 2).await;
+    assert_eq!(ask(json!({"n": 2})).await.unwrap()["echo"]["n"], 2);
+
+    // Once it has stopped it isn't started for a keyboard that isn't there.
+    ask(json!({"exit": true})).await.unwrap_err();
+    assert_eq!(
+        ask(json!({"n": 3})).await.unwrap_err(),
+        "MonsGeek keyboard not found (plug it in with the cable)."
+    );
+    assert_eq!(echo.starts(), 1);
+}
+
 // ---------- with the engine ----------
 
 struct Started;
