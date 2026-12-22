@@ -30,6 +30,13 @@ enum Step {
     Hang,
     /// Changes the .part file once all of it is written.
     Tamper(PathBuf, u64),
+    /// Once the .part file is there, puts a link to `target` at `at`.
+    #[cfg(unix)]
+    Link {
+        part: PathBuf,
+        target: PathBuf,
+        at: PathBuf,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -127,6 +134,13 @@ impl Body for Chunks {
                     let mut bytes = std::fs::read(&part).unwrap();
                     bytes[0] ^= 1;
                     std::fs::write(&part, bytes).unwrap();
+                }
+                #[cfg(unix)]
+                Step::Link { part, target, at } => {
+                    while !part.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    std::os::unix::fs::symlink(target, at).unwrap();
                 }
             }
         }
@@ -869,4 +883,156 @@ async fn callbacks_may_call_back_and_panic() {
     updater.check(false).await;
     updater.download().await.unwrap();
     assert_eq!(seen.lock().unwrap().last().unwrap()["state"], "error");
+}
+
+/// A check held at the server, then started as the app would.
+fn held_release(fake: &Fake) -> Arc<Semaphore> {
+    let gate = Arc::new(Semaphore::new(0));
+    fake.set(
+        LATEST,
+        Reply {
+            hold: Some(gate.clone()),
+            ..ok(release("v1.2.0").to_string())
+        },
+    );
+    gate
+}
+
+fn start_check(rig: &Rig) -> tokio::task::JoinHandle<Value> {
+    let updater = rig.updater.clone();
+    tokio::spawn(async move { updater.check(true).await })
+}
+
+async fn give_up(check: tokio::task::JoinHandle<Value>) {
+    check.abort();
+    assert!(check.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_dropped_manual_check_puts_the_status_back() {
+    let data = DataDir::new();
+    let fake = github();
+    fake.set(LATEST, ok(release("v1.1.1").to_string()));
+    let rig = Rig::new(fake.clone(), &data);
+    let before = rig.updater.check(false).await;
+    rig.seen();
+
+    held_release(&fake);
+    let check = start_check(&rig);
+    until(|| fake.asked().len() == 2).await;
+    give_up(check).await;
+    assert_eq!(rig.updater.status(), before);
+    assert_eq!(rig.seen(), [json!({"state": "checking"}), before.clone()]);
+
+    fake.set(
+        LATEST,
+        Reply {
+            fail: Some("no network"),
+            ..Reply::default()
+        },
+    );
+    assert_eq!(rig.updater.check(false).await, before);
+}
+
+#[tokio::test]
+async fn a_dropped_check_leaves_another_ones_checking() {
+    // the one that is waiting its turn, then the one at the server
+    for drop_first in [false, true] {
+        let data = DataDir::new();
+        let fake = github();
+        let gate = held_release(&fake);
+        let rig = Rig::new(fake.clone(), &data);
+        let first = start_check(&rig);
+        until(|| fake.asked().len() == 1).await;
+        let second = start_check(&rig);
+        until(|| rig.statuses.lock().unwrap().len() == 2).await;
+        let (dropped, kept) = if drop_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        give_up(dropped).await;
+        assert_eq!(rig.updater.status(), json!({"state": "checking"}));
+        gate.add_permits(2);
+        assert_eq!(kept.await.unwrap()["state"], "available");
+        assert_eq!(rig.updater.status()["state"], "available");
+    }
+}
+
+#[tokio::test]
+async fn two_dropped_checks_restore_what_was_there_before_both() {
+    let data = DataDir::new();
+    let fake = github();
+    held_release(&fake);
+    let rig = Rig::new(fake.clone(), &data);
+    let first = start_check(&rig);
+    until(|| fake.asked().len() == 1).await;
+    let second = start_check(&rig);
+    until(|| rig.statuses.lock().unwrap().len() == 2).await;
+    give_up(second).await;
+    give_up(first).await;
+    assert_eq!(rig.updater.status(), json!({"state": "idle"}));
+    assert_eq!(rig.seen().last().unwrap(), &json!({"state": "idle"}));
+}
+
+#[tokio::test]
+async fn a_checksum_with_a_byte_order_mark_is_read() {
+    let (rig, _data) = Rig::found().await;
+    let sum = format!("\u{feff}{}  RGB-Studio-Setup.exe\r\n", hex(INSTALLER));
+    rig.fake
+        .set(&format!("{CDN}/RGB-Studio-Setup.exe.sha256"), ok(sum));
+    rig.updater.download().await.unwrap();
+}
+
+/// The app runs as admin and anyone can write to the update folder, so a link
+/// left there must not lead a write elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_in_the_update_folder_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let (rig, data) = Rig::found().await;
+    let target = data.0.join("precious");
+    std::fs::write(&target, "keep me").unwrap();
+    std::fs::create_dir_all(&rig.dir).unwrap();
+    let part = rig.dir.join(format!("{NAME}.part"));
+    let path = rig.dir.join(NAME);
+    symlink(&target, &part).unwrap();
+    symlink(&target, &path).unwrap();
+    rig.updater.download().await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(rig.files(), [NAME]);
+
+    // one that turns up at the final name during the download
+    rig.updater.install_failed("x");
+    rig.fake.set(
+        &format!("{CDN}/RGB-Studio-Setup.exe"),
+        steps(vec![
+            Step::Chunk(INSTALLER.into()),
+            Step::Link {
+                part,
+                target: target.clone(),
+                at: path.clone(),
+            },
+        ]),
+    );
+    rig.updater.download().await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+}
+
+#[tokio::test]
+async fn a_folder_in_the_way_is_a_save_error() {
+    for name in [NAME.to_string(), format!("{NAME}.part")] {
+        let (rig, _data) = Rig::found().await;
+        let inside = rig.dir.join(&name).join("x");
+        std::fs::create_dir_all(&inside).unwrap();
+        let error = rig.updater.download().await.unwrap_err();
+        assert!(
+            error.starts_with("couldn\u{2019}t save the installer: "),
+            "{error}"
+        );
+        assert!(inside.is_dir());
+        assert_eq!(rig.files(), [name]);
+    }
 }

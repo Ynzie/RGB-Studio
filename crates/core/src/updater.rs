@@ -101,6 +101,10 @@ struct State {
     status: Value,
     latest: Option<Release>,
     phase: Phase,
+    /// Manual checks that have not ended.
+    looking: usize,
+    /// What the status was before they showed `checking`.
+    before_looking: Value,
     /// Statuses `on_status` has not had yet.
     unsent: VecDeque<Value>,
     sending: bool,
@@ -153,6 +157,8 @@ impl Updater {
                 status: json!({"state": "idle"}),
                 latest: None,
                 phase: Phase::Idle,
+                looking: 0,
+                before_looking: Value::Null,
                 unsent: VecDeque::new(),
                 sending: false,
             }),
@@ -175,9 +181,8 @@ impl Updater {
         if self.state().phase != Phase::Idle {
             return self.status();
         }
-        if manual {
-            self.show_if_idle(json!({"state": "checking"}));
-        }
+        // Declared before `turn`, so it is dropped after the turn is given up.
+        let _looking = manual.then(|| self.look());
         let turn = if manual {
             self.checking.lock().await
         } else {
@@ -283,14 +288,22 @@ impl Updater {
         let _ = catch_unwind(AssertUnwindSafe(|| (self.cfg.log)(line)));
     }
 
-    fn show_if_idle(&self, status: Value) {
+    /// Shows `checking` for as long as the returned value lives, or until there
+    /// is a result.
+    fn look(&self) -> Looking<'_> {
         {
             let mut state = self.state();
+            state.looking += 1;
             if state.phase == Phase::Idle {
-                state.show(status);
+                if state.status["state"] != "checking" {
+                    state.before_looking = state.status.clone();
+                }
+                state.show(json!({"state": "checking"}));
             }
         }
+        let looking = Looking(self);
         self.send_statuses();
+        looking
     }
 
     /// Calls `on_status` with no lock held. Whoever gets here first sends for
@@ -386,7 +399,9 @@ impl Updater {
         let response = self.open(&release.sum_url, ANY).await?;
         let sum = read_all(response, MAX_CHECKSUM).await?;
         let sum = String::from_utf8_lossy(&sum);
-        let sum: String = sum.trim().chars().take(64).collect();
+        // Some editors start a file with a byte order mark.
+        let sum = sum.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        let sum: String = sum.chars().take(64).collect();
         if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("the release has no valid checksum".into());
         }
@@ -442,6 +457,24 @@ impl Updater {
         }
         let _ = writer.send(Part::End).await;
         Ok(())
+    }
+}
+
+/// A manual check, ended or given up. The last one to go must not leave
+/// `checking` behind.
+struct Looking<'a>(&'a Updater);
+
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.state();
+            state.looking -= 1;
+            if state.looking == 0 && state.status["state"] == "checking" {
+                let before = state.before_looking.clone();
+                state.show(before);
+            }
+        }
+        self.0.send_statuses();
     }
 }
 
@@ -506,9 +539,17 @@ fn save(
     if let Some(dir) = saved.path.parent() {
         fs::create_dir_all(dir).map_err(save_error)?;
     }
-    let _ = fs::remove_file(&saved.path); // from an earlier try
-                                          // Declared after `saved`, so closed before the file is removed.
-    let mut file = File::create(&saved.part).map_err(save_error)?;
+    // The app runs elevated and anyone can write to this folder, so what is at
+    // these names (a link to some other file, say) is removed, never written
+    // through. The rename below replaces in the same way.
+    let _ = fs::remove_file(&saved.path);
+    let _ = fs::remove_file(&saved.part);
+    // Declared after `saved`, so closed before the file is removed.
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&saved.part)
+        .map_err(save_error)?;
     let mut hash = Sha256::new();
     loop {
         match queue.blocking_recv() {
