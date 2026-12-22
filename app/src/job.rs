@@ -1,0 +1,241 @@
+//! Helper programs: started without a console window, and ended with the app.
+//!
+//! They join a job object that Windows closes with our process, whichever way
+//! that ends. A helper left behind would keep its device to itself and lock out
+//! the next start. The installer and what the user opens must not join it.
+
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A command that shows no console window.
+pub fn quiet(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    command
+}
+
+/// Runs a helper to its end, or ends it when the time is up. Blocks.
+pub fn output(mut command: Command, job: Option<&Job>, limit: Duration) -> io::Result<Output> {
+    let end = Instant::now() + limit;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(job) = job {
+        job.add(&child);
+    }
+    let stdout = read(child.stdout.take());
+    let stderr = read(child.stderr.take());
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "it took too long"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Something it started may still hold the pipes, so not for ever.
+    let rest = |from: mpsc::Receiver<Vec<u8>>| {
+        from.recv_timeout(Duration::from_secs(1))
+            .unwrap_or_default()
+    };
+    Ok(Output {
+        status,
+        stdout: rest(stdout),
+        stderr: rest(stderr),
+    })
+}
+
+/// Reads on another thread, so that a full pipe never stops the helper.
+fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (done, wait) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all);
+            let _ = done.send(all); // fails if nobody waits any more
+        });
+    }
+    wait
+}
+
+#[cfg(windows)]
+pub use object::{Job, Process};
+
+#[cfg(windows)]
+mod object {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    /// A started process, as std and tokio have it.
+    pub trait Process {
+        fn handle(&self) -> Option<RawHandle>;
+    }
+
+    impl Process for std::process::Child {
+        fn handle(&self) -> Option<RawHandle> {
+            Some(self.as_raw_handle())
+        }
+    }
+
+    impl Process for tokio::process::Child {
+        fn handle(&self) -> Option<RawHandle> {
+            self.raw_handle()
+        }
+    }
+
+    /// Clones share one job. What is in it ends with the last of them, or with
+    /// our process.
+    #[derive(Clone)]
+    pub struct Job(Arc<OwnedHandle>);
+
+    impl Job {
+        pub fn new() -> windows::core::Result<Job> {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let from: *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = &limits;
+            // SAFETY: the handle is new and only ours, and the size is that of
+            // the structure.
+            unsafe {
+                let handle = CreateJobObjectW(None, None)?;
+                let job = Job(Arc::new(OwnedHandle::from_raw_handle(handle.0)));
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    from.cast::<c_void>(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )?;
+                Ok(job)
+            }
+        }
+
+        fn handle(&self) -> HANDLE {
+            HANDLE(self.0.as_raw_handle())
+        }
+
+        /// Right after starting it. Fails only for one that has ended already.
+        pub fn add(&self, process: &impl Process) {
+            if let Some(process) = process.handle() {
+                // SAFETY: both handles are open for as long as they are borrowed.
+                let _ = unsafe { AssignProcessToJobObject(self.handle(), HANDLE(process)) };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::job::quiet;
+        use crate::paths;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+
+        fn sleeper() -> std::process::Child {
+            let mut command = quiet(paths::system().join("ping.exe"));
+            command.args(["-n", "60", "127.0.0.1"]);
+            command.stdout(std::process::Stdio::null()).spawn().unwrap()
+        }
+
+        fn is_in(child: &std::process::Child, job: &Job) -> bool {
+            let mut result = Default::default();
+            // SAFETY: both handles are open.
+            unsafe {
+                IsProcessInJob(
+                    HANDLE(child.as_raw_handle()),
+                    Some(job.handle()),
+                    &mut result,
+                )
+            }
+            .unwrap();
+            result.as_bool()
+        }
+
+        #[test]
+        fn helpers_end_with_the_job_and_others_do_not() {
+            let job = Job::new().unwrap();
+            let (mut helper, mut other) = (sleeper(), sleeper());
+            job.add(&helper);
+            assert!(is_in(&helper, &job));
+            assert!(!is_in(&other, &job));
+            assert!(helper.try_wait().unwrap().is_none());
+            drop(job.clone()); // one of two handles
+            assert!(helper.try_wait().unwrap().is_none());
+
+            drop(job);
+            let end = Instant::now() + Duration::from_secs(10);
+            while helper.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < end, "still running");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(other.try_wait().unwrap().is_none());
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+    }
+}
+
+/// Only Windows has job objects. This one is for the tests elsewhere.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct Job;
+
+#[cfg(not(windows))]
+impl Job {
+    pub fn add<T>(&self, _process: &T) {}
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        let mut command = quiet("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn output_of_a_helper() {
+        let long = Duration::from_secs(20);
+        // more than a pipe holds
+        let script = "head -c 300000 /dev/zero; echo why >&2; exit 3";
+        let done = output(shell(script), Some(&Job), long).unwrap();
+        assert_eq!(done.status.code(), Some(3));
+        assert_eq!(done.stdout.len(), 300_000);
+        assert_eq!(done.stderr, b"why\n");
+        assert!(output(quiet("no-such-program"), None, long).is_err());
+    }
+
+    #[test]
+    fn a_helper_that_hangs_is_ended() {
+        let started = Instant::now();
+        let error = output(shell("sleep 30"), None, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // and one that leaves something behind doesn't hold us up
+        let started = Instant::now();
+        output(shell("sleep 30 & echo x"), None, Duration::from_secs(20)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}

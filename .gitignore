@@ -9,6 +9,7 @@ bin/LHM/
 
 # Personal: keys, logs, diagnostics, old stuff
 src/local-config.json
+app/local-config.json
 diagnostics/
 _archive/
 *.log
@@ -24,6 +25,8 @@ desktop.ini
 
 # Rust build output
 target/
+app/gen/
+app/permissions/
 
 # Saved LevelDB folders the tests read; their *.log files are data.
 !crates/core/tests/fixtures/**/*.log

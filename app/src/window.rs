@@ -1,0 +1,228 @@
+//! The window. Closing or minimizing it only hides it, and the app goes on in
+//! the tray. The page of a hidden window is unloaded after a while: it takes
+//! more memory than all the rest.
+
+use rgb_core::settings::Shared;
+use rgb_studio_lib::launcher;
+use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+use tauri::utils::config::Color;
+use tauri::webview::NewWindowResponse;
+use tauri::{
+    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{sleep, timeout};
+
+pub const LABEL: &str = "main";
+const UNLOAD_AFTER: Duration = Duration::from_secs(10 * 60);
+
+pub struct MainWindow(Arc<Inner>);
+
+struct Inner {
+    app: AppHandle,
+    shared: Arc<Shared>,
+    /// Held while the window is shown, made or taken away.
+    changing: AsyncMutex<()>,
+    /// Counts how often it was shown or hidden, so that only the last time it
+    /// was hidden leads to unloading.
+    turn: AtomicU64,
+}
+
+impl MainWindow {
+    pub fn new(app: &AppHandle, shared: Arc<Shared>) -> MainWindow {
+        MainWindow(Arc::new(Inner {
+            app: app.clone(),
+            shared,
+            changing: AsyncMutex::default(),
+            turn: AtomicU64::new(0),
+        }))
+    }
+}
+
+fn inner(app: &AppHandle) -> Option<Arc<Inner>> {
+    app.try_state::<MainWindow>().map(|window| window.0.clone())
+}
+
+/// Brings the window to the front, and makes it first if there is none.
+pub fn show(app: &AppHandle) {
+    if let Some(inner) = inner(app) {
+        inner.turn.fetch_add(1, Ordering::Relaxed);
+        tauri::async_runtime::spawn(async move { inner.show().await });
+    }
+}
+
+/// The app was opened again while it runs (Start menu, desktop, task).
+pub fn show_again(app: &AppHandle) {
+    if let Some(inner) = inner(app) {
+        let data = inner.shared.store.dir.clone();
+        // The hand-off has done its work.
+        tauri::async_runtime::spawn_blocking(move || {
+            launcher::take_show_request(&data, launcher::now())
+        });
+    }
+    show(app);
+}
+
+/// A click on the tray icon.
+pub fn toggle(app: &AppHandle) {
+    let window = app.get_webview_window(LABEL);
+    let visible = window
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+    if visible {
+        hide(app);
+    } else {
+        show(app);
+    }
+}
+
+pub fn hide(app: &AppHandle) {
+    let (Some(inner), Some(window)) = (inner(app), app.get_webview_window(LABEL)) else {
+        return;
+    };
+    let _ = window.hide();
+    let turn = inner.turn.fetch_add(1, Ordering::Relaxed) + 1;
+    tauri::async_runtime::spawn(async move {
+        sleep(UNLOAD_AFTER).await;
+        inner.unload(turn).await;
+    });
+}
+
+impl Inner {
+    async fn show(self: Arc<Self>) {
+        let _changing = self.changing.lock().await;
+        let inner = self.clone();
+        // Both wait for the UI thread.
+        let done = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(window) = inner.app.get_webview_window(LABEL) {
+                let _ = window.unminimize();
+                window.show()?;
+                window.set_focus()
+            } else {
+                inner.create().map(drop)
+            }
+        });
+        let error = match done.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let shared = self.shared.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            shared
+                .store
+                .log(&format!("could not open the window: {error}"));
+            crate::studio::tell_user(&format!("The window could not be opened: {error}"));
+        });
+    }
+
+    async fn unload(&self, turn: u64) {
+        let _changing = self.changing.lock().await;
+        if self.turn.load(Ordering::Relaxed) != turn {
+            return; // shown again meanwhile
+        }
+        let Some(window) = self.app.get_webview_window(LABEL) else {
+            return;
+        };
+        let _ = window.destroy();
+        // Until it is gone, a new one with its name can't be made.
+        let gone = async {
+            while self.app.get_webview_window(LABEL).is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(10), gone).await;
+    }
+
+    fn create(&self) -> tauri::Result<WebviewWindow> {
+        let background = {
+            let settings = self.shared.settings.lock();
+            let settings = settings.unwrap_or_else(PoisonError::into_inner);
+            theme_background(settings.get().get("theme"))
+        };
+        let app = self.app.clone();
+        let window = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::default())
+            .title("RGB Studio")
+            .inner_size(1280.0, 820.0)
+            .center()
+            .decorations(false)
+            .background_color(background)
+            // The UI is one local page: it never navigates away, opens windows
+            // or takes in files that are dropped on it.
+            .on_navigation(is_our_page)
+            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .disable_drag_drop_handler()
+            .browser_accelerator_keys(cfg!(debug_assertions))
+            .general_autofill_enabled(false)
+            .build()?;
+        let shared = self.shared.clone();
+        window.with_webview(move |webview| {
+            if let Err(e) = close_off(&webview.controller()) {
+                tauri::async_runtime::spawn_blocking(move || {
+                    shared.store.log(&format!("webview settings: {e}"));
+                });
+            }
+        })?;
+        window.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                hide(&app);
+            }
+            WindowEvent::Resized(_) => {
+                let window = app.get_webview_window(LABEL);
+                if window.is_some_and(|w| w.is_minimized().unwrap_or(false)) {
+                    hide(&app);
+                }
+            }
+            _ => {}
+        });
+        Ok(window)
+    }
+}
+
+/// What the page's own code can't be trusted to refuse: files dropped on it,
+/// and the browser's menu with its "reload" and "save as".
+fn close_off(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller4;
+    use windows::core::Interface;
+    // SAFETY: called on the thread the webview belongs to.
+    unsafe {
+        let settings = controller.CoreWebView2()?.Settings()?;
+        settings.SetAreDefaultContextMenusEnabled(false)?;
+        settings.SetIsStatusBarEnabled(false)?;
+        controller
+            .cast::<ICoreWebView2Controller4>()?
+            .SetAllowExternalDrop(false)
+    }
+}
+
+/// The address of the bundled page.
+fn is_our_page(url: &Url) -> bool {
+    let place = (url.scheme(), url.host_str(), url.port(), url.path());
+    matches!(
+        place,
+        (
+            "http" | "https",
+            Some("tauri.localhost"),
+            None,
+            "/" | "/index.html"
+        )
+    )
+}
+
+/// The page's background in each theme, so that the window opens in it.
+fn theme_background(theme: Option<&Value>) -> Color {
+    let (r, g, b) = match theme.and_then(Value::as_str) {
+        Some("kara") => (0x0c, 0x09, 0x11),
+        Some("kaleb") => (0x0b, 0x09, 0x09),
+        Some("james") => (0x08, 0x0c, 0x0a),
+        Some("dnarte") => (0x07, 0x09, 0x0f),
+        Some("medal") => (0x0a, 0x0b, 0x08),
+        _ => (0x0b, 0x0b, 0x10), // ynzie
+    };
+    Color(r, g, b, 255)
+}

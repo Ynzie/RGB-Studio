@@ -1,0 +1,67 @@
+[package]
+name = "rgb-studio"
+description = "RGB Studio"
+authors = ["Anthony"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Everything that doesn't need the window toolkit. It builds and is tested on
+# Linux too; the Windows parts of it are only there on Windows.
+[lib]
+name = "rgb_studio_lib"
+
+# The app itself, for Windows only. No tests here: a test program that links the
+# window toolkit doesn't start without the app's manifest.
+[[bin]]
+name = "rgb-studio"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+rgb-core = { path = "../crates/core" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+url = "2"
+
+# All of these accept Rust 1.92. Tauri's dialog plugin no longer does, so the
+# library it is made of is used directly.
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+rfd = { version = "0.18", default-features = false }
+sha2 = "0.10"
+# There is no development server, so every build serves the page it was built with.
+tauri = { version = "2.13", features = ["custom-protocol", "protocol-asset", "tray-icon"] }
+tauri-plugin-global-shortcut = "2.4"
+tauri-plugin-single-instance = "2.5"
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Not only for Windows: Cargo looks at the machine that builds, not at the one
+# the app is for.
+[build-dependencies]
+serde_json = "1"
+tauri-build = "2.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
