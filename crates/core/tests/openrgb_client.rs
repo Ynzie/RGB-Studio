@@ -308,9 +308,65 @@ async fn a_late_reply_is_dropped() {
 }
 
 #[tokio::test]
+async fn a_late_reply_is_dropped_while_another_request_is_answered() {
+    let fake = Fake::start(with_keyboard()).await;
+    let (client, _events) = connect(&fake).await;
+    fake.script.lock().unwrap().delay = [
+        (DATA, Duration::from_millis(30)),
+        (COUNT, Duration::from_millis(120)),
+    ]
+    .into();
+    // The data reply arrives while the count is waiting, the count after it.
+    let other = tokio::spawn({
+        let client = client.clone();
+        async move { client.controller(0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(client.controller_count().await.is_err());
+    assert!(other.await.unwrap().is_ok());
+    {
+        let mut script = fake.script.lock().unwrap();
+        script.delay.clear();
+        script.controllers.push(keyboard());
+    }
+    assert_eq!(client.controller_count().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_server_slower_than_the_limit_never_passes_off_an_old_reply() {
+    // Version requests as slow as the rest, or answered at once.
+    for (ms, slow_calls, slow_version) in [(130, 3, true), (130, 4, false), (160, 5, true)] {
+        let fake = Fake::start(Script {
+            numbered_counts: Some(0),
+            ..Script::default()
+        })
+        .await;
+        let (client, _events) = connect(&fake).await;
+        let slow = Duration::from_millis(ms);
+        let mut delay = vec![(COUNT, slow)];
+        if slow_version {
+            delay.push((VERSION, slow));
+        }
+        fake.script.lock().unwrap().delay = delay.into_iter().collect();
+        let mut answers = 0;
+        for call in 1..=slow_calls + 8 {
+            // It speeds up again, with a backlog still to send.
+            if call == slow_calls + 1 {
+                fake.script.lock().unwrap().delay.clear();
+            }
+            if let Ok(answered) = client.controller_count().await {
+                assert_eq!(answered, call, "{ms} ms, {slow_calls} slow calls");
+                answers += 1;
+            }
+        }
+        assert!(answers >= 3, "{ms} ms: only {answers} answers");
+    }
+}
+
+#[tokio::test]
 async fn gets_back_in_step_after_a_stretch_of_silence() {
     // How many count requests and marker requests the server drops.
-    for (counts, markers) in [(2, 1), (3, 2)] {
+    for (counts, markers) in [(2, 1), (3, 2), (6, 4)] {
         let fake = Fake::start(with_keyboard()).await;
         let (client, _events) = connect(&fake).await;
         fake.script.lock().unwrap().ignore = [(COUNT, counts), (VERSION, markers)].into();

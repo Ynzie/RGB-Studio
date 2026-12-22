@@ -98,8 +98,15 @@ struct Outgoing {
 /// A request on the wire. Once nobody waits for it any more, it stays here to
 /// swallow its reply if that turns up late.
 struct Pending {
+    /// Counts up in the order sent.
+    seq: u64,
     key: Key,
     reply: oneshot::Sender<Vec<u8>>,
+    /// A version reply has arrived since this was sent.
+    version_seen: bool,
+    /// After that, a reply that could have been this one's went to a request
+    /// already given up on.
+    overtaken: bool,
 }
 
 struct State {
@@ -109,8 +116,7 @@ struct State {
     /// In the order sent, which is the order OpenRGB answers in.
     pending: VecDeque<Pending>,
     answers_version: bool,
-    /// Replies received so far.
-    replies: u64,
+    next_seq: u64,
 }
 
 impl State {
@@ -121,17 +127,48 @@ impl State {
             .map_err(|_| ClientError::Closed)
     }
 
-    fn ask(&mut self, key: Key, body: &[u8]) -> Result<oneshot::Receiver<Vec<u8>>, ClientError> {
+    fn ask(
+        &mut self,
+        key: Key,
+        body: &[u8],
+    ) -> Result<(u64, oneshot::Receiver<Vec<u8>>), ClientError> {
         self.send(proto::packet(key.0, key.1, body), false)?;
         let (reply, answer) = oneshot::channel();
-        self.pending.push_back(Pending { key, reply });
-        Ok(answer)
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending.push_back(Pending {
+            seq,
+            key,
+            reply,
+            version_seen: false,
+            overtaken: false,
+        });
+        Ok((seq, answer))
+    }
+
+    /// Called when a request has timed out. Replies name no request, so one
+    /// that OpenRGB dropped can leave every later reply going to the request
+    /// before its own, for good. The sign of it: while this one waited, a
+    /// version reply arrived and then a reply like the one it wanted, and an
+    /// abandoned request took that. A server that is merely slow spends longer
+    /// than the limit between the two.
+    ///
+    /// Only what was sent before is forgotten: this request stays, in case its
+    /// reply is still coming. Every request waits equally long, so those still
+    /// waiting, and their markers, were sent after it.
+    fn resync(&mut self, seq: u64) {
+        if self.pending.iter().any(|p| p.seq == seq && p.overtaken) {
+            self.pending
+                .retain(|p| p.seq >= seq || !p.reply.is_closed());
+        }
     }
 
     fn deliver(&mut self, key: Key, body: Vec<u8>) {
-        self.replies += 1;
         if key == VERSION_KEY {
             self.answers_version = true;
+            for p in &mut self.pending {
+                p.version_seen = true;
+            }
         }
         let Some(at) = self.pending.iter().position(|p| p.key == key) else {
             return;
@@ -143,7 +180,10 @@ impl State {
         let hit = newer.pop_front();
         self.pending.append(&mut newer);
         if let Some(hit) = hit {
-            let _ = hit.reply.send(body);
+            if hit.reply.send(body).is_err() {
+                let same = self.pending.iter_mut().filter(|p| p.key == key);
+                same.for_each(|p| p.overtaken = p.version_seen);
+            }
         }
     }
 }
@@ -222,7 +262,7 @@ impl Client {
                 events: Some(events),
                 pending: VecDeque::new(),
                 answers_version: false,
-                replies: 0,
+                next_seq: 0,
             }),
             queued_frames: AtomicUsize::new(0),
             stop,
@@ -319,7 +359,7 @@ impl Client {
         body: &[u8],
         limit: Duration,
     ) -> Result<Vec<u8>, ClientError> {
-        let (answer, replies_before) = {
+        let (seq, answer) = {
             let mut state = self.handle.0.state();
             let abandoned = |p: &Pending| p.key == key && p.reply.is_closed();
             if state.pending.iter().any(abandoned) {
@@ -332,20 +372,12 @@ impl Client {
                     state.pending.retain(|p| !abandoned(p));
                 }
             }
-            (state.ask(key, body)?, state.replies)
+            state.ask(key, body)?
         };
-        // Bound first, so the receiver is gone by the time it is looked for.
-        let waited = timeout(limit, answer).await;
-        match waited {
+        match timeout(limit, answer).await {
             Ok(reply) => reply.map_err(|_| ClientError::Closed),
             Err(_) => {
-                // OpenRGB is talking, just not to us: an abandoned request it
-                // dropped may be taking the replies meant for later ones, and
-                // would go on doing so. Forget them all to get back in step.
-                let mut state = self.handle.0.state();
-                if state.replies != replies_before {
-                    state.pending.retain(|p| !p.reply.is_closed());
-                }
+                self.handle.0.state().resync(seq);
                 Err(ClientError::Timeout)
             }
         }

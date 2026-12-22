@@ -158,6 +158,11 @@ pub struct Script {
     /// Sit on the next reply to this command and send it just before the reply
     /// to whatever comes next, like a server that was busy for a while.
     pub hold: Option<u32>,
+    /// How long a command's reply takes. Like a busy server, nothing else is
+    /// read until it has gone.
+    pub delay: HashMap<u32, Duration>,
+    /// Answer count requests with 1, 2, 3..., to show which one a reply is for.
+    pub numbered_counts: Option<u32>,
     /// Send replies a few bytes at a time.
     pub split: bool,
 }
@@ -169,6 +174,8 @@ impl Default for Script {
             controllers: Vec::new(),
             ignore: HashMap::new(),
             hold: None,
+            delay: HashMap::new(),
+            numbered_counts: None,
             split: false,
         }
     }
@@ -259,6 +266,8 @@ async fn serve(
     seen: mpsc::UnboundedSender<Packet>,
     mut orders: broadcast::Receiver<Order>,
 ) {
+    // OpenRGB sends each reply at once.
+    stream.set_nodelay(true).unwrap();
     let (mut read, mut write) = stream.into_split();
     // Reading has its own task so an order can't cut a packet in half.
     let (incoming, mut received) = mpsc::unbounded_channel();
@@ -283,7 +292,11 @@ async fn serve(
             p = received.recv() => {
                 let Some(p) = p else { break };
                 let (reply, split) = answer(&p, &mut script.lock().unwrap(), &mut held);
+                let delay = script.lock().unwrap().delay.get(&p.command).copied();
                 let _ = seen.send(p);
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
                 if split {
                     for chunk in reply.chunks(7) {
                         let _ = write.write_all(chunk).await;
@@ -306,7 +319,16 @@ fn answer(p: &Packet, script: &mut Script, held: &mut Vec<u8>) -> (Vec<u8>, bool
     let first = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
     let body = match p.command {
         VERSION => script.version.map(|v| v.to_le_bytes().to_vec()),
-        COUNT => Some((script.controllers.len() as u32).to_le_bytes().to_vec()),
+        COUNT => {
+            let count = match &mut script.numbered_counts {
+                Some(n) => {
+                    *n += 1;
+                    *n
+                }
+                None => script.controllers.len() as u32,
+            };
+            Some(count.to_le_bytes().to_vec())
+        }
         DATA => script
             .controllers
             .get(p.device as usize)
