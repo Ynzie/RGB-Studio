@@ -11,6 +11,7 @@
 //!     trigger is the "Start with Windows" tray option.
 
 use base64::Engine as _;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,6 +106,26 @@ pub fn take_show_request(data: &Path, now: u64) -> bool {
     let _ = fs::remove_file(&flag);
     let asked = text.trim().parse().unwrap_or(0);
     now.saturating_sub(asked) < SHOW_FOR
+}
+
+/// The names among these that Microsoft's WebView2 takes its settings from.
+/// Windows doesn't tell upper from lower case in them.
+fn webview_settings(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let ours = |name: &OsString| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        name.starts_with("WEBVIEW2_")
+    };
+    names.filter(ours).collect()
+}
+
+/// WebView2 loads its program from wherever such a variable says, into our own
+/// process. Any program can set one for the user, and the scheduled task passes
+/// it on to us, with admin rights. Call this before anything else runs.
+#[cfg(windows)]
+pub fn forget_webview_settings() {
+    for name in webview_settings(std::env::vars_os().map(|(name, _)| name)) {
+        std::env::remove_var(name);
+    }
 }
 
 #[cfg(windows)]
@@ -253,6 +274,34 @@ mod tests {
 
         std::fs::write(&flag, "junk").unwrap();
         assert!(!take_show_request(&t.0, 1_000_000));
+    }
+
+    #[test]
+    fn settings_for_the_webview_are_found_in_any_case() {
+        let names = [
+            "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+            "webview2_additional_browser_arguments",
+            "WebView2_Anything_New",
+            "PATH",
+            "MY_WEBVIEW2_X",
+            "WEBVIEW",
+            "",
+        ];
+        let found = webview_settings(names.iter().map(OsString::from));
+        assert_eq!(found, names[..3]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_for_the_webview_are_forgotten() {
+        // Only this test and the function look at these.
+        std::env::set_var("WebView2_Browser_Executable_Folder", "C:\\evil");
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--x");
+        forget_webview_settings();
+        let left = |name| std::env::var_os(name);
+        assert_eq!(left("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"), None);
+        assert_eq!(left("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"), None);
+        assert!(left("PATH").is_some());
     }
 
     #[cfg(windows)]

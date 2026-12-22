@@ -36,6 +36,7 @@ mod app {
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     pub fn main() {
+        launcher::forget_webview_settings(); // first, while there is one thread
         let data = paths::data_dir();
         log_panics(data.clone());
         let Ok(exe) = std::env::current_exe() else {
