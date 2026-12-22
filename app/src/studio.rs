@@ -550,7 +550,10 @@ impl Studio {
         };
         let started = blocking(move || installer::run(&installer)).await;
         match started.and_then(|started| started) {
-            Ok(()) => quit(&self.app),
+            Ok(held) => {
+                std::mem::forget(held); // stays locked until our process ends
+                quit(&self.app);
+            }
             Err(e) => self.updater.install_failed(&e),
         }
     }

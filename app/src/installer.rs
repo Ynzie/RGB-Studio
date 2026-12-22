@@ -1,6 +1,8 @@
 //! Runs a downloaded update. It gets our admin rights and lies in a folder that
-//! every program of the user can write to, so it is held open while it is
-//! checked and started: nobody can change, rename or replace it meanwhile.
+//! every program of the user can write to, so it is held open from before the
+//! check until the installer has ended: nobody can change, rename or replace it
+//! meanwhile. An installer opens its own file again to unpack it, some time
+//! after it was started.
 
 use rgb_core::updater::{is_link, Installer};
 use sha2::{Digest, Sha256};
@@ -11,25 +13,30 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_SHARE_READ,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 /// Checks the installer once more and starts it. It ends this app itself, and
 /// is in no job of ours, so it goes on after that. Blocks while it reads.
-pub fn run(installer: &Installer) -> Result<(), String> {
+///
+/// Keep what this returns until our process ends. After an error the file is
+/// free again for the next try.
+pub fn run(installer: &Installer) -> Result<Held, String> {
     let held = Held::open(installer)?;
     held.start(&["/S", "--force-run"])
         .map_err(|e| format!("couldn\u{2019}t start the installer: {e}"))?;
-    Ok(())
+    Ok(held)
 }
 
 /// A checked file that can't change for as long as this exists.
-struct Held {
+#[must_use]
+pub struct Held {
     file: File,
 }
 
@@ -72,14 +79,37 @@ impl Held {
         }
     }
 
-    fn start(&self, args: &[&str]) -> io::Result<std::process::Child> {
-        Command::new(self.path()?)
+    fn start(&self, args: &[&str]) -> io::Result<Child> {
+        let installer = Command::new(self.path()?)
             .args(args)
             .current_dir(crate::paths::system())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn()?;
+        // Failing is no reason to stop: then the file is held by us alone.
+        let _ = self.share_with(&installer);
+        Ok(installer)
+    }
+
+    /// Has the installer hold the file as well. It never learns of this handle,
+    /// so the file stays as it is until that process has ended, also when ours
+    /// ends first.
+    fn share_with(&self, installer: &Child) -> windows::core::Result<()> {
+        let mut theirs = HANDLE::default();
+        // SAFETY: all handles are open. The new one belongs to the other
+        // process, so there is nothing to close here.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(self.file.as_raw_handle()),
+                HANDLE(installer.as_raw_handle()),
+                &mut theirs,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
     }
 }
 
@@ -122,8 +152,12 @@ mod tests {
 
     /// Any program will do; this one ends by itself without input.
     fn download(t: &TestDir) -> Installer {
+        download_as(t, "cmd.exe")
+    }
+
+    fn download_as(t: &TestDir, program: &str) -> Installer {
         let path = t.file("updates/RGB-Studio-Setup-9.9.9.exe");
-        let program = fs::read(crate::paths::system().join("cmd.exe")).unwrap();
+        let program = fs::read(crate::paths::system().join(program)).unwrap();
         fs::write(&path, &program).unwrap();
         let hash = Sha256::digest(&program);
         Installer {
@@ -152,17 +186,68 @@ mod tests {
         fs::rename(&other, file).unwrap();
     }
 
+    fn assert_locked(t: &TestDir, file: &Path) {
+        assert!(OpenOptions::new().write(true).open(file).is_err());
+        assert!(fs::rename(file, t.0.join("moved.exe")).is_err());
+        assert!(fs::rename(t.file("updates/other.exe"), file).is_err());
+        assert!(fs::remove_file(file).is_err());
+        // An installer reads its own file, and lets others read it too.
+        let its_own = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(file);
+        assert!(its_own.is_ok());
+    }
+
+    #[test]
+    fn the_installer_stays_locked_after_the_start() {
+        let t = TestDir::new();
+        let installer = download(&t);
+        let held = run(&installer).unwrap();
+        // Also when that program has ended, and for as long as we hold it.
+        sleep(Duration::from_millis(500));
+        assert_locked(&t, &installer.path);
+        drop(held);
+    }
+
+    #[test]
+    fn a_running_installer_keeps_its_own_file_locked() {
+        let t = TestDir::new();
+        let installer = download_as(&t, "ping.exe");
+        let held = Held::open(&installer).unwrap();
+        let mut child = held.start(&["-n", "60", "127.0.0.1"]).unwrap();
+        drop(held); // as when our process ends
+        assert!(child.try_wait().unwrap().is_none());
+        assert_locked(&t, &installer.path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_file(&installer.path).unwrap();
+    }
+
+    #[test]
+    fn an_installer_that_does_not_start_is_let_go() {
+        let t = TestDir::new();
+        let mut installer = download(&t);
+        let content = b"not a program";
+        fs::write(&installer.path, content).unwrap();
+        let hash = Sha256::digest(content);
+        installer.sha256 = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let error = run(&installer).err().unwrap();
+        assert!(error.starts_with("couldn\u{2019}t start"), "{error}");
+        fs::remove_file(&installer.path).unwrap(); // the next try writes it again
+    }
+
     #[test]
     fn a_changed_installer_is_not_started() {
         let t = TestDir::new();
         let installer = download(&t);
         fs::write(&installer.path, "something else").unwrap();
         assert_eq!(
-            run(&installer).unwrap_err(),
+            run(&installer).err().unwrap(),
             "installer changed on disk - not installing it"
         );
         fs::remove_file(&installer.path).unwrap();
-        let error = run(&installer).unwrap_err();
+        let error = run(&installer).err().unwrap();
         assert!(error.starts_with("couldn\u{2019}t open"), "{error}");
     }
 
@@ -196,7 +281,7 @@ mod tests {
             ..installer
         };
         assert_eq!(
-            run(&through).unwrap_err(),
+            run(&through).err().unwrap(),
             "the updates folder is a link - not installing from it"
         );
     }
