@@ -19,6 +19,7 @@ pub mod paths;
 pub mod power;
 pub mod python;
 pub mod sensors;
+pub mod unload;
 
 #[cfg(test)]
 mod testdir;

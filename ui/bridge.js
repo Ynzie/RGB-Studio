@@ -72,7 +72,7 @@
   const applyAll = (partial) => look(ALL, { partial },
     `${ALL} ${sets(partial)}`, (cmd) => cmd === SET || cmd === ALL);
 
-  const titleBar = line(ask), brightness = line(tell), orientation = line(tell);
+  const titleBar = line(ask), keepPage = line(ask), brightness = line(tell), orientation = line(tell);
   const overlaySettings = line(tell), overlaySwitch = line(tell);
 
   // ---- Events ----
@@ -127,6 +127,8 @@
       minimize: () => ask('window_minimize'),
       toggleMaximize: () => ask('window_toggle_maximize'),
       hide: () => ask('window_hide'),
+      // Whether the page has changes that would be lost with it.
+      keepPage: (keep) => keepPage('window_keep_page', { keep: !!keep }, 'keep'),
     },
     setTitleBar: (bg) => titleBar('app_titlebar', { bg }, 'bg'),
     openLogs: () => ask('app_open_logs'),

@@ -5,8 +5,8 @@
 use rgb_core::settings::Shared;
 use rgb_studio_lib::bounds::{self, Bounds, Rect, Screen};
 use rgb_studio_lib::launcher;
+use rgb_studio_lib::unload::{Unload, Unloading};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::utils::config::Color;
@@ -18,7 +18,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, timeout};
 
 pub const LABEL: &str = "main";
-const UNLOAD_AFTER: Duration = Duration::from_secs(10 * 60);
 
 pub struct MainWindow(Arc<Inner>);
 
@@ -27,9 +26,7 @@ struct Inner {
     shared: Arc<Shared>,
     /// Held while the window is shown, made or taken away.
     changing: AsyncMutex<()>,
-    /// Counts how often it was shown or hidden, so that only the last time it
-    /// was hidden leads to unloading.
-    turn: AtomicU64,
+    unloading: Unloading,
     /// Where the window was before it was taken away. Not kept for the next
     /// start of the app.
     last: Mutex<Option<Bounds>>,
@@ -41,7 +38,7 @@ impl MainWindow {
             app: app.clone(),
             shared,
             changing: AsyncMutex::default(),
-            turn: AtomicU64::new(0),
+            unloading: Unloading::default(),
             last: Mutex::default(),
         }))
     }
@@ -54,7 +51,7 @@ fn inner(app: &AppHandle) -> Option<Arc<Inner>> {
 /// Brings the window to the front, and makes it first if there is none.
 pub fn show(app: &AppHandle) {
     if let Some(inner) = inner(app) {
-        inner.turn.fetch_add(1, Ordering::Relaxed);
+        inner.unloading.shown();
         tauri::async_runtime::spawn(async move { inner.show().await });
     }
 }
@@ -88,11 +85,15 @@ pub fn hide(app: &AppHandle) {
         return;
     };
     let _ = window.hide();
-    let turn = inner.turn.fetch_add(1, Ordering::Relaxed) + 1;
-    tauri::async_runtime::spawn(async move {
-        sleep(UNLOAD_AFTER).await;
-        inner.unload(turn).await;
-    });
+    let turn = inner.unloading.hidden();
+    tauri::async_runtime::spawn(async move { Unloading::wait(|| inner.unload(turn)).await });
+}
+
+/// The page has changes that aren't saved yet, or hasn't any more.
+pub fn keep_page(app: &AppHandle, keep: bool) {
+    if let Some(inner) = inner(app) {
+        inner.unloading.keep(keep);
+    }
 }
 
 impl Inner {
@@ -123,13 +124,14 @@ impl Inner {
         });
     }
 
-    async fn unload(&self, turn: u64) {
+    async fn unload(&self, turn: u64) -> Unload {
         let _changing = self.changing.lock().await;
-        if self.turn.load(Ordering::Relaxed) != turn {
-            return; // shown again meanwhile
+        let answer = self.unloading.check(turn);
+        if answer != Unload::Now {
+            return answer;
         }
         let Some(window) = self.app.get_webview_window(LABEL) else {
-            return;
+            return answer;
         };
         if let Some(bounds) = window.hwnd().ok().and_then(bounds::of) {
             *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(bounds);
@@ -142,9 +144,11 @@ impl Inner {
             }
         };
         let _ = timeout(Duration::from_secs(10), gone).await;
+        answer
     }
 
     fn create(&self) -> tauri::Result<WebviewWindow> {
+        self.unloading.new_page();
         let background = {
             let settings = self.shared.settings.lock();
             let settings = settings.unwrap_or_else(PoisonError::into_inner);

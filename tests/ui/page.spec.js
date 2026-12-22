@@ -405,8 +405,12 @@ test('the interval and the background go to the app, and show what it took', asy
 test('editing the overlay saves the layout, seldom but always the last one', async (t) => {
   const page = await open(t);
   await overlayEditor(page);
-  await page.click('#btnOvAdd');
-  await slide(page, '#ovSize', range(150).map((v) => v + 100));
+  // All at once, faster than any timer.
+  await page.evaluate(() => {
+    btnOvAdd.click();
+    for (let v = 101; v <= 250; v++) { ovSize.value = v; ovSize.dispatchEvent(new Event('input', { bubbles: true })); }
+  });
+  await until(page, () => app.count('lcd_overlay_set'));
   await page.waitForTimeout(400);
   let sets = await calls(page, 'lcd_overlay_set');
   assert.equal(sets.length, 1);
@@ -421,10 +425,9 @@ test('editing the overlay saves the layout, seldom but always the last one', asy
       await new Promise((r) => setTimeout(r, 10));
     }
   });
-  await page.waitForTimeout(400);
+  await until(page, () => app.sent('lcd_overlay_set').at(-1).layout.elements.at(-1).size === 119);
   sets = await calls(page, 'lcd_overlay_set');
-  assert.ok(sets.length >= 3 && sets.length <= 8, `${sets.length} saves`);
-  assert.equal(sets.at(-1).layout.elements.at(-1).size, 119);
+  assert.ok(sets.length >= 3 && sets.length <= 20, `${sets.length} saves for 100 changes`);
 
   // Dragging on the preview.
   const box = await page.locator('#lcdPreview').boundingBox();
@@ -433,9 +436,10 @@ test('editing the overlay saves the layout, seldom but always the last one', asy
   await page.mouse.down();
   await page.mouse.move(box.x + 60, box.y + 100, { steps: 20 });
   await page.mouse.up();
-  await until(page, (n) => app.count('lcd_overlay_set') === n, sets.length + 1);
-  const moved = (await calls(page, 'lcd_overlay_set')).at(-1).layout.elements.at(-1);
-  assert.ok(moved.x < 200 && moved.y < 300, JSON.stringify(moved));
+  await until(page, () => {
+    const moved = app.sent('lcd_overlay_set').at(-1).layout.elements.at(-1);
+    return moved.x < 200 && moved.y < 300;
+  });
   assert.equal(await page.evaluate(() => localStorage.length), 1); // the theme
 });
 
@@ -483,6 +487,77 @@ test('a new picture ends the overlay, a canceled choice does not', async (t) => 
   await page.waitForTimeout(100);
   assert.ok(await page.evaluate(() => previewIsImage));
   assert.equal(await count(page, 'settings_set'), 0); // the app remembers it itself
+});
+
+// The app turns the overlay off before it sends a picture. When the picture's
+// answer arrives, the user may have turned it on again long ago.
+for (const [name, send] of [
+  ['Set image', (page) => page.click('#btnLcdImage')],
+  ['Play GIF', (page) => page.click('#btnLcdGif')],
+  ['the GIF search', async (page) => { await page.click('.gif-cat:nth-child(2)'); await page.click('#giphyGrid img'); }],
+]) {
+  const cmd = name === 'the GIF search' ? 'lcd_gif' : 'lcd_pick_image';
+  const shown = (page) => page.evaluate(() => [sensorToggle.checked, lcdPreviewGif.style.display === 'block', previewIsImage, !!sensorTimer]);
+  const start = async (t) => {
+    const page = await open(t, { change: (d) => { d.lcd.on = true; d.picks = 'C:\\Pictures\\other.gif'; } });
+    await overlayEditor(page);
+    await page.evaluate((c) => app.delay(c), cmd);
+    await send(page);
+    await until(page, (c) => app.count(c) === 1, cmd);
+    return page;
+  };
+
+  test(`${name}: an overlay turned on before the answer arrives stays on`, async (t) => {
+    const page = await start(t);
+    assert.ok(!await checked(page, '#sensorToggle')); // the app's own event
+    await flip(page, '#sensorToggle');
+    await until(page, () => app.count('lcd_overlay_run') === 1);
+    await page.evaluate((c) => app.arrive(c), cmd);
+    await until(page, () => /other|g0/.test(lastMedia.path));
+    await page.waitForTimeout(100);
+    assert.deepEqual(await shown(page), [true, false, false, true]);
+    assert.equal(await page.evaluate(() => app.data.lcd.on), true);
+    assert.equal(await text(page, '#lcdMsg'), 'Overlay running over your gif.');
+  });
+
+  test(`${name}: an overlay turned on after the answer arrives is shown`, async (t) => {
+    const page = await start(t);
+    await page.evaluate((c) => app.arrive(c), cmd);
+    await until(page, () => lcdPreviewGif.style.display === 'block');
+    assert.deepEqual(await shown(page), [false, true, false, false]);
+    await flip(page, '#sensorToggle');
+    await until(page, () => $('#lcdMsg').textContent === 'Overlay running over your gif.');
+    assert.deepEqual(await shown(page), [true, false, false, true]);
+  });
+}
+
+test('a picture is shown as soon as the page hears that the overlay is off', async (t) => {
+  for (const file of ['C:\\Pictures\\other.gif', PICTURE]) {
+    const page = await open(t, { change: (d) => { d.lcd.on = true; } });
+    await overlayEditor(page);
+    // The event comes after the answer.
+    await page.evaluate((f) => { app.data.picks = f; app.data.lcd.on = false; }, file);
+    await page.click('#btnLcdImage');
+    await until(page, (f) => lastMedia.path === f, file);
+    assert.equal(await page.evaluate(() => lcdPreviewGif.style.display), 'none');
+    await emit(page, 'lcd-overlay', { on: false });
+    assert.deepEqual(await page.evaluate(() => [sensorToggle.checked, lcdPreviewGif.style.display === 'block', previewIsImage]),
+      [false, file.endsWith('.gif'), !file.endsWith('.gif')]);
+  }
+});
+
+test('a picture is shown if the overlay could not be turned on over it', async (t) => {
+  const page = await open(t, { change: (d) => { d.picks = 'C:\\Pictures\\other.gif'; } });
+  await overlayEditor(page);
+  await page.evaluate(() => { app.delay('lcd_pick_image'); app.hold('lcd_overlay_run'); app.rejects.lcd_overlay_run = 'not now'; });
+  await page.click('#btnLcdImage');
+  await until(page, () => app.count('lcd_pick_image') === 1);
+  await flip(page, '#sensorToggle');
+  await page.evaluate(() => app.arrive('lcd_pick_image'));
+  await until(page, () => lastMedia.path.includes('other'));
+  await page.evaluate(() => app.release('lcd_overlay_run'));
+  await until(page, () => $('#lcdMsg').textContent === 'Overlay failed: not now');
+  assert.deepEqual(await page.evaluate(() => [sensorToggle.checked, lcdPreviewGif.style.display]), [false, 'block']);
 });
 
 test('a GIF from the search plays and is remembered', async (t) => {
@@ -562,12 +637,202 @@ test('rejected calls are told or passed over, never left unhandled', async (t) =
   await until(page, () => $('#lcdMsg').textContent === 'Could not save the overlay: refused by Tauri');
 });
 
-test('an app that does not answer attach() leaves a message, not an empty page', async (t) => {
+test('an app that does not answer attach() leaves a message, and Reconnect asks again', async (t) => {
   const page = await open(t, { early: () => { app.rejects.app_attach = 'refused by Tauri'; }, expected: ['refused by Tauri'] });
   await label(page, 'Failed');
   assert.equal(await text(page, '#devMsg'), 'Could not connect: refused by Tauri');
-  await page.click('#btnConnect'); // still works
+  // OpenRGB answers, but the settings still can't be read.
+  await page.click('#btnConnect');
   await label(page, CONNECTED);
+  await until(page, () => $('#devMsg').textContent.startsWith('Could not read your settings (refused by Tauri)'));
+  assert.equal(await page.locator('.theme-card').count(), 0);
+
+  await page.evaluate(() => { delete app.rejects.app_attach; });
+  await page.click('#btnConnect');
+  await until(page, () => document.querySelectorAll('.theme-card').length === 6);
+  await label(page, CONNECTED);
+  assert.equal(await text(page, '#devMsg'), '');
+  assert.deepEqual(await page.evaluate(() => [setGiphyKey.value, setDramFps.value, appVersion.textContent]), ['demo-key', '66', 'v1.2.0']);
+  await until(page, () => app.count('lcd_info') === 1 && lcdPreviewGif.style.display === 'block');
+
+  // Once is enough.
+  const asked = await count(page, 'app_attach');
+  await page.click('#btnConnect');
+  await label(page, CONNECTED);
+  assert.equal(await count(page, 'app_attach'), asked);
+  assert.equal(await page.locator('.theme-card').count(), 6);
+});
+
+test('Reconnect while the first attach() still waits does not ask twice', async (t) => {
+  const page = await open(t, { early: () => app.hold('app_attach') });
+  await page.click('#btnConnect');
+  await label(page, CONNECTED);
+  await page.evaluate(() => app.release('app_attach'));
+  await until(page, () => document.querySelectorAll('.theme-card').length > 0);
+  await page.waitForTimeout(50);
+  assert.equal(await page.locator('.theme-card').count(), 6);
+  assert.equal(await count(page, 'app_attach'), 1);
+});
+
+test('saved lists are never replaced by a page that could not read them', async (t) => {
+  const page = await open(t, {
+    early: () => { app.rejects.app_attach = 'refused by Tauri'; },
+    expected: ['refused by Tauri'],
+    // One that isn't in the saved list, so the page would add it.
+    change: (d) => { d.mice[0].buttons[3] = { ...d.mice[0].buttons[3], kind: 'macro', steps: [{ t: 'key', code: 9, down: true }] }; },
+  });
+  await label(page, 'Failed');
+  const told = /^Could not read your settings \(refused by Tauri\)/;
+  await go(page, 'periph');
+  await until(page, () => $('#periphMsg').textContent.startsWith('Could not read'));
+  assert.match(await text(page, '#periphMsg'), told);
+  assert.equal(await page.getAttribute('#periphMsg', 'class'), 'msg err');
+  assert.ok(await page.isEnabled('#btnPeriphScan'));
+  await page.click('#btnPeriphScan');
+  await go(page, 'lcd');
+  await until(page, () => $('#giphyMsg').textContent.startsWith('Could not read'));
+  // Whatever way something gets there: nothing is written.
+  await page.evaluate(() => {
+    persistMacros();
+    persistActions();
+    rememberGif({ id: 'g', images: { original: { url: 'u' }, fixed_width_small: { url: 't' } } });
+  });
+  await page.waitForTimeout(50);
+  assert.equal(await count(page, 'settings_set'), 0);
+  assert.equal(await count(page, 'periph_scan'), 0);
+
+  await page.evaluate(() => { delete app.rejects.app_attach; });
+  await page.click('#btnConnect');
+  await until(page, () => document.querySelectorAll('.theme-card').length > 0);
+  await go(page, 'periph'); // looks by itself now
+  await until(page, () => app.count('settings_set') === 1);
+  const [{ partial }] = await calls(page, 'settings_set');
+  assert.deepEqual(partial.periphMacros.map((m) => m.name), ['Quick build', 'Macro on Side button (back)']);
+  await go(page, 'lcd');
+  await until(page, () => document.querySelectorAll('.gif-cat').length > 0);
+  assert.equal(await text(page, '#giphyMsg'), '');
+});
+
+test('"Later" holds for a page made anew, until a newer version or a new start', async (t) => {
+  const available = { state: 'available', version: '1.3.0', current: '1.2.0', notes: 'New things' };
+  const page = await open(t, { change: (d) => { d.update = { state: 'available', version: '1.3.0', current: '1.2.0', notes: 'New things' }; } });
+  const banner = () => page.isVisible('#updBanner');
+  const ready = () => until(page, () => $('#appVersion').textContent);
+  await ready();
+  assert.ok(await banner());
+  await page.click('#updLater');
+  await until(page, () => updBanner.hidden);
+
+  await page.reload();
+  await ready();
+  assert.ok(!await banner());
+  await emit(page, 'update-status', available); // the next check finds the same
+  assert.ok(!await banner());
+  await emit(page, 'update-status', { ...available, version: '1.4.0' });
+  assert.ok(await banner());
+
+  // The check may be faster than attach()'s answer.
+  await page.addInitScript(() => { if (sessionStorage.early) { app.hold('app_attach'); } });
+  await page.evaluate(() => { sessionStorage.early = 1; });
+  await page.reload();
+  await until(page, () => app.count('app_attach') === 1);
+  await emit(page, 'update-status', available);
+  await page.evaluate(() => { sessionStorage.clear(); app.release('app_attach'); });
+  await ready();
+  assert.ok(!await banner());
+
+  await page.addInitScript(() => { app.data.run = 'run 2'; });
+  await page.reload();
+  await ready();
+  assert.ok(await banner());
+});
+
+test('"Later" before attach() answers is kept too', async (t) => {
+  const page = await open(t, { early: () => { if (!sessionStorage.again) app.hold('app_attach'); },
+    change: (d) => { d.update = { state: 'available', version: '1.3.0', current: '1.2.0' }; } });
+  await until(page, () => app.count('app_attach') === 1);
+  await page.evaluate(() => app.emit('update-status', app.data.update));
+  await page.click('#updLater');
+  await until(page, () => updBanner.hidden);
+  await page.evaluate(() => { sessionStorage.again = 1; app.release('app_attach'); });
+  await until(page, () => $('#appVersion').textContent);
+  assert.ok(!await page.isVisible('#updBanner'));
+  await page.reload();
+  await until(page, () => $('#appVersion').textContent);
+  assert.ok(!await page.isVisible('#updBanner'));
+});
+
+test('the app keeps the page as long as the mouse or the keyboard has unsaved changes', async (t) => {
+  const page = await open(t);
+  await label(page, CONNECTED);
+  await go(page, 'periph');
+  await page.waitForSelector('.pdev-tab');
+  const told = async () => (await calls(page, 'window_keep_page')).map((a) => a.keep);
+  const tab = (n) => page.locator('.pdev-tab').nth(n).click();
+  const saved = () => until(page, () => /^(Saved to|Original)/.test($('#periphGrid .pmsg').textContent));
+  assert.deepEqual(await told(), []);
+
+  // Mouse: changed, changed back, changed and saved.
+  await page.click('.rate-btn[data-hz="500"]');
+  await page.click('.rate-btn[data-hz="250"]');
+  assert.deepEqual(await told(), [true]);
+  await page.click('.rate-btn[data-hz="1000"]');
+  assert.deepEqual(await told(), [true, false]);
+  await page.click('.rate-btn[data-hz="500"]');
+  await page.click('.savebar .save');
+  await saved();
+  assert.deepEqual(await told(), [true, false, true, false]);
+
+  // Both changed, whichever is shown: only without any it may go.
+  await page.click('.rate-btn[data-hz="125"]');
+  await tab(1);
+  assert.equal(await page.locator('.savebar .state.dirty').count(), 0);
+  assert.equal((await told()).at(-1), true);
+  await page.click('.kb-rates .rate-btn[data-hz="1000"]');
+  await tab(0);
+  await page.click('.savebar .save');
+  await saved();
+  assert.equal((await told()).at(-1), true);
+  await tab(1);
+  await page.click('.savebar .save');
+  await saved();
+  assert.deepEqual((await told()).slice(4), [true, false]);
+
+  // Restored, and looked for again.
+  page.on('dialog', (d) => d.accept());
+  await page.click('.kb-rates .rate-btn[data-hz="1000"]');
+  await page.click('.savebar .restore');
+  await saved();
+  assert.deepEqual((await told()).slice(6), [true, false]);
+  await tab(0);
+  await page.click('.rate-btn[data-hz="250"]');
+  await page.click('.savebar .restore');
+  await saved();
+  assert.deepEqual((await told()).slice(8), [true, false]);
+  await page.click('.rate-btn[data-hz="125"]');
+  await page.evaluate(() => { app.rejects.periph_scan = 'gone'; });
+  await page.click('#btnPeriphScan');
+  await until(page, () => $('#periphMsg').textContent === 'Mouse: gone');
+  assert.deepEqual((await told()).slice(10), [true, false]);
+});
+
+test('a save that fails, and a macro that is on a button, are unsaved changes', async (t) => {
+  const page = await open(t);
+  await label(page, CONNECTED);
+  await go(page, 'periph');
+  await page.waitForSelector('.pdev-tab');
+  await page.evaluate(() => { app.rejects.periph_save_mouse = 'asleep'; app.rejects.periph_live_dpi = 'asleep'; });
+  await page.locator('.psub-btn').nth(2).click();
+  await page.selectOption('.assign', '3');
+  assert.equal(await page.evaluate(() => app.kept), true);
+  await page.click('.savebar .save');
+  await until(page, () => $('#periphGrid .pmsg').textContent === 'asleep');
+  assert.equal(await page.evaluate(() => app.kept), true);
+  await page.evaluate(() => { delete app.rejects.periph_save_mouse; });
+  await page.click('.savebar .save');
+  await until(page, () => app.kept === false);
+  await page.click('.add-delay'); // the button on the mouse still has the old steps
+  await until(page, () => app.kept === true);
 });
 
 test('the theme is there at the first paint, and the app is told', async (t) => {

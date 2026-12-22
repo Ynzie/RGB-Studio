@@ -742,12 +742,13 @@ showMaximized();
 // window is hidden for long. attach() (see Init) brings everything it shows when
 // it opens, and the events what changes from then on. An event that is faster
 // than attach()'s answer is newer than that answer, so it is noted here.
-const news = { devices: false, hw: false, update: false, restore: false };
+const news = { devices: false, hw: false, update: null, restore: false };
 let connection = null;    // { ok, error }, null while the first attempt runs
 let wasConnected = false;
 const devCountLabel = () => 'Connected \u00b7 ' + devices.length + (devices.length === 1 ? ' device' : ' devices');
 $('#btnConnect').onclick = async () => {
   $('#connLabel').textContent = 'Connecting…';
+  if (attachFailed) attach();
   const r = await window.rgb.connect('127.0.0.1', 6742);
   connection = r;
   if (r.ok) {
@@ -755,6 +756,7 @@ $('#btnConnect').onclick = async () => {
     showConnection();
     renderDevices();
     syncEffectsUiFromState();
+    settingsThere.catch((e) => { $('#devMsg').textContent = noSettings(e); });
   } else {
     $('#connLabel').textContent = 'Failed';
     $('#devMsg').textContent = 'Could not connect: ' + r.error;
@@ -1133,6 +1135,19 @@ let lastMedia = null;
 let bgImage = null;   // preloaded Image element for overlay compositing
 let previewIsImage = false; // the preview shows the picture alone, not the overlay
 
+// Previews the picture the app has just sent. Not while the overlay runs over it:
+// it may have been turned on again before the answer got here.
+let mediaWaits = false;
+function showMedia(text) {
+  mediaWaits = !!sensorTimer;
+  if (mediaWaits) lcdMsg(overlayRunning());
+  else {
+    if (text) lcdMsg(text);
+    if (lastMedia.type === 'gif') showGifPreview(lastMedia.path);
+    else { hideGifPreview(); drawPreviewImage(lastMedia.path); }
+  }
+}
+
 function setLastMedia(type, path) {
   lastMedia = { type, path };
   bgImage = new Image();
@@ -1151,11 +1166,8 @@ function hideGifPreview() {
 $('#btnLcdImage').onclick = async () => {
   const r = await window.rgb.lcd.pickImage();
   if (r.ok) {
-    showOverlay(false); // the app turned it off for the picture
-    lcdMsg((r.path.toLowerCase().endsWith('.gif') ? 'Playing on the LCD: ' : 'Image sent to LCD: ') + r.path);
     setLastMedia(r.path.toLowerCase().endsWith('.gif') ? 'gif' : 'image', r.path);
-    if (lastMedia.type === 'gif') showGifPreview(r.path);
-    else { hideGifPreview(); drawPreviewImage(r.path); }
+    showMedia((lastMedia.type === 'gif' ? 'Playing on the LCD: ' : 'Image sent to LCD: ') + r.path);
   } else if (r.error !== 'canceled') lcdMsg(r.error, true);
 };
 
@@ -1181,7 +1193,7 @@ function drawPreviewImage(path) {
   previewIsImage = true;
   const ctx = $('#lcdPreview').getContext('2d');
   const img = new Image();
-  img.onload = () => { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 640, 640); ctx.drawImage(img, 0, 0, 640, 640); };
+  img.onload = () => { if (!previewIsImage) return; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 640, 640); ctx.drawImage(img, 0, 0, 640, 640); };
   img.src = window.rgb.fileUrl(path);
 }
 
@@ -1436,6 +1448,7 @@ window.rgb.lcd.onOverlay(({ on, error }) => {
   overlayNews++;
   if (!on && error && sensorTimer) lcdMsg('Overlay failed: ' + error, true);
   showOverlay(on);
+  if (!on && !error && mediaWaits) showMedia();
 });
 
 $('#sensorToggle').onchange = async (e) => {
@@ -1446,7 +1459,10 @@ $('#sensorToggle').onchange = async (e) => {
   const r = await window.rgb.lcd.overlayRun(on);
   if (mine === overlayNews) {
     const now = r.ok ? r.result : (await window.rgb.attach().catch(() => ({ lcd: { on: !on } }))).lcd;
-    if (mine === overlayNews) showOverlay(now.on);
+    if (mine === overlayNews) {
+      showOverlay(now.on);
+      if (on && !now.on && mediaWaits) showMedia();
+    }
   }
   if (click !== overlayClicks) return;
   if (on || sensorTimer) {
@@ -1541,7 +1557,7 @@ async function initLcd() {
 }
 
 $('#pawnioGet').onclick = () => window.rgb.openPawnio();
-window.rgb.onHwChanged((h) => { news.hw = true; hwInfo = h; applyHwToUi(); settingsThere.then(initLcd); });
+window.rgb.onHwChanged((h) => { news.hw = true; hwInfo = h; applyHwToUi(); settingsThere.then(initLcd, () => {}); });
 
 // ---- GIF playback ----
 // The driver plays GIFs natively on the Kraken firmware (smooth, looping) — so
@@ -1550,11 +1566,8 @@ window.rgb.onHwChanged((h) => { news.hw = true; hwInfo = h; applyHwToUi(); setti
 $('#btnLcdGif').onclick = async () => {
   const r = await window.rgb.lcd.pickImage(); // native dialog; the app sends .gif as a GIF
   if (r.ok) {
-    showOverlay(false); // the app turned it off for the picture
-    lcdMsg('Playing on the LCD: ' + r.path);
     setLastMedia(r.path.toLowerCase().endsWith('.gif') ? 'gif' : 'image', r.path);
-    if (lastMedia.type === 'gif') showGifPreview(r.path);
-    else { hideGifPreview(); drawPreviewImage(r.path); }
+    showMedia('Playing on the LCD: ' + r.path);
   } else if (r.error !== 'canceled') lcdMsg(r.error, true);
 };
 
@@ -1699,7 +1712,12 @@ let gifTypeTimer = null;
 $('#giphyQ').addEventListener('input', () => { clearTimeout(gifTypeTimer); gifTypeTimer = setTimeout(giphySearch, 450); });
 $('#giphyQ').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(gifTypeTimer); giphySearch(); } });
 $('#gifBack').onclick = () => { $('#giphyQ').value = ''; showGifView('cats'); $('#giphyMsg').textContent = ''; };
-document.querySelector('nav button[data-page="lcd"]').addEventListener('click', () => settingsThere.then(buildGifCategories)); // they need the key
+document.querySelector('nav button[data-page="lcd"]').addEventListener('click', () => {
+  settingsThere.then(() => { // they need the key
+    if (!gifCatsBuilt) $('#giphyMsg').textContent = '';
+    buildGifCategories();
+  }, (e) => { $('#giphyMsg').textContent = noSettings(e); });
+});
 
 // Remember what was played (newest first) for the Recent category.
 function rememberGif(g) {
@@ -1718,12 +1736,10 @@ async function playGiphy(g) {
   $('#giphyMsg').textContent = 'Sending to LCD…';
   const r = await window.rgb.lcd.sendGif(dl.path);
   if (r.ok) {
-    showOverlay(false); // the app turned it off for the GIF
     setLastMedia('gif', dl.path);
-    showGifPreview(dl.path);
+    showMedia('Playing GIPHY: ' + (g.title || g.id));
     $('#giphyMsg').textContent = 'Playing on the LCD.';
     rememberGif(g);
-    lcdMsg('Playing GIPHY: ' + (g.title || g.id));
   } else {
     $('#giphyMsg').textContent = 'LCD failed: ' + r.error;
   }
@@ -1835,6 +1851,7 @@ function actions() {
   return periphActions;
 }
 function persistActions() {
+  if (!settingsRead) return;
   appSettings.periphActions = actions();
   window.rgb.setSettings({ periphActions: actions() });
 }
@@ -1906,6 +1923,7 @@ const stepsKey = (steps) => (steps || []).map((s) => (s.t === 'delay' ? 'd' + s.
   : (s.down ? 'm+' : 'm-') + s.btn)).join(',');
 const macroBytes = (steps) => (steps || []).length * 3 + 1;
 function persistMacros() {
+  if (!settingsRead) return;
   appSettings.periphMacros = macros();
   window.rgb.setSettings({ periphMacros: macros() });
 }
@@ -1990,7 +2008,12 @@ async function periphScan() {
   $('#periphMsg').className = 'msg';
   $('#periphMsg').textContent = 'Looking for your mouse… (move it so it’s awake)';
   $('#btnPeriphScan').disabled = true;
-  await settingsThere; // the saved macros and actions
+  try { await settingsThere; } catch (e) { // the saved macros and actions
+    $('#periphMsg').className = 'msg err'; $('#periphMsg').textContent = noSettings(e);
+    $('#btnPeriphScan').disabled = false;
+    periphScanned = false;
+    return;
+  }
   const prevKb = periphMice.find((x) => x.kind === 'keyboard');
   const [r, kr] = await Promise.all([window.rgb.periph.scan(), window.rgb.periph.kbScan ? window.rgb.periph.kbScan() : Promise.resolve(null)]);
   $('#btnPeriphScan').disabled = false;
@@ -2048,7 +2071,18 @@ function mouseArt() {
   </svg>`;
 }
 
+// The app closes the page of a window that is hidden for long, but not while
+// there is something in it that isn't saved on the mouse or keyboard.
+let pageKept = false;
+function keepUnsaved() {
+  const keep = periphMice.some((m) => m.edit && (m.kind === 'keyboard' ? kbSig(m) : periphSig(m)) !== m.orig);
+  if (keep === pageKept) return;
+  pageKept = keep;
+  window.rgb.win.keepPage(keep).catch((e) => console.error(e));
+}
+
 function renderPeriph() {
+  keepUnsaved(); // every change ends up here
   const tabs = $('#periphTabs');
   const grid = $('#periphGrid');
   tabs.innerHTML = '';
@@ -2973,6 +3007,10 @@ const THEMES = {
   medal:  ['Lime',         '#c6f432', '#eaffb0', '#0a0b08', '#141611'],
 };
 let appSettings = {};
+// Lists (macros, actions, GIFs) are saved as a whole. Without the saved ones,
+// saving would replace them.
+let settingsRead = false;
+const noSettings = (e) => `Could not read your settings (${(e && e.message) || e}). Click Reconnect, then open this page again.`;
 
 const hexRgb = (h) => [1, 3, 5].map((k) => parseInt(h.slice(k, k + 2), 16));
 const mix = (a, b, t) => '#' + hexRgb(a).map((v, k) => Math.round(v + (hexRgb(b)[k] - v) * t).toString(16).padStart(2, '0')).join('');
@@ -3014,6 +3052,7 @@ function applyRingUi() {
 }
 
 async function saveSetting(partial) {
+  if (!settingsRead) return;
   Object.assign(appSettings, partial);
   const r = await window.rgb.setSettings(partial);
   if (r && r.settings) appSettings = r.settings;
@@ -3021,6 +3060,7 @@ async function saveSetting(partial) {
 
 function initSettings(settings, info) {
   appSettings = settings;
+  settingsRead = true;
   // Theme cards (ClipVault style: panel color, then accent, then accent2)
   const box = $('#setTheme');
   for (const [k, [label, a1, a2, , panel]] of Object.entries(THEMES)) {
@@ -3070,6 +3110,20 @@ document.querySelector('nav button[data-page="settings"]').addEventListener('cli
 
 // ---- Updates (GitHub Releases) ----
 let updDismissed = null;
+// "Later" holds until the app is started again, also when this page is made anew
+// before that. So it is kept with the app's run.
+let appRun = null;
+function keepDismissed() {
+  try { if (appRun) localStorage.setItem('rgbUpdateLater', JSON.stringify([appRun, updDismissed])); } catch (_) {}
+}
+function readDismissed(run) {
+  appRun = run;
+  if (updDismissed) return keepDismissed(); // clicked before this was known
+  try {
+    const [then, version] = JSON.parse(localStorage.getItem('rgbUpdateLater')) || [];
+    if (then === run) updDismissed = version;
+  } catch (_) {}
+}
 function showUpdate(st) {
   const ban = $('#updBanner');
   const line = $('#updStatus');
@@ -3096,23 +3150,31 @@ function showUpdate(st) {
     : st.state === 'error' ? st.error
     : line.textContent;
 }
-window.rgb.update.onStatus((st) => { news.update = true; showUpdate(st); });
+window.rgb.update.onStatus((st) => { news.update = st; showUpdate(st); });
 $('#updInstall').onclick = () => window.rgb.update.install();
-$('#updLater').onclick = async () => { const st = await window.rgb.update.status(); updDismissed = st.version; $('#updBanner').hidden = true; };
+$('#updLater').onclick = async () => { const st = await window.rgb.update.status(); updDismissed = st.version; keepDismissed(); $('#updBanner').hidden = true; };
 $('#btnUpdCheck').onclick = () => window.rgb.update.check();
 
 // ---- Init ----
 // Only now that every listener above is there. Early in a start of the app this
 // waits until the app is ready.
-const attached = window.rgb.attach();
-const settingsThere = attached.then((app) => {
-  initSettings(app.settings, app.info);
-  if (!news.update) showUpdate(app.update);
-  if (!news.hw) hwInfo = app.hw;
-  showLcd(app.lcd);
-  applyHwToUi();
-  initLcd();
-}).catch((e) => console.error(e));
+let attached, settingsThere, attachFailed;
+function attach() {
+  attachFailed = false;
+  attached = window.rgb.attach();
+  settingsThere = attached.then((app) => {
+    initSettings(app.settings, app.info);
+    readDismissed(app.run);
+    showUpdate(news.update || app.update);
+    if (!news.hw) hwInfo = app.hw;
+    showLcd(app.lcd);
+    applyHwToUi();
+    initLcd();
+  });
+  attached.catch(() => { attachFailed = true; }); // Reconnect tries again
+  settingsThere.catch((e) => console.error(e));   // what needs them says it too
+}
+attach();
 initEffects().then(renderProfiles).then(() => attached).then(({ engine }) => {
   if (!news.devices) { devices = engine.devices; deviceState = engine.state; }
   if (!connection && (engine.connected || engine.error)) connection = { ok: engine.connected, error: engine.error };

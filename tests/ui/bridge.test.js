@@ -108,6 +108,7 @@ const WITHOUT_OK = [
   ['win.minimize', [], 'window_minimize', {}],
   ['win.toggleMaximize', [], 'window_toggle_maximize', {}],
   ['win.hide', [], 'window_hide', {}],
+  ['win.keepPage', [true], 'window_keep_page', { keep: true }],
 ];
 const EVENTS = [
   ['onDevicesUpdated', 'devices-updated'],

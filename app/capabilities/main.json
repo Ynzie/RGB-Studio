@@ -55,6 +55,7 @@
     "allow-update-install",
     "allow-update-status",
     "allow-window-hide",
+    "allow-window-keep-page",
     "allow-window-minimize",
     "allow-window-toggle-maximize",
     "allow-zone-set-format",

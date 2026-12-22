@@ -115,7 +115,7 @@ function appData(change = () => {}) {
   ];
   const look = (effectId, colors, more) => ({ enabled: true, effectId, params: { speed: 40, brightness: 90, scale: 30, colors }, ...more });
   const data = {
-    version: '1.2.0', connected: true, error: null, devices,
+    version: '1.2.0', run: 'run 1', connected: true, error: null, devices,
     state: { 0: look('rainbowWave', ['#ff7ac8', '#7fd6ff']), 1: look('rainbowWave', ['#ff7ac8', '#7fd6ff']), 2: look('static', ['#3d7bff']), 3: look('rainbowWave', ['#ff7ac8']),
       4: look('rainbowWave', ['#ff7ac8', '#7fd6ff'], { enabled: false }), 'kraken-ring': look('rainbowWave', ['#ff7ac8', '#7fd6ff']), 'monsgeek-he': look('colorCycle', ['#ff7ac8', '#7fd6ff']) },
     settings: { theme: 'kara', autoStart: false, dramGapMs: 66, krakenRingMode: 'live', giphyKey: 'demo-key', autoUpdateCheck: true,
@@ -136,7 +136,7 @@ function appData(change = () => {}) {
 
 // ---- The app itself. Runs in the page, before its own scripts. ----
 function fakeTauri(d) {
-  const app = window.app = { calls: [], wrong: [], rejects: {}, held: {}, data: d };
+  const app = window.app = { calls: [], wrong: [], rejects: {}, held: {}, late: {}, data: d };
   const copy = (v) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
   const listeners = {};
   app.emit = (event, payload) => (listeners[event] || []).forEach((cb) => cb({ event, id: 1, payload: copy(payload) }));
@@ -145,6 +145,10 @@ function fakeTauri(d) {
   // Lets a command wait for its answer until release().
   app.hold = (cmd) => { app.held[cmd] = app.held[cmd] || []; };
   app.release = (cmd) => { const waiting = app.held[cmd]; delete app.held[cmd]; (waiting || []).forEach((go) => go()); };
+
+  // Carries a command out at once, but keeps its answer back until arrive().
+  app.delay = (cmd) => { app.late[cmd] = app.late[cmd] || []; };
+  app.arrive = (cmd) => { const waiting = app.late[cmd]; delete app.late[cmd]; (waiting || []).forEach((go) => go()); };
 
   const ok = (result) => ({ ok: true, result });
   const engine = () => ({ devices: d.devices, state: d.state });
@@ -166,10 +170,11 @@ function fakeTauri(d) {
   const zoneOf = (a) => d.devices.find((x) => x.id === a.deviceId).zones.find((z) => z.id === a.zoneId);
 
   const answers = {
-    app_attach: () => ({ version: d.version, engine: { ...engine(), ok: d.connected, connected: d.connected, ...(d.error ? { error: d.error } : {}) },
+    app_attach: () => ({ version: d.version, run: d.run, engine: { ...engine(), ok: d.connected, connected: d.connected, ...(d.error ? { error: d.error } : {}) },
       settings: d.settings, hw: d.hw, update: d.update, lcd: lcdStatus(), info: info() }),
     app_info: info, app_open_logs: () => null, app_open_pawnio: () => null, app_titlebar: () => null,
     window_minimize: () => null, window_hide: () => null, window_toggle_maximize: () => null,
+    window_keep_page: (a) => { app.kept = a.keep; return null; },
     openrgb_connect: () => { if (d.reachable) { d.connected = true; d.error = null; } return changed(); },
     openrgb_refresh: changed,
     effects_list: () => d.effects,
@@ -252,7 +257,10 @@ function fakeTauri(d) {
     if (app.rejects[cmd]) throw app.rejects[cmd];
     const no = refuse(cmd, sent);
     if (no) { app.wrong.push(no); throw no; }
-    return PLUGINS[cmd] ? null : copy(answers[cmd](sent));
+    if (PLUGINS[cmd]) return null;
+    const answer = copy(answers[cmd](sent));
+    if (app.late[cmd]) await new Promise((go) => app.late[cmd].push(go));
+    return answer;
   }
   window.__TAURI_INTERNALS__ = { invoke };
   window.__TAURI__ = {

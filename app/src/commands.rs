@@ -9,8 +9,8 @@ use rgb_core::effects;
 use rgb_studio_lib::{actions, net, paths};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::async_runtime::spawn_blocking;
 use tauri::ipc::{Invoke, InvokeBody};
 use tauri::utils::config::Color;
@@ -81,6 +81,7 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             update_install,
             update_status,
             window_hide,
+            window_keep_page,
             window_minimize,
             window_toggle_maximize,
             zone_set_format,
@@ -148,12 +149,20 @@ fn answered(answer: Result<Value, String>) -> Value {
 
 // ---------- the app ----------
 
+/// Another one each time the app is started. The page keeps things with it that
+/// hold until then.
+static RUN: LazyLock<String> = LazyLock::new(|| {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_nanos().to_string()
+});
+
 /// Everything an opening page needs, at once.
 #[command]
 async fn app_attach(app: AppHandle) -> Value {
     let studio = ready(&app).await;
     json!({
         "version": version(&app),
+        "run": *RUN,
         "engine": studio.engine.snapshot(),
         "settings": studio.engine.settings(),
         "hw": studio.hardware().to_json(),
@@ -221,6 +230,11 @@ async fn window_minimize(app: AppHandle) {
 #[command]
 async fn window_hide(app: AppHandle) {
     window::hide(&app);
+}
+
+#[command]
+async fn window_keep_page(app: AppHandle, keep: bool) {
+    window::keep_page(&app, keep);
 }
 
 #[command]
