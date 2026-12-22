@@ -192,11 +192,10 @@ impl Inner {
         if let Some((rect, maximized)) = back {
             let there = window.clone();
             window.run_on_main_thread(move || {
-                let _ = there.hwnd().map(|window| bounds::put(window, rect));
+                let _ = there
+                    .hwnd()
+                    .map(|window| bounds::put(window, rect, maximized));
             })?;
-            if maximized {
-                window.maximize()?;
-            }
             window.show()?;
             window.set_focus()?;
         }

@@ -2861,6 +2861,7 @@ dependencies = [
  "rgb-core",
  "serde_json",
  "sha2 0.10.9",
+ "tao",
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",

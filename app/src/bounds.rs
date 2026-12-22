@@ -111,8 +111,8 @@ mod window {
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, SWP_NOACTIVATE,
-        SWP_NOZORDER, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     };
 
     /// Where a window is, also while it is hidden, maximized or minimized.
@@ -165,9 +165,9 @@ mod window {
         })
     }
 
-    /// Moves and sizes a window that isn't maximized. On the window's own
-    /// thread only.
-    pub fn put(window: HWND, rect: Rect) -> windows::core::Result<()> {
+    /// Moves and sizes a window that isn't maximized, and then maximizes it if
+    /// it is to be. That shows it too. On the window's own thread only.
+    pub fn put(window: HWND, rect: Rect, maximized: bool) -> windows::core::Result<()> {
         let Rect {
             x,
             y,
@@ -180,6 +180,13 @@ mod window {
             let how = SWP_NOZORDER | SWP_NOACTIVATE;
             // SAFETY: takes numbers only.
             unsafe { SetWindowPos(window, None, x, y, width, height, how) }?;
+        }
+        if maximized {
+            // Not left to tao: it only marks a hidden window as maximized, and
+            // Windows then forgets the place it was just given. tao notices
+            // what is done here by itself.
+            // SAFETY: takes a number only.
+            let _ = unsafe { ShowWindow(window, SW_SHOWMAXIMIZED) };
         }
         Ok(())
     }
@@ -302,7 +309,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            put(window, rect).unwrap();
+            put(window, rect, false).unwrap();
             let expect = |maximized| {
                 let _ = ShowWindow(window, SW_HIDE);
                 let found = of(window).unwrap();
@@ -320,6 +327,115 @@ mod tests {
             expect(true);
             DestroyWindow(window).unwrap();
             assert_eq!(of(window), None);
+        }
+    }
+
+    /// As the app does it: a hidden window like the app's is put back, shown,
+    /// remembered and destroyed.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_that_is_made_again_is_as_it_was() {
+        use std::time::{Duration, Instant};
+        use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+        use tao::platform::run_return::EventLoopExtRunReturn;
+        use tao::platform::windows::{
+            EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+        };
+        use tao::window::WindowBuilder;
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, IsZoomed};
+
+        fn settle(events: &mut EventLoop<()>) {
+            let end = Instant::now() + Duration::from_millis(300);
+            events.run_return(|_, _, flow| {
+                *flow = if Instant::now() < end {
+                    ControlFlow::WaitUntil(end)
+                } else {
+                    ControlFlow::Exit
+                };
+            });
+        }
+        fn on_screen(window: HWND) -> Rect {
+            let mut found = RECT::default();
+            // SAFETY: only writes into the structure.
+            unsafe { GetWindowRect(window, &mut found) }.unwrap();
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = found;
+            Rect::new(left, top, right - left, bottom - top)
+        }
+        // It covers the room there is, and at most its border is beyond it.
+        fn fills_the_screen(window: HWND) -> bool {
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: only writes into the structure.
+            unsafe {
+                let on = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                GetMonitorInfoW(on, &mut monitor).unwrap();
+            }
+            let (work, is) = (monitor.rcWork, on_screen(window));
+            let beyond = [
+                work.left - is.x,
+                work.top - is.y,
+                is.x + is.width - work.right,
+                is.y + is.height - work.bottom,
+            ];
+            beyond.iter().all(|border| (0..=16).contains(border))
+        }
+
+        let mut events = EventLoopBuilder::new().with_any_thread(true).build();
+        let rect = Rect::new(100, 60, 600, 400);
+        for maximized in [false, true] {
+            let mut last = Bounds {
+                rect,
+                scale: 1.0,
+                maximized,
+            };
+            for round in 1..=2 {
+                let case = format!("maximized: {maximized}, round {round}");
+                let window = WindowBuilder::new()
+                    .with_decorations(false)
+                    .with_undecorated_shadow(true)
+                    .with_visible(false)
+                    .build(&events)
+                    .unwrap();
+                let handle = HWND(window.hwnd() as _);
+                settle(&mut events);
+
+                put(handle, last.rect, last.maximized).unwrap();
+                window.set_visible(true);
+                settle(&mut events);
+                // SAFETY: only asks.
+                unsafe {
+                    assert!(IsWindowVisible(handle).as_bool(), "{case}");
+                    assert_eq!(IsZoomed(handle).as_bool(), maximized, "{case}");
+                }
+                assert_eq!(window.is_maximized(), maximized, "{case}");
+                if maximized {
+                    assert!(fills_the_screen(handle), "{case}: {:?}", on_screen(handle));
+                }
+
+                window.set_visible(false);
+                settle(&mut events);
+                last = of(handle).unwrap();
+                assert_eq!((last.rect, last.maximized), (rect, maximized), "{case}");
+
+                window.set_visible(true);
+                window.set_maximized(false);
+                settle(&mut events);
+                assert!(!window.is_maximized(), "{case}");
+                assert_eq!(on_screen(handle), rect, "{case}");
+                drop(window);
+                settle(&mut events);
+            }
         }
     }
 }

@@ -66,3 +66,7 @@ tauri-build = "2.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+# What Tauri makes its windows with, in the version it uses.
+[target.'cfg(windows)'.dev-dependencies]
+tao = { version = "0.38", default-features = false }
