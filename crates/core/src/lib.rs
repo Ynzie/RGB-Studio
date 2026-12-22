@@ -13,3 +13,4 @@ pub mod render;
 pub mod rgbw;
 pub mod settings;
 pub mod store;
+pub mod updater;
