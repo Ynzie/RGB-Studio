@@ -100,7 +100,7 @@ impl Params {
 
 /// A color list entry as the text the JavaScript would parse. Values it treats
 /// as "no color" become "", which lets an effect fall back to its own color.
-fn color_text(v: &Value) -> String {
+pub(crate) fn color_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Number(n) if n.as_f64() != Some(0.0) => n.to_string(),
@@ -358,7 +358,7 @@ fn rgb_to_hsv(c: Rgb) -> (f64, f64, f64) {
     )
 }
 
-fn scale_color(c: Rgb, f: f64) -> Rgb {
+pub(crate) fn scale_color(c: Rgb, f: f64) -> Rgb {
     let f = f.clamp(0.0, 1.0); // a NaN ends up as 0 when cast
     rgb(f64::from(c.r) * f, f64::from(c.g) * f, f64::from(c.b) * f)
 }
