@@ -30,7 +30,7 @@ CASES=(per-user custom-folder all-users no-uninstaller broken-uninstaller failin
   hanging-uninstaller recovering-uninstaller app-closes app-stays one-shortcut-deleted uninstall-first
   webview2-missing webview2-fails webview2-fails-early folder-read-only too-little-space
   exe-in-use-briefly exe-in-use exe-late exe-never file-in-use
-  first-install new-over-new new-over-new-all-users both-kinds uninstall uninstall-all-users)
+  first-install new-over-new new-over-new-all-users other-player both-kinds uninstall uninstall-all-users)
 
 # Does as Microsoft's setup would, unless there is a file C:\wv-fail.
 stand_in() {
@@ -457,6 +457,16 @@ case_new-over-new-all-users() {
   new_version "$folder" HKLM
   check "shared desktop shortcut" link_leads_to "$shared_desktop" "$folder"
   check "no shortcuts for one user" test ! -e "$desktop" -a ! -e "$menu"
+}
+case_other-player() { # another program with the name of the wallpaper player
+  mkdir -p "$PREFIX/drive_c/other"
+  cp "$WORK/hold.exe" "$PREFIX/drive_c/other/frame-tools.exe"
+  setup "$NEW" /S
+  run_hidden 'C:\other\frame-tools.exe'
+  check "it runs" wait_for running 'frame-tools.exe'
+  update
+  new_version "$OWN_FOLDER" HKCU; own_links "$OWN_FOLDER"
+  check "it still does" running 'frame-tools.exe'
 }
 case_both-kinds() { # v1.1.1 for all users and once more for this one
   local folder='C:\Program Files\RGB Studio'

@@ -15,6 +15,7 @@ param(
 )
 if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
 . (Join-Path $PSScriptRoot 'smoke-common.ps1')
+. (Join-Path $PSScriptRoot 'smoke-desktop.ps1')
 
 $Old = (Resolve-Path $Old).Path
 $New = (Resolve-Path $New).Path
@@ -44,7 +45,7 @@ function Reset-Machine {
   [void](Wait-For 30 { -not (Get-Entries) })
   if (Get-Entries) { throw "RGB Studio is still installed: $(Get-Entries | Out-String)" }
   if (Get-Task) { Unregister-ScheduledTask -TaskName 'RGB Studio' -Confirm:$false }
-  foreach ($folder in $data, $ownFolder, "$env:ProgramFiles\RGB Studio", $oddFolder, "$env:LOCALAPPDATA\com.anthony.rgbstudio") {
+  foreach ($folder in $data, $ownFolder, "$env:ProgramFiles\RGB Studio", $oddFolder, "$env:LOCALAPPDATA\com.anthony.rgbstudio", "$env:LOCALAPPDATA\rgb-studio") {
     if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
   }
 }
@@ -103,7 +104,7 @@ function Read-Shared($file) {
 }
 
 # The new version is whole, alone, running and set up for its place.
-function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desktop = 'one', [switch]$OldFilesStay) {
+function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desktop = 'one', [switch]$OldFilesStay, $more = $null) {
   $exe = Join-Path $folder 'RGB Studio.exe'
   Check "exe is $version" ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -eq $version) (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
   $different = @($newFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $folder $_)) -or (Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Files $_)).Hash })
@@ -137,7 +138,7 @@ function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desk
   Test-Task $exe $atLogon
   Check 'its OpenRGB is running' (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $folder 'resources\bin\OpenRGB\OpenRGB.exe') }) (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue).Path
   Test-UserData
-  Test-AppLog $logBefore
+  Test-AppLog $logBefore $more
   if ($window) { Test-Colors 'it' $window }
   Save-Screenshot (Join-Path $Out "$case.png")
 }
@@ -263,6 +264,60 @@ $cases = [ordered]@{
       $links = @(Get-Links $place)
       Check "back: exactly one $place shortcut" ($links.Count -eq 1 -and $links[0].Target -eq $exe) ($links | ForEach-Object { "$($_.Path) to $($_.Target)" })
     }
+  }
+  'a wallpaper plays' = {
+    Write-UserData $true
+    $video = Join-Path $env:PUBLIC 'Videos\wallpaper.avi'
+    New-Video $video ([Drawing.Color]::FromArgb(20, 170, 90))
+    $settings = Read-Json 'settings.json'
+    $settings | Add-Member wallpapers @{ own = @($video); monitors = @{ [Desktop]::MonitorId() = $video } }
+    Write-Text (Join-Path $data 'settings.json') ($settings | ConvertTo-Json -Depth 6)
+    # What the browsers of web wallpapers would have stored.
+    $stored = Join-Path $env:LOCALAPPDATA 'rgb-studio\wallpaper-0123456789abcdef'
+    Write-Text (Join-Path $stored 'EBWebView\Local State') '{}'
+    # Another program with the same name.
+    $other = Join-Path $env:PUBLIC 'other player\frame-tools.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $other) | Out-Null
+    Copy-Item "$env:SystemRoot\System32\PING.EXE" $other
+    $other = Start-Process $other '-n 3000 127.0.0.1' -PassThru -WindowStyle Hidden
+    Stop-Desktop
+    [void](Start-Desktop)
+    $mine = { Get-Player | Where-Object { $_.Path -eq $player } }
+    $lines = 'wallpaper player started on \S+: Video$'
+
+    $before = Update-ToNew
+    $first = Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }
+    Check 'the wallpaper plays' (@($first).Count -eq 1) "process $($first.Id)"
+    $before = Update-ToNew
+    Check 'after the update: the player of before is gone' (-not (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "process $($first.Id)"
+    $second = Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }
+    Check 'after the update: the wallpaper plays again' (@($second).Count -eq 1) "process $($second.Id)"
+    Check 'the other program goes on' (Get-Process -Id $other.Id -ErrorAction SilentlyContinue) "process $($other.Id)"
+    Check 'install.log: tells of it' ((Read-Log 'install.log') -match 'a frame-tools.exe of another program goes on') ((Read-Log 'install.log') -match 'frame-tools|player')
+    Test-New $ownFolder 'HKCU' $true $before -more $lines
+
+    # Players that nothing ends: not even RGB Studio knows them.
+    $stray = { Start-WithoutAdmin "`"$player`" run-video `"$video`" --no-tray --monitor \\.\DISPLAY1" }
+    $one = & $stray
+    Check 'a player that was left runs' (Wait-For 30 { Get-WallpaperWindow $one }) "process $one"
+    $before = Update-ToNew
+    Check 'after the update: it is gone' (-not (Get-Process -Id $one -ErrorAction SilentlyContinue)) (((Read-Log 'install.log') -match 'player') -join ' / ')
+    Check 'after the update: the wallpaper plays again' (Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }) "$(@(& $mine).Count) player(s)"
+    $one = & $stray
+    [void](Wait-For 30 { Get-WallpaperWindow $one })
+    Test-Uninstall $ownFolder
+    Check 'uninstall: no player of RGB Studio is left' (-not (& $mine)) ((Get-Player | ForEach-Object Path) -join ', ')
+    Check 'uninstall: its folder is gone' (-not (Test-Path $ownFolder)) $ownFolder
+    Check 'uninstall: the other program goes on' (Get-Process -Id $other.Id -ErrorAction SilentlyContinue) "process $($other.Id)"
+    Check 'uninstall: what the wallpapers have stored stays' (Test-Path (Join-Path $stored 'EBWebView\Local State')) $stored
+
+    [void](Update-ToNew)
+    [void](Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } })
+    # As with the checkmark at "Delete the application data".
+    [void](Invoke-Setup (Join-Path $ownFolder 'uninstall.exe') '/S /DELETEAPPDATA')
+    Check 'uninstall with the app''s data: that is gone' (Wait-For 60 { -not (Test-Path (Split-Path -Parent $stored)) }) (Split-Path -Parent $stored)
+    Check 'uninstall with the app''s data: the settings stay' (Test-Path (Join-Path $data 'settings.json')) ((Get-ChildItem $data -Name) -join ', ')
+    Stop-Process -Id $other.Id -Force
   }
   # Last, as it changes the machine for all others.
   'webview2-missing' = {
