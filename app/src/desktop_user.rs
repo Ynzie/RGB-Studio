@@ -167,10 +167,19 @@ mod process {
                     let a = IsProcessInJob(p, None, &mut its);
                     let o = IsProcessInJob(GetCurrentProcess(), None, &mut ours);
                     println!("{e}; access {:x} ({s:x}); in a job {a:?} {its:?}; we {o:?} {ours:?}", b.access);
+                    for i in 0..5 {
+                        println!("{i} original, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), p));
+                        println!("{i} GetLastError");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     match OpenProcess(PROCESS_ALL_ACCESS, false, made.dwProcessId) {
                         Ok(all) => {
-                            println!("all access; empty job: {:?}", AssignProcessToJobObject(HANDLE(crate::job::Job::new().unwrap().raw()), all));
-                            println!("shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
+                            println!("opened, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
+                            let own = crate::job::Job::new().unwrap();
+                            println!("original, own job: {:?}", AssignProcessToJobObject(HANDLE(own.raw()), p));
+                            println!("opened, own job: {:?}", AssignProcessToJobObject(HANDLE(own.raw()), all));
+                            println!("then opened, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
+                            std::mem::forget(own);
                         }
                         Err(e) => println!("open: {e}"),
                     }

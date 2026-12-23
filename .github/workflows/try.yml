@@ -13,6 +13,7 @@ defaults:
     shell: cmd
 jobs:
   player:
+    if: false
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -35,4 +36,4 @@ jobs:
             ~\.cargo\registry
             target
           key: cargo-tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test -p rgb-studio --lib --locked --no-fail-fast desktop_user -- --show-output
+      - run: cargo test -p rgb-studio --lib --locked --no-fail-fast desktop_user -- --show-output --test-threads=1
