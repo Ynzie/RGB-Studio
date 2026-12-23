@@ -13,6 +13,8 @@ use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
 
 const NOT_CONNECTED: &str = "Not connected";
 const CLOSING: &str = "RGB Studio is closing";
+/// How many scans in a row follow by themselves while OpenRGB is too slow.
+const SCANS_AGAIN: u32 = 3;
 
 #[derive(Clone)]
 pub(super) struct Link {
@@ -122,6 +124,7 @@ impl Engine {
         {
             let mut applied = self.0.scan.lock().await;
             applied.clear(); // check every device's saved sizes once more
+            self.0.counted.store(0, Ordering::Relaxed);
             self.scan(&fast).await?;
             self.apply_saved_zones(&fast, &mut applied).await?;
         }
@@ -216,6 +219,10 @@ impl Engine {
         let mut rescans = timings.rescans.into_iter().map(|after| start + after);
         let mut rescan = rescans.next();
         let mut list_update = None;
+        let mut too_slow = self.0.too_slow.subscribe();
+        too_slow.mark_changed(); // the first scan is over already
+        let mut again = None;
+        let mut scans_left = SCANS_AGAIN;
         let mut check = interval_at(start + timings.direct_check, timings.direct_check);
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let at = |due: Option<Instant>| async move {
@@ -248,15 +255,34 @@ impl Engine {
                 }
                 _ = at(rescan) => {
                     rescan = rescans.next();
-                    let before = self.devices();
-                    match self.rescan().await {
-                        Ok(()) if self.devices() != before => self.emit_devices("devices-updated"),
-                        Ok(()) => {}
-                        Err(e) => self.log(&format!("rescan failed: {e}")),
+                    self.rescan_quietly().await;
+                }
+                // After every scan, whoever asked for it.
+                _ = too_slow.changed() => {
+                    if !*too_slow.borrow_and_update() {
+                        again = None;
+                        scans_left = SCANS_AGAIN;
+                    } else if again.is_none() && scans_left > 0 {
+                        again = Some(Instant::now() + timings.scan_again);
                     }
+                }
+                _ = at(again) => {
+                    again = None;
+                    scans_left -= 1;
+                    self.rescan_quietly().await;
                 }
                 _ = check.tick() => self.reassert_direct(&client, false).await,
             }
+        }
+    }
+
+    /// Tells the page only if something is different.
+    async fn rescan_quietly(&self) {
+        let before = self.devices();
+        match self.rescan().await {
+            Ok(()) if self.devices() != before => self.emit_devices("devices-updated"),
+            Ok(()) => {}
+            Err(e) => self.log(&format!("rescan failed: {e}")),
         }
     }
 
@@ -292,13 +318,26 @@ impl Engine {
     /// Reads every device and puts it in Direct mode. The caller holds `scan`.
     pub(super) async fn scan(&self, client: &Client) -> Result<(), String> {
         let formats = self.blocking(Engine::formats).await;
-        let count = client.controller_count().await.map_err(|e| e.to_string())?;
+        let count = client.controller_count().await.map_err(|e| {
+            if matches!(e, ClientError::Timeout) {
+                self.0.too_slow.send_replace(true);
+            }
+            e.to_string()
+        })?;
+        let same_count = self.0.counted.swap(count, Ordering::Relaxed) == count;
+        let known = self.devices();
         let mut found = Vec::new();
+        let mut late = Vec::new();
         for i in 0..count {
             let c = match client.controller(i).await {
                 Ok(c) => c,
                 // No device can be read any more. The list we have stays.
                 Err(e @ (ClientError::Closed | ClientError::Io(_))) => return Err(e.to_string()),
+                // Busy, and the next one may be late because of it too.
+                Err(ClientError::Timeout) => {
+                    late.push(i);
+                    continue;
+                }
                 // One unreadable device must not take down the whole list.
                 Err(e) => {
                     self.log(&format!(
@@ -321,12 +360,37 @@ impl Engine {
             }
             found.push(d);
         }
+        self.0.too_slow.send_replace(!late.is_empty());
+        self.keep_late(&mut found, &late, if same_count { &known } else { &[] });
         let mut found = dedupe(found);
         let kraken = |d: &Device| d.name.to_ascii_lowercase().contains("kraken");
         let has_kraken = found.iter().any(kraken);
         found.extend(self.0.extras.devices(has_kraken));
         self.blocking(move |e| e.adopt(found)).await;
         Ok(())
+    }
+
+    /// Devices that didn't answer in time stay in the list as they were, or
+    /// they would get no more frames. But not if the list has changed: one
+    /// device's frames must not go to another.
+    fn keep_late(&self, found: &mut Vec<Device>, late: &[u32], known: &[Device]) {
+        let moved = found.iter().any(|d| {
+            let same = |k: &Device| (k.id == d.id) == (k.key() == d.key());
+            !known.iter().all(same)
+        });
+        for &i in late {
+            let id = DeviceId::Num(i);
+            let kept = known.iter().find(|k| k.id == id && !moved);
+            let how = match kept {
+                Some(d) => format!("kept device {i} as it was ({})", d.name),
+                None => format!("skipped device {i}"),
+            };
+            self.log(&format!("{how}: {}", ClientError::Timeout));
+            if let Some(d) = kept {
+                let at = found.partition_point(|f| matches!(f.id, DeviceId::Num(n) if n < i));
+                found.insert(at, d.clone());
+            }
+        }
     }
 
     /// Puts devices back in Direct mode: graphics cards can drop out of it
@@ -356,12 +420,12 @@ impl Engine {
     /// Call it when the PC wakes up or is unlocked.
     pub async fn after_resume(&self) {
         sleep(self.0.timings.resume).await;
-        if self.rescan().await.is_err() {
+        // If only the list could not be read, the one we have will do.
+        let _ = self.rescan().await;
+        let Ok(client) = self.client() else {
             return;
-        }
-        if let Ok(client) = self.client() {
-            self.reassert_direct(&client, true).await;
-        }
+        };
+        self.reassert_direct(&client, true).await;
         lock(&self.0.sent).clear();
         self.tell_extras(|_| true, true);
     }

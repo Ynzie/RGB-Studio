@@ -19,7 +19,7 @@ use connection::Link;
 use looks::Looks;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use stream::Sent;
@@ -63,6 +63,8 @@ pub struct Timings {
     pub reconnect_max: Duration,
     /// OpenRGB goes on finding devices for a while after it starts.
     pub rescans: [Duration; 2],
+    /// From a scan in which OpenRGB was too slow to the next one.
+    pub scan_again: Duration,
     /// From OpenRGB's last "device list updated" to scanning.
     pub list_update: Duration,
     pub direct_check: Duration,
@@ -85,6 +87,7 @@ impl Default for Timings {
             reconnect_first: ms(4000),
             reconnect_max: ms(30_000),
             rescans: [ms(5000), ms(15_000)],
+            scan_again: ms(15_000),
             list_update: ms(1500),
             direct_check: ms(120_000),
             resume: ms(8000),
@@ -135,6 +138,11 @@ struct Inner {
     /// One scan at a time. Holds the keys of the devices whose saved zone sizes
     /// have been dealt with on this connection.
     scan: AsyncMutex<HashSet<String>>,
+    /// How many devices OpenRGB had at the last scan. 0 on a new connection,
+    /// which may count them in another order.
+    counted: AtomicU32,
+    /// Whether OpenRGB was too slow for a part of the last scan.
+    too_slow: watch::Sender<bool>,
     reasserting: AsyncMutex<()>,
     save_changed: Notify,
     reconnect: Notify,
@@ -191,6 +199,8 @@ impl Engine {
             connecting: AsyncMutex::default(),
             attempts: AtomicU64::default(),
             scan: AsyncMutex::default(),
+            counted: AtomicU32::default(),
+            too_slow: watch::Sender::new(false),
             reasserting: AsyncMutex::default(),
             save_changed: Notify::new(),
             reconnect: Notify::new(),

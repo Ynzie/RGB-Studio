@@ -33,6 +33,7 @@ fn quick() -> Timings {
         reconnect_first: ms(20),
         reconnect_max: ms(100),
         rescans: [NEVER, NEVER],
+        scan_again: NEVER,
         list_update: ms(20),
         direct_check: NEVER,
         resume: ms(5),
@@ -922,6 +923,199 @@ async fn resuming_stops_at_shutdown() {
     sleep(ms(60)).await;
     assert!(rig.fake.seen().iter().all(|p| p.command != MODE));
     assert_eq!(rig.own.take_changed(), []);
+}
+
+// ---------- an OpenRGB that is slow for a while ----------
+
+/// Its limit for an answer, and an answer that takes longer.
+const LIMIT: Duration = ms(100);
+const TOO_SLOW: Duration = ms(140);
+
+fn impatient(scan_again: Duration) -> Timings {
+    let mut timings = quick();
+    timings.client.reply = LIMIT;
+    timings.scan_again = scan_again;
+    timings
+}
+
+impl Rig {
+    fn slow(&self, command: u32, slow: bool) {
+        let delay = &mut self.fake.script.lock().unwrap().delay;
+        delay.clear();
+        if slow {
+            delay.insert(command, TOO_SLOW);
+        }
+    }
+
+    /// The next packet with this command. Frames may go on without end.
+    async fn received(&mut self, command: u32) -> Packet {
+        let next = timeout(Duration::from_secs(3), self.fake.packet_of(command)).await;
+        next.unwrap_or_else(|_| panic!("no packet {command}"))
+    }
+
+    /// The listed devices, as "number name".
+    fn listed(&self) -> Vec<String> {
+        let devices = &self.engine.snapshot()["devices"];
+        let names = devices.as_array().unwrap().iter();
+        names
+            .map(|d| format!("{} {}", d["id"], d["name"].as_str().unwrap()))
+            .collect()
+    }
+
+    /// Wakes up while the first answer to a command is slow.
+    async fn resume_with_one_slow(&mut self, command: u32) {
+        self.fake.seen();
+        self.slow(command, true);
+        let engine = self.engine.clone();
+        let resume = tokio::spawn(async move { engine.after_resume().await });
+        self.received(command).await;
+        self.slow(command, false);
+        resume.await.unwrap();
+    }
+}
+
+fn abc() -> Vec<FakeController> {
+    ["A", "B", "C"].map(|name| strip(name, name, 1)).into()
+}
+
+const ALL: [&str; 3] = ["0 A", "1 B", "2 C"];
+
+#[tokio::test]
+async fn one_slow_answer_after_waking_does_not_drop_a_device() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(NEVER)).await;
+    ok(rig.engine.connect().await);
+    ok(rig.engine.set_state("0", &solid("#ff0000")));
+    rig.shows(0, &[RED]).await;
+    rig.resume_with_one_slow(DATA).await;
+    assert_eq!(rig.listed(), ALL);
+    ok(rig.engine.set_state("0", &solid("#0000ff")));
+    rig.shows(0, &[BLUE]).await;
+}
+
+#[tokio::test]
+async fn a_slow_device_count_after_waking_still_puts_devices_back_in_direct_mode() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(NEVER)).await;
+    ok(rig.engine.connect().await);
+    rig.resume_with_one_slow(COUNT).await;
+    assert_eq!(rig.listed(), ALL);
+    for device in 0..3 {
+        assert_eq!(rig.received(MODE).await.device, device);
+    }
+}
+
+#[tokio::test]
+async fn no_device_is_dropped_while_every_answer_is_slow() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(LIMIT * 3)).await;
+    ok(rig.engine.connect().await);
+    rig.slow(DATA, true);
+    rig.engine.after_resume().await;
+    assert_eq!(rig.listed(), ALL);
+    // The next scan, which comes by itself, is as slow. Then OpenRGB is well.
+    rig.fake.script.lock().unwrap().controllers[2].name = "New".into();
+    rig.fake.seen();
+    rig.received(COUNT).await;
+    rig.received(COUNT).await;
+    assert_eq!(rig.listed(), ALL);
+    rig.slow(DATA, false);
+    let update = rig.event("devices-updated").await;
+    assert_eq!(update["devices"][2]["name"], "New");
+}
+
+#[tokio::test]
+async fn devices_that_were_too_slow_for_the_first_scan_are_found_later() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(ms(200))).await;
+    rig.slow(DATA, true);
+    ok(rig.engine.connect().await);
+    assert_eq!(rig.listed(), [""; 0]);
+    rig.slow(DATA, false);
+    rig.event("devices-updated").await;
+    assert_eq!(rig.listed(), ALL);
+    // All are there, so that was the last scan.
+    rig.fake.seen();
+    sleep(ms(500)).await;
+    assert!(rig.fake.seen().iter().all(|p| p.command != COUNT));
+}
+
+#[tokio::test]
+async fn a_device_that_never_answers_is_asked_only_a_few_times_more() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(ms(20))).await;
+    rig.fake
+        .script
+        .lock()
+        .unwrap()
+        .ignore
+        .insert(DATA, usize::MAX);
+    ok(rig.engine.connect().await);
+    rig.fake.seen();
+    let scans = |rig: &mut Rig| {
+        let seen = rig.fake.seen();
+        seen.iter().filter(|p| p.command == COUNT).count()
+    };
+    sleep(ms(2500)).await;
+    assert_eq!(scans(&mut rig), 3);
+    // Once it has answered it gets as many again.
+    rig.fake.script.lock().unwrap().ignore.clear();
+    ok(rig.engine.refresh().await);
+    rig.fake
+        .script
+        .lock()
+        .unwrap()
+        .ignore
+        .insert(DATA, usize::MAX);
+    ok(rig.engine.refresh().await);
+    assert_eq!(rig.listed(), ALL);
+    sleep(ms(2500)).await;
+    assert_eq!(scans(&mut rig), 2 + 3);
+}
+
+#[tokio::test]
+async fn a_slow_device_is_not_kept_under_a_number_that_may_be_anothers() {
+    // As many devices as before, but others: what answers first is the last one.
+    for (now, slow, want) in [
+        (["B", "A", "C"], 0, ["1 A", "2 C"]),
+        (["B", "C", "D"], 2, ["0 B", "1 C"]),
+        (["A", "C", "D"], 2, ["0 A", "1 C"]),
+    ] {
+        let mut rig = Rig::new(DataDir::new(), abc(), impatient(ms(60))).await;
+        ok(rig.engine.connect().await);
+        rig.fake.script.lock().unwrap().controllers = now.map(|n| strip(n, n, 1)).into();
+        rig.slow(DATA, slow == 0);
+        let engine = rig.engine.clone();
+        rig.fake.seen();
+        let scan = tokio::spawn(async move { engine.refresh().await });
+        for i in 0..3 {
+            assert_eq!(rig.received(DATA).await.device, i);
+            // The next one is asked for once this has been answered or not.
+            rig.slow(DATA, slow == i + 1);
+        }
+        ok(scan.await.unwrap());
+        assert_eq!(rig.listed(), want, "{now:?}");
+        rig.slow(DATA, false);
+        rig.event("devices-updated").await;
+        assert_eq!(rig.listed(), [0, 1, 2].map(|i| format!("{i} {}", now[i])));
+    }
+}
+
+#[tokio::test]
+async fn another_number_of_devices_keeps_no_slow_one() {
+    let rig = Rig::new(DataDir::new(), abc(), impatient(NEVER)).await;
+    ok(rig.engine.connect().await);
+    rig.fake.script.lock().unwrap().controllers.remove(0);
+    rig.slow(DATA, true);
+    ok(rig.engine.refresh().await);
+    assert_eq!(rig.listed(), [""; 0]);
+}
+
+#[tokio::test]
+async fn quitting_ends_the_wait_for_the_next_scan() {
+    let mut rig = Rig::new(DataDir::new(), abc(), impatient(ms(150))).await;
+    ok(rig.engine.connect().await);
+    rig.resume_with_one_slow(DATA).await;
+    shut_down(&rig.engine).await;
+    sleep(ms(20)).await; // for what was on its way
+    rig.fake.seen();
+    sleep(ms(400)).await;
+    assert!(rig.fake.seen().is_empty());
 }
 
 // ---------- streaming ----------
