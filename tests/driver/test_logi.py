@@ -13,7 +13,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../peripherals"), os.path.join(HERE, "../../tools")]
 import logi_hidpp as logi
-from sim_mouse import (BATTERY, CABLE_PID, EXT_DPI, ONBOARD, RECEIVER_PID, Clock, Hid, blank, cable, directory,
+from sim_mouse import (BATTERY, CABLE_PID, EXT_DPI, ONBOARD, RECEIVER_PID, Clock, Hid, INFO, blank, cable, directory,
                        new_mouse, old_mouse, profile7, receiver, signed)
 
 LEFT = {"kind": "mouse", "btn": 1}
@@ -130,6 +130,42 @@ class Reading(DriverTest):
         mouse.on_call = drop
         m = self.mouse()
         self.assertEqual((m["id"], m.get("writable")), (wanted, None))
+
+    def test_the_directory_is_not_taken_for_a_profile(self):
+        self.plug(cable(new_mouse(current=0)))
+        m = self.mouse()
+        self.assertEqual(m["why"], "the mouse didn't say which of its profiles is in use")
+        self.assertNotIn("profile", m)
+        self.assertNotIn("writable", m)
+
+    def test_who_is_in_charge_is_told(self):
+        for mode in (1, 2):
+            self.plug(cable(new_mouse(mode=mode)))
+            self.assertEqual(self.mouse()["onboard"]["mode"], mode)
+
+    def test_blank_profiles_are_no_broken_save(self):
+        mouse = new_mouse(current=0x0101)
+        mouse.sectors.update({k: blank() for k in range(1, 6)})
+        self.plug(cable(mouse))
+        self.assertIn("factory", self.mouse()["why"])
+        mouse.sectors[1] = signed(profile7())[:-1] + b"\0"
+        self.assertIn("broke off", self.mouse()["why"])
+
+    def test_an_error_about_the_unit_id_gives_no_other_id(self):
+        mouse = new_mouse()
+        self.plug(cable(mouse))
+        wanted = self.mouse()["id"]
+        mouse.on_call = lambda _sim, feature, _fn, _p: 8 if feature == INFO else None
+        m = self.mouse()
+        self.assertIn("error 0x8", m["why"])
+        self.assertNotIn("writable", m)
+        with tempfile.TemporaryDirectory() as folder:
+            for cmd in ("save", "restore"):
+                for name in (wanted, "c09f-255"):
+                    answer, = self.ask({"cmd": cmd, "id": name, "backupDir": folder, "cableHz": 500})
+                    self.assertIn("error 0x8", answer["error"])
+            self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(mouse.writes, [])
 
     def test_without_a_unit_id_it_is_known_by_its_connection(self):
         self.plug(cable(new_mouse(unit=bytes(4))))
@@ -520,7 +556,31 @@ class Saving(DriverTest):
         self.assertTrue(self.save(cableHz=500, shiftIndex=255)["ok"])
         self.assertEqual(self.sim.sectors[1][3], 255)
 
+    def test_a_macro_never_goes_where_a_profile_may_be(self):
+        self.sim.sectors[0] = directory(1)      # names one of the five
+        self.sim.sectors.update({k: self.macro(k) for k in range(6, 16)})
+        self.sim.sectors.update({k: blank() for k in range(2, 6)})
+        self.assertIn("no free space", self.save(buttons=self.buttons(b3=self.MACRO))["error"])
+        self.assertEqual(self.sim.writes, [])
+
+    def test_nor_does_a_restored_one(self):
+        self.sim.sectors[0] = directory(1)
+        self.sim.sectors.update({1: self.linked("06030200", b3=15), 15: self.macro(5)})
+        self.save(cableHz=500)
+        self.sim.sectors.update({k: self.macro(9) for k in range(6, 16)})
+        self.sim.sectors.update({2: signed(profile7())[:-1] + b"\0", 3: blank(), 4: blank(), 5: blank()})
+        self.sim.sectors[0] = directory(2)      # and the second can't be read
+        self.sim.log.clear()
+        self.assertIn("no free space", self.restore()["error"])
+        self.assertEqual(self.sim.writes, [])
+
     # ---- the backup ----
+
+    def test_the_backup_is_on_the_disk_before_the_mouse_is_written(self):
+        done = []
+        with mock.patch.object(logi.os, "fsync", lambda _fd: done.append(list(self.sim.writes))):
+            self.assertTrue(self.save(cableHz=500)["ok"])
+        self.assertEqual(done, [[]])
 
     def test_a_backup_by_cable_is_restored_by_the_receiver(self):
         first = self.save(cableHz=500)

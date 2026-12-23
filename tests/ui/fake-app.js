@@ -238,7 +238,7 @@ function fakeTauri(d) {
     sensors_get: () => ({ cpu: 51, gpu: 44 }),
     hw_get: () => d.hw,
     periph_scan: () => ({ ok: true, mice: d.mice }),
-    periph_save_mouse: () => ({ ok: true }), periph_restore_mouse: () => ({ ok: true }),
+    periph_save_mouse: () => ({ ok: true, mouse: d.savedMouse }), periph_restore_mouse: () => ({ ok: true }),
     periph_mouse_battery: () => ({ ok: true, battery: d.mice[0].battery }),
     periph_live_dpi: (a) => ({ ok: true, dpi: a.dpi }),
     periph_kb_scan: () => ({ ok: true, keyboard: d.keyboard }),

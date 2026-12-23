@@ -86,6 +86,7 @@ class SimMouse:
         self.name = name.encode()
         self.unit = unit
         self.current = 1
+        self.mode = 1               # 2: a program on the PC is in charge
         self.percent, self.charge = 84, 0
         self.live = 1600
         self.asleep_until = 0       # by the clock; None: for good
@@ -159,7 +160,7 @@ class SimMouse:
         if fn == 0:
             return self.desc
         if fn == 2:
-            return bytes([1])
+            return bytes([self.mode])
         if fn == 3:
             self.current = sector
             return b""
