@@ -40,6 +40,7 @@
     "allow-periph-kb-save",
     "allow-periph-kb-scan",
     "allow-periph-live-dpi",
+    "allow-periph-mouse-battery",
     "allow-periph-pick-app",
     "allow-periph-restore-mouse",
     "allow-periph-run-action",

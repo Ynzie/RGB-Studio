@@ -66,6 +66,7 @@ const WITH_OK = [
   ['periph.saveMouse', ['c1-1', mouse], 'periph_save_mouse', { id: 'c1-1', cfg: mouse }],
   ['periph.restoreMouse', ['c1-1'], 'periph_restore_mouse', { id: 'c1-1' }],
   ['periph.liveDpi', ['c1-1', 1600], 'periph_live_dpi', { id: 'c1-1', dpi: 1600 }],
+  ['periph.battery', ['u1'], 'periph_mouse_battery', { id: 'u1' }],
   ['periph.kbScan', [], 'periph_kb_scan', {}],
   ['periph.kbSave', [{ keys: {} }], 'periph_kb_save', { want: { keys: {} } }],
   ['periph.kbRestore', [], 'periph_kb_restore', {}],

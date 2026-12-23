@@ -94,6 +94,19 @@ function mouse() {
       b('Side button (forward)', { kind: 'mouse', btn: 5 }), b('DPI button', { kind: 'special', code: 5 })] };
 }
 
+// One with profile format 7, as the driver reports it.
+function newMouse() {
+  const b = (label, btn) => ({ kind: 'mouse', btn, label, present: true, factory: { kind: 'mouse', btn } });
+  const dpi = { min: 100, max: 44000, step: 1, parts: [[100, 200, 1], [200, 500, 2], [500, 1000, 5], [1000, 2000, 10],
+    [2000, 5000, 20], [5000, 10000, 50], [10000, 20000, 100], [20000, 32000, 125], [32000, 44000, 200]] };
+  const dpis = [800, 1200, 1600, 2400, 3200];
+  return { id: 'u0123456789ab', name: 'Demo Superlight', dpi, dpiY: dpi, rates: [125, 250, 500, 1000],
+    wirelessRates: [125, 250, 500, 1000, 2000, 4000, 8000], live: false, liftNames: [], canMacro: true,
+    battery: { percent: 84, charging: false, full: false }, writable: true, macroRoom: 248,
+    profile: { wirelessHz: 8000, cableHz: 1000, defaultIndex: 2, shiftIndex: 0, dpis, speeds: dpis.map((v) => ({ x: v, y: v, lift: 2 })) },
+    buttons: [b('Left button', 1), b('Right button', 2), b('Wheel click', 3), b('Side button (back)', 4), b('Side button (forward)', 5)] };
+}
+
 const GIF = 'C:\\Pictures\\demo loop.gif';
 const PICTURE = 'C:\\Pictures\\demo picture.png';
 const LAYOUT = { elements: [
@@ -226,6 +239,7 @@ function fakeTauri(d) {
     hw_get: () => d.hw,
     periph_scan: () => ({ ok: true, mice: d.mice }),
     periph_save_mouse: () => ({ ok: true }), periph_restore_mouse: () => ({ ok: true }),
+    periph_mouse_battery: () => ({ ok: true, battery: d.mice[0].battery }),
     periph_live_dpi: (a) => ({ ok: true, dpi: a.dpi }),
     periph_kb_scan: () => ({ ok: true, keyboard: d.keyboard }),
     periph_kb_save: () => ({ ok: true, keyboard: d.keyboard }), periph_kb_restore: () => ({ ok: true, keyboard: d.keyboard }),
@@ -397,4 +411,4 @@ async function outside(target) {
   });
 }
 
-module.exports = { serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };
+module.exports = { newMouse, serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };
