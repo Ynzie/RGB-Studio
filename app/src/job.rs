@@ -130,6 +130,10 @@ mod object {
             }
         }
 
+        pub fn raw(&self) -> RawHandle {
+            self.0.as_raw_handle()
+        }
+
         fn handle(&self) -> HANDLE {
             HANDLE(self.0.as_raw_handle())
         }

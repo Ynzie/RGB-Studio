@@ -148,6 +148,34 @@ mod process {
             ended,
         };
         job.try_add(&started)
+            .inspect_err(|e| {
+                #[repr(C)]
+                #[derive(Default, Debug)]
+                struct Basic { attributes: u32, access: u32, rest: [u32; 12] }
+                #[link(name = "ntdll", kind = "raw-dylib")]
+                extern "system" {
+                    fn NtQueryObject(h: HANDLE, what: i32, into: *mut Basic, size: u32, got: *mut u32) -> i32;
+                }
+                use windows::Win32::System::JobObjects::{IsProcessInJob, AssignProcessToJobObject};
+                use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_ALL_ACCESS};
+                unsafe {
+                    let p = HANDLE(started.process.as_raw_handle());
+                    let mut b = Basic::default();
+                    let mut n = 0;
+                    let s = NtQueryObject(p, 0, &mut b, size_of::<Basic>() as u32, &mut n);
+                    let (mut its, mut ours) = Default::default();
+                    let a = IsProcessInJob(p, None, &mut its);
+                    let o = IsProcessInJob(GetCurrentProcess(), None, &mut ours);
+                    println!("{e}; access {:x} ({s:x}); in a job {a:?} {its:?}; we {o:?} {ours:?}", b.access);
+                    match OpenProcess(PROCESS_ALL_ACCESS, false, made.dwProcessId) {
+                        Ok(all) => {
+                            println!("all access; empty job: {:?}", AssignProcessToJobObject(HANDLE(crate::job::Job::new().unwrap().raw()), all));
+                            println!("shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
+                        }
+                        Err(e) => println!("open: {e}"),
+                    }
+                }
+            })
             .map_err(failed("tying it to RGB Studio"))?;
         let process = started.process.clone();
         thread::Builder::new()

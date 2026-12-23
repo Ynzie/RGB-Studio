@@ -31,7 +31,7 @@ $b = New-Object Drawing.Bitmap 640, 400
 $g = [Drawing.Graphics]::FromImage($b); $g.Clear([Drawing.Color]::FromArgb(230, 20, 120)); $b.Save($picture)
 function Try-Player($name) {
   Start-Case $name
-  Get-Process explorer | ForEach-Object { Note "explorer $($_.Id) elevated $([Native]::IsElevated($_.Id))" }
+  Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { Note "explorer $($_.Id) elevated $([Native]::IsElevated($_.Id))" }
   $log = Join-Path $env:PUBLIC 'player.txt'
   Remove-Item $log -ErrorAction SilentlyContinue
   $id = Start-WithoutAdmin "cmd.exe /c `"`"$root\bin\frame-rust\frame-tools.exe`" run-wallpaper `"$picture`" --no-tray --config `"$env:PUBLIC\cfg.json`" --monitor \\.\DISPLAY1 --fps 30 --mute > `"$log`" 2>&1`""
@@ -51,7 +51,22 @@ Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' A
 Get-Process explorer | Stop-Process -Force
 Start-Sleep 5
 Note "explorers after stop: $(@(Get-Process explorer -ErrorAction SilentlyContinue).Count)"
-[void](Start-WithoutAdmin 'explorer.exe')
-Start-Sleep 15
+function Watch-Explorer($id) {
+  $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+  if ($p) { [void]$p.Handle }
+  foreach ($i in 1..12) { Start-Sleep 1; Note "$i s: $((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) elevated $([Native]::IsElevated($_.Id))" }) -join ', ')$(if ($p -and $p.HasExited) { " exit code $($p.ExitCode)" })" }
+}
+Note 'explorer by its path'
+Watch-Explorer (Start-WithoutAdmin "$env:SystemRoot\explorer.exe")
+if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+  Note 'explorer through a lowered cmd start'
+  Watch-Explorer (Start-WithoutAdmin 'cmd.exe /c start explorer.exe')
+}
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { Note "$($_.ProviderName) $($_.Id): $(("$($_.Message)" -replace '\s+', ' '))" }
+if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+  Note 'explorer as it was, elevated'
+  Start-Process "$env:SystemRoot\explorer.exe"; Start-Sleep 8
+  Note "$((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) elevated $([Native]::IsElevated($_.Id))" }) -join ', ')"
+}
 Try-Player 'lowered'
 exit 0
