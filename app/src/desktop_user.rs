@@ -77,7 +77,7 @@ fn shorten(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use process::{local_app_data, start, StartError, Started, User};
+pub use process::{local_app_data, open, start, StartError, Started, User};
 
 #[cfg(windows)]
 mod process {
@@ -163,15 +163,7 @@ mod process {
         log: Option<&Path>,
         job: &Job,
     ) -> std::result::Result<Started, StartError> {
-        let mut line: Vec<u16> = command_line(exe, args).encode_wide().collect();
-        if line.len() > LINE_LIMIT {
-            return Err(StartError::Failed(format!(
-                "the command line has {} characters, and Windows takes {LINE_LIMIT} here. \
-                 A shorter path would help",
-                line.len()
-            )));
-        }
-        line.push(0);
+        let line = line_for(exe, args)?;
         let ours = env.iter().map(|(name, value)| variable(name, value));
         let ours = ours.collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -183,8 +175,7 @@ mod process {
         let user = User(Arc::new(token));
         let users = users_variables(&user.0).map_err(failed("the user's environment"))?;
         let environment = environment_block(users, ours);
-        let nothing = shared(File::options().read(true).write(true).open("NUL"));
-        let nothing = nothing.map_err(failed("NUL"))?;
+        let nothing = nothing()?;
         // A program that works matters more than its log.
         let opened = |log| shared(user.with_rights(|| open_log(log))?);
         let look_after = log.map(|log| (user.clone(), log.to_path_buf()));
@@ -193,37 +184,8 @@ mod process {
             Some(Err(e)) => (None, Some(e.to_string())),
             None => (None, None),
         };
-        let output = HANDLE(log.as_ref().unwrap_or(&nothing).as_raw_handle());
-
-        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
-        let how = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop.as_mut_ptr()),
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: HANDLE(nothing.as_raw_handle()),
-            hStdOutput: output,
-            hStdError: output,
-            ..Default::default()
-        };
-        let folder = HSTRING::from(exe.parent().unwrap_or(Path::new("")));
-        let mut made = PROCESS_INFORMATION::default();
-        // SAFETY: all texts and handles outlive the call. The two handles it
-        // makes are only ours.
-        let (process, thread) = unsafe {
-            CreateProcessWithTokenW(
-                handle(&user.0),
-                CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
-                &HSTRING::from(exe),
-                Some(PWSTR(line.as_mut_ptr())),
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                Some(environment.as_ptr().cast()),
-                &folder,
-                &how,
-                &mut made,
-            )
-            .map_err(failed("starting it as the desktop's user"))?;
-            (owned(made.hProcess), owned(made.hThread))
-        };
+        let output = log.as_ref().unwrap_or(&nothing);
+        let (process, thread) = create(&user.0, exe, line, &environment, &nothing, output)?;
 
         // From here on it is ended on every way out but the last. Only if we were
         // killed ourselves before it is in the job, it would stay, suspended.
@@ -263,11 +225,93 @@ mod process {
                 tell.send_replace(code);
             })
             .map_err(|e| failed("waiting for it")(e.into()))?;
+        let_run(&thread)?;
+        Ok(started)
+    }
+
+    /// Opens a program of the user's own, such as Steam, as the user whose desktop
+    /// this is and without admin rights, like `start`. But it isn't one of ours: it
+    /// goes on when RGB Studio ends. Blocks for a moment.
+    pub fn open(exe: &Path, args: &[OsString]) -> std::result::Result<(), StartError> {
+        let line = line_for(exe, args)?;
+        let token = desktop()?.token;
+        let users = users_variables(&token).map_err(failed("the user's environment"))?;
+        let environment = environment_block(users, Vec::new());
+        let nothing = nothing()?;
+        let (process, thread) = create(&token, exe, line, &environment, &nothing, &nothing)?;
+        let_run(&thread).inspect_err(|_| {
+            // SAFETY: the handle is open. Nothing of it has run yet.
+            let _ = unsafe { TerminateProcess(handle(&process), 1) };
+        })
+    }
+
+    /// The command line, with a zero at its end.
+    fn line_for(exe: &Path, args: &[OsString]) -> std::result::Result<Vec<u16>, StartError> {
+        let mut line: Vec<u16> = command_line(exe, args).encode_wide().collect();
+        if line.len() > LINE_LIMIT {
+            return Err(StartError::Failed(format!(
+                "the command line has {} characters, and Windows takes {LINE_LIMIT} here. \
+                 A shorter path would help",
+                line.len()
+            )));
+        }
+        line.push(0);
+        Ok(line)
+    }
+
+    /// What a program reads from and writes to that shouldn't do either.
+    fn nothing() -> std::result::Result<File, StartError> {
+        let nothing = shared(File::options().read(true).write(true).open("NUL"));
+        nothing.map_err(failed("NUL"))
+    }
+
+    /// Makes a process with these rights that doesn't run yet, and its thread.
+    fn create(
+        token: &OwnedHandle,
+        exe: &Path,
+        mut line: Vec<u16>,
+        environment: &[u16],
+        input: &File,
+        output: &File,
+    ) -> std::result::Result<(OwnedHandle, OwnedHandle), StartError> {
+        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+        let how = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: HANDLE(input.as_raw_handle()),
+            hStdOutput: HANDLE(output.as_raw_handle()),
+            hStdError: HANDLE(output.as_raw_handle()),
+            ..Default::default()
+        };
+        let folder = HSTRING::from(exe.parent().unwrap_or(Path::new("")));
+        let mut made = PROCESS_INFORMATION::default();
+        // SAFETY: all texts and handles outlive the call. The two handles it
+        // makes are only ours.
+        unsafe {
+            CreateProcessWithTokenW(
+                handle(token),
+                CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
+                &HSTRING::from(exe),
+                Some(PWSTR(line.as_mut_ptr())),
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                Some(environment.as_ptr().cast()),
+                &folder,
+                &how,
+                &mut made,
+            )
+            .map_err(failed("starting it as the desktop's user"))?;
+            Ok((owned(made.hProcess), owned(made.hThread)))
+        }
+    }
+
+    /// Lets a process run that was just made.
+    fn let_run(thread: &OwnedHandle) -> std::result::Result<(), StartError> {
         // SAFETY: the handle is open.
-        if unsafe { ResumeThread(handle(&thread)) } == u32::MAX {
+        if unsafe { ResumeThread(handle(thread)) } == u32::MAX {
             return Err(failed("letting it run")(Error::from_thread()));
         }
-        Ok(started)
+        Ok(())
     }
 
     /// Where the programs of the user whose desktop this is keep their files.
@@ -728,8 +772,8 @@ mod windows_tests {
         TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThread, OpenProcess, OpenThreadToken, WaitForSingleObject,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        GetCurrentThread, OpenProcess, OpenThreadToken, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -793,6 +837,65 @@ mod windows_tests {
         // Medium, not high. And only the last run is there.
         assert_eq!(said.matches("S-1-16-8192").count(), 1);
         assert!(!said.contains("S-1-16-12288"));
+    }
+
+    /// Not one of the tests: `what_was_opened_goes_on_without_us` runs it as a
+    /// program of its own.
+    #[test]
+    #[ignore = "only a part of another test"]
+    fn opens_something_and_ends() {
+        let Some(said) = std::env::var_os("RGB_STUDIO_TEST_OPENS") else {
+            return;
+        };
+        let script = format!(
+            "[IO.File]::WriteAllText('{}', \"$PID $(whoami /groups)\"); Start-Sleep 60",
+            Path::new(&said).display()
+        );
+        open(
+            &paths::powershell(),
+            &args(&["-NoProfile", "-Command", &script]),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_opened_goes_on_without_us() {
+        assert_admin();
+        let t = TestDir::new();
+        let said = t.0.join("said.txt");
+        let us = std::env::current_exe().unwrap();
+        let name = "desktop_user::windows_tests::opens_something_and_ends";
+        let done = quiet(us)
+            .args([name, "--exact", "--ignored", "--nocapture"])
+            .env("RGB_STUDIO_TEST_OPENS", &said)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success(), "{printed}");
+        assert!(printed.contains("1 passed"), "{printed}");
+
+        let end = Instant::now() + LONG;
+        let (id, groups) = loop {
+            let said = std::fs::read_to_string(&said).unwrap_or_default();
+            if let Some((id, groups)) = said.split_once(' ') {
+                break (id.parse::<u32>().unwrap(), groups.to_string());
+            }
+            assert!(Instant::now() < end, "it has said nothing");
+            sleep(Duration::from_millis(100)).await;
+        };
+        // SAFETY: the handle is only ours.
+        let opened = unsafe {
+            let rights = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+            let opened = OpenProcess(rights, false, id).expect("it ended with us");
+            OwnedHandle::from_raw_handle(opened.0)
+        };
+        let ended = ends(&opened, 1000);
+        // SAFETY: the handle is open.
+        let _ = unsafe { TerminateProcess(HANDLE(opened.as_raw_handle()), 0) };
+        assert!(!ended, "it ended with us");
+        // Medium, not high.
+        assert!(groups.contains("S-1-16-8192"), "{groups}");
+        assert!(!groups.contains("S-1-16-12288"), "{groups}");
     }
 
     #[test]
