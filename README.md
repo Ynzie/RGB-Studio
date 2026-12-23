@@ -8,6 +8,8 @@ controllers, Corsair, ...), plus native drivers for an NZXT Kraken Elite V2
 Also: mouse settings saved on the mouse (Logitech HID++: DPI, polling, buttons,
 macros, G HUB-style actions) and keyboard settings saved on the keyboard
 (MonsGeek HE: actuation, Rapid Trigger, remaps, macros) on the Peripherals page.
+And moving wallpapers, from Steam's Workshop or your own files, on the Wallpapers
+page.
 
 Windows only. Built for one person's PC - it works on others, but expect rough
 edges with hardware it hasn't seen.
@@ -25,8 +27,8 @@ Needs:
   installer gets it from Microsoft on PCs that don't.
 
 1. Clone, then double-click **Build RGB Studio.bat**. The first run takes some
-   minutes and downloads the OpenRGB backend into `bin\OpenRGB` - it isn't stored
-   in this repo.
+   minutes and downloads the OpenRGB backend into `bin\OpenRGB` and the wallpaper
+   player into `bin\frame-rust` - they aren't stored in this repo.
 2. Optional: `tools\update-lhm.ps1` downloads LibreHardwareMonitor for CPU/GPU
    temperatures on the Kraken LCD overlay.
 3. Optional: GIF search on the Kraken LCD needs a free GIPHY API key
@@ -51,6 +53,32 @@ Start. It handles admin rights itself:
 - Starts with Windows (hidden in the tray). Toggle with the tray icon >
   **Start with Windows**.
 - Opening it while it's already running just brings the window up.
+
+## Wallpapers
+
+The Wallpapers page lists what you have subscribed to in Steam's Workshop for
+Wallpaper Engine, in all your Steam libraries. Click one to put it on the
+desktop, behind the icons; with more than one monitor, choose first whether it is
+for all or for one of them. **Stop** takes it away again.
+
+- **Scenes** need Wallpaper Engine installed through Steam: they use its files. It
+  doesn't have to run. If it does, both draw on the desktop, so quit it.
+- **Videos** and **web pages** from the Workshop play without it. Programs
+  ("application" wallpapers) are never started.
+- **Add file** adds videos and pictures of your own. They stay where they are;
+  the page only remembers them.
+- **Rescan** after you subscribed to something new, once Steam has downloaded it.
+- Videos are silent until you switch Mute off. Wallpapers pause while an app is
+  fullscreen, and are shown again when RGB Studio starts, unless you switch that
+  off.
+- They go on when you close the window to the tray, and end when you quit
+  RGB Studio.
+
+If one says **Failed**, the reason is beside it; **Try again** starts it anew.
+
+The player is a program of its own, frame-rust, and runs without admin rights. The
+build downloads one certain release of it and checks its SHA-256;
+`tools\update-wallpaper-player.ps1` has both.
 
 ## Updates (GitHub Releases)
 
@@ -94,10 +122,12 @@ crates\core\           effects engine, OpenRGB connection, settings, LCD picture
 ui\                    the page in the window
 tests\ui\              tests of the page
 bin\OpenRGB\           OpenRGB backend (bundled, runs hidden)
+bin\frame-rust\        the wallpaper player (bundled, runs without admin rights)
 bin\sensors.ps1 + LHM  CPU/GPU temps for the LCD overlay
 kraken\                Python drivers: Kraken ring/LCD, MonsGeek keyboard
 peripherals\           Python driver: Logitech mouse DPI/polling/buttons/macros
-tools\                 build.ps1, diagnose.ps1, update-openrgb.ps1, update-lhm.ps1
+tools\                 build.ps1, diagnose.ps1, update-openrgb.ps1, update-lhm.ps1,
+                       update-wallpaper-player.ps1
 _archive\              old scripts/backups, no longer used (safe to delete)
 ```
 
@@ -113,7 +143,8 @@ The last two need Node.js, and `page.spec.js` needs Playwright with Chromium as
 well. `tools/test-installer.sh` tries the installer under Wine on Linux: updates
 from 1.1.1 in each kind of folder, first installs, and uninstalling.
 `.github\workflows\windows.yml` does it on a real Windows at GitHub, with a look
-into the running app; the page of each run has the installer it made.
+into the running app and with wallpapers that really play; the page of each run
+has the installer it made.
 
 ## Notes
 
@@ -165,7 +196,8 @@ into the running app; the page of each run has the installer it made.
   for "Restore original"; RGB Studio's keyboard macros use slots 15 and down
   (the MonsGeek app fills from 0). The Fn key is never remapped.
 - Logs: `%APPDATA%\rgb-studio\app.log`, `kraken\driver.log`, `kraken\monsgeek.log`,
-  `peripherals\peripherals.log`; the installer: `%APPDATA%\rgb-studio\install.log`.
+  `peripherals\peripherals.log`; the installer: `%APPDATA%\rgb-studio\install.log`; the wallpaper player:
+  `%APPDATA%\rgb-studio\wallpaper-<monitor>.log`, of its last start.
 
 ## Security notes
 
@@ -181,6 +213,8 @@ SMBus access), so it is careful about what it starts:
   only call the app's own commands.
 - Mouse/keyboard "open app or website" actions only run targets you saved,
   and they start through Explorer as your normal user, not as admin.
+- Wallpapers are made by strangers, so their player runs as your normal user, never
+  as admin: with what Explorer may do, and not at all if that can't be had.
 - Updates are verified against the published SHA-256 before running.
 - Known limit: the Python drivers run with the app's rights. Install Python
   "for all users" (Program Files) so ordinary programs can't modify it.
@@ -198,6 +232,16 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
 - **OpenRGB** (GPL-2.0, https://gitlab.com/CalcProgrammer1/OpenRGB) - the
   backend that talks to most devices. Not included here: the build downloads
   the official release, and its source is at the link.
+- **frame-rust** by aliumutidiz (GPL-3.0-only) - plays the wallpapers, as a program
+  of its own. Not in this repo: the build puts its release v2.5.1 into the app,
+  and the source of that is at
+  https://github.com/aliumutidiz/frame-rust/tree/v2.5.1. Its license
+  and those of what it contains (`THIRD_PARTY_NOTICES.txt`) are beside it in the
+  installed app, in `resources\bin\frame-rust`.
+- **mpv** (https://github.com/mpv-player/mpv) and **FFmpeg**
+  (https://ffmpeg.org) - play the videos, as the `libmpv-2.dll` that comes with
+  frame-rust. LGPL-2.1 or later: built without the GPL parts by
+  https://github.com/zhongfly/mpv-winbuild, which has the build scripts.
 - **openrgb-sdk** by Mola19 (MIT, Copyright (c) 2021 Mola19) - the OpenRGB
   connection reads and writes packets the way it does. Its license is in
   `crates\core\src\openrgb\LICENSE-openrgb-sdk`, and beside the installed app.
@@ -225,4 +269,4 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
   the Kraken's LCD.
 
 Not affiliated with NZXT, Logitech, MonsGeek, Razer or any other hardware
-maker; product names are theirs.
+maker, nor with Valve or Wallpaper Engine; product names are theirs.

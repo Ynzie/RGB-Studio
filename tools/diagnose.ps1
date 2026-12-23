@@ -15,7 +15,7 @@ W ('RGB Studio diagnostics  ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 W ('Windows: ' + [Environment]::OSVersion.VersionString)
 
 Section 'Processes'
-Get-Process 'RGB Studio', 'OpenRGB', 'python*', 'py' -ErrorAction SilentlyContinue |
+Get-Process 'RGB Studio', 'OpenRGB', 'frame-tools', 'python*', 'py' -ErrorAction SilentlyContinue |
     ForEach-Object { W ('{0}  pid={1}  {2}' -f $_.ProcessName, $_.Id, $_.Path) }
 
 Section 'OpenRGB SDK port 6742'
@@ -62,6 +62,63 @@ foreach ($k in @("HKLM:\SOFTWARE\WOW6432Node\$client", "HKCU:\Software\$client")
     if ($v) { W ($k.Substring(0, 4) + ': ' + $v.pv) } else { W ($k.Substring(0, 4) + ': not there') }
 }
 
+Section 'Wallpapers'
+# Whether a program has admin rights. Those that have can't be asked without them.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Rights {
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int what, out int value, int size, out int needed);
+  public static string Of(int pid) {
+    IntPtr process = OpenProcess(0x1000, false, pid), token; // PROCESS_QUERY_LIMITED_INFORMATION
+    if (process == IntPtr.Zero) return "rights unknown";
+    try {
+      if (!OpenProcessToken(process, 8, out token)) return "rights unknown"; // TOKEN_QUERY
+      int elevated, needed;
+      bool known = GetTokenInformation(token, 20, out elevated, 4, out needed); // TokenElevation
+      CloseHandle(token);
+      return !known ? "rights unknown" : elevated != 0 ? "WITH admin rights" : "without admin rights";
+    } finally { CloseHandle(process); }
+  }
+}
+'@
+$running = @(Get-Process 'explorer', 'frame-tools', 'wallpaper32', 'wallpaper64' -ErrorAction SilentlyContinue)
+foreach ($p in $running) { W ('running: {0}  pid={1}  {2}' -f $p.ProcessName, $p.Id, [Rights]::Of($p.Id)) }
+if (-not ($running | Where-Object { $_.ProcessName -eq 'frame-tools' })) { W 'no player is running' }
+$folders = @($root)
+foreach ($k in @('HKLM:', 'HKCU:')) {
+    $folders += Get-ItemProperty "$k\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like 'RGB Studio*' } | ForEach-Object { (Split-Path -Parent $_.UninstallString.Trim('"')) + '\resources' }
+}
+foreach ($folder in $folders) {
+    $f = Join-Path $folder 'bin\frame-rust\frame-tools.exe'
+    if (Test-Path -LiteralPath $f) { W ('player: ' + $f + '  ' + (Get-Item -LiteralPath $f).Length + ' bytes') } else { W ('NO player: ' + $f) }
+}
+$policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
+W ('User Account Control: ' + $(if ($policy.EnableLUA -eq 0) { 'OFF (then Explorer has admin rights)' } else { 'on' }))
+$s = Get-CimInstance Win32_Service -Filter "Name = 'seclogon'" -ErrorAction SilentlyContinue
+if ($s) { W ('Secondary Logon (starts the player without admin rights): ' + $s.State + ', start ' + $s.StartMode) } else { W 'Secondary Logon: MISSING' }
+$steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+if ($steam) {
+    $steam = $steam -replace '/', '\'
+    $list = Join-Path $steam 'steamapps\libraryfolders.vdf'
+    W ('Steam: ' + $steam + '  list of libraries: ' + $(if (Test-Path -LiteralPath $list) { 'there' } else { 'MISSING' }))
+    $libraries = @($steam)
+    if (Test-Path -LiteralPath $list) {
+        $libraries += [regex]::Matches([IO.File]::ReadAllText($list), '"path"\s+"([^"]+)"') | ForEach-Object { $_.Groups[1].Value -replace '\\\\', '\' }
+    }
+    foreach ($library in ($libraries | Sort-Object -Unique)) {
+        $items = Join-Path $library 'steamapps\workshop\content\431960'
+        $count = if (Test-Path -LiteralPath $items) { @(Get-ChildItem -LiteralPath $items -Directory -ErrorAction SilentlyContinue).Count } else { 0 }
+        $assets = Join-Path $library 'steamapps\common\wallpaper_engine\assets'
+        W ('library: {0}  {1}, {2} wallpapers, {3}' -f $library, $(if (Test-Path -LiteralPath $library) { 'there' } else { 'NOT there' }), $count,
+            $(if (Test-Path -LiteralPath $assets) { 'has Wallpaper Engine' } else { 'no Wallpaper Engine' }))
+    }
+} else { W 'Steam: not installed for this user' }
+
 Section 'Installed copies'
 foreach ($k in @('HKLM:', 'HKCU:')) {
     Get-ItemProperty "$k\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
@@ -98,6 +155,10 @@ if (Test-Path $cfg) {
     Section 'OpenRGB config dir'
     Get-ChildItem $cfg -Recurse -ErrorAction SilentlyContinue | Select-Object -First 40 |
         ForEach-Object { W ($_.FullName.Substring($cfg.Length) + '  ' + $_.LastWriteTime) }
+}
+# What the last player of each monitor has said.
+Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-Content -LiteralPath $_.FullName -Tail 100 | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
 }
 foreach ($f in @('kraken\driver.log', 'kraken\monsgeek.log')) {
     $src = Join-Path $root $f

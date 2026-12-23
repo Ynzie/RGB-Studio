@@ -321,6 +321,18 @@ $parts = [ordered]@{
     [void](Wait-For 20 { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -notmatch '--unmute' } })
     Check 'it still plays' (Wait-State 'Smoke Video' 'on') (Read-Rows)
   }
+  'Collect Diagnostics' = {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'diagnose.ps1') | ForEach-Object { Write-Host "    | $_" }
+    $lines = @(Get-Content (Join-Path $root 'diagnostics\report.txt'))
+    $from = [array]::IndexOf($lines, '==== Wallpapers ====')
+    $part = @()
+    for ($i = $from + 1; $from -ge 0 -and $i -lt $lines.Count -and $lines[$i] -notmatch '^==== '; $i++) { $part += $lines[$i] }
+    $part | ForEach-Object { Write-Host "    | $_" }
+    Check 'the report tells of the player and its rights' ($part -match '^running: frame-tools .* without admin rights$' -and $part -match '^player: ') (($part -match 'frame-tools') -join ' / ')
+    Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
+    Check 'of Windows'' settings' ($part -match '^User Account Control: on' -and $part -match '^Secondary Logon .*: \w+, start \w+') (($part -match 'Control|Secondary') -join ' / ')
+    Check 'and has the end of the player''s log' (Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt') ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
+  }
   'another resolution' = {
     $was = [Desktop]::Screen()
     $other = [Desktop]::Screens() | Where-Object { $_ -ne $was -and [int]($_ -split 'x')[0] -ge 800 } | Select-Object -Last 1
