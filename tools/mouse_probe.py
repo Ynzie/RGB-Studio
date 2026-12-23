@@ -122,6 +122,13 @@ def main():
         found[fid] = k
     log("Features: " + ", ".join(f"{FEATURES.get(f, hex(f))}" for f in sorted(found)))
 
+    if 0x2202 in found:
+        i = found[0x2202]
+        now = dev.call(i, 5, b"\x00")
+        log(f"DPI now: X {(now[1] << 8) | now[2]}  Y {(now[5] << 8) | now[6]}  lift-off value: {now[9]}")
+    if 0x1004 in found:
+        b = dev.call(found[0x1004], 1)
+        log(f"Battery: {b[0]} percent, state {b[2]}")
     if 0x2201 in found:
         i = found[0x2201]
         lst = dev.call(i, 1, b"\x00")
@@ -137,13 +144,17 @@ def main():
         log(f"Polling rates: {rates} Hz   now: {1000 // cur if cur else '?'} Hz")
     if 0x8061 in found:
         i = found[0x8061]
-        log("Extended report rate list raw: " + dev.call(i, 1).hex() + "  now raw: " + dev.call(i, 2).hex())
+        for kind, name in ((0, "cable"), (1, "wireless")):
+            r = dev.call(i, 0, bytes([kind]))
+            mask = (r[0] << 8) | r[1]
+            log(f"Polling rates by {name}: {[125 << b for b in range(7) if mask & (1 << b)]} Hz")
     if 0x8100 in found:
         i = found[0x8100]
         d = dev.call(i, 0)
         log("Onboard profiles description raw: " + d.hex())
+        size = (d[7] << 8) | d[8]
         log(f"  memory model {d[0]}, profile format {d[1]}, macro format {d[2]}, profiles {d[3]}, "
-            f"buttons {d[5]}, sectors {(d[6] << 8) | d[7]}, sector size {(d[8] << 8) | d[9]}")
+            f"buttons {d[5]}, sectors {d[6]}, sector size {size}")
         mode = dev.call(i, 2)[0]
         log(f"  mode: {mode} ({'onboard' if mode == 1 else 'host/software' if mode == 2 else '?'})")
         try:
@@ -151,7 +162,6 @@ def main():
             log("  current profile raw: " + cp[:4].hex())
         except Exception as e:
             log(f"  current profile: {e}")
-        size = (d[8] << 8) | d[9]
         for sector in (0x0000, 0x0001):
             data = b""
             off = 0
@@ -162,6 +172,8 @@ def main():
                     data = data[:o] + chunk[:16]
                     off = o + 16
                 log(f"  sector {sector:#06x} ({len(data)} bytes): {data.hex()}")
+                if sector and d[1] == 7:
+                    log(f"  lift-off value of each speed: {list(data[8:29:5])}")
             except Exception as e:
                 log(f"  sector {sector:#06x}: {e}")
     log("\ndone (nothing was changed)")

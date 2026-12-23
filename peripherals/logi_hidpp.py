@@ -5,8 +5,9 @@ and macro sectors), so they work with nothing running and on any PC.
 
 Run by RGB Studio as `logi_hidpp.py serve` (one JSON command per line).
 Protocol facts are from the public HID++ 2.0 documentation as used by Solaar,
-libratbag and lowtech (feature 0x8100 onboard profiles, 0x2201 DPI, 0x8060
-report rate); the code is our own.
+libratbag and lowtech (feature 0x8100 onboard profiles, 0x2201/0x2202 DPI,
+0x8060/0x8061 report rate); the code is our own. Profile format 7 was read from
+a PRO X SUPERLIGHT 2c, see docs/superpowers/specs/2026-12-23-superlight-2c-design.md.
 
 Safety for every save:
   1. read the whole profile and check its CRC (refuse if it doesn't match -
@@ -18,6 +19,7 @@ Safety for every save:
   4. read it back and compare,
   5. tell the mouse to reload the profile.
 """
+import hashlib
 import json
 import os
 import struct
@@ -61,10 +63,17 @@ LOGI_VID = 0x046D
 SWID = 0x0B
 F_ROOT, F_FEATURESET, F_NAME = 0x0000, 0x0001, 0x0005
 F_DPI, F_RATE, F_ONBOARD = 0x2201, 0x8060, 0x8100
+F_INFO, F_BATTERY, F_EXT_DPI, F_EXT_RATE = 0x0003, 0x1004, 0x2202, 0x8061
+CABLE, WIRELESS = 0, 1            # the two connections of 0x8061
+DIRECT = 0xFF                     # the device index of a mouse on its own cable
 
 
 class HidppError(Exception):
     pass
+
+
+class NoAnswer(HidppError):
+    """The mouse is asleep, or gone. It said nothing about what was asked."""
 
 
 def crc16(data, crc=0xFFFF):
@@ -83,6 +92,7 @@ class Mouse:
         self.idx = idx
         self.pid = pid
         self.feat = {}
+        self._unit = None
 
     def close(self):
         try:
@@ -92,7 +102,13 @@ class Mouse:
 
     def call(self, index, fn, params=b"", timeout=1.0):
         msg = bytes([0x11, self.idx, index, (fn << 4) | SWID]) + bytes(params)
-        self.h.write(msg + bytes(20 - len(msg)))
+        try:
+            self.h.write(msg + bytes(20 - len(msg)))
+            return self._reply(index, fn, timeout)
+        except OSError:                                     # unplugged
+            raise NoAnswer("the connection to the mouse was lost")
+
+    def _reply(self, index, fn, timeout):
         end = time.time() + timeout
         while time.time() < end:
             r = self.h.read(64, 100)
@@ -104,10 +120,26 @@ class Mouse:
             if r[2] == 0xFF and r[3] == index:
                 raise HidppError(f"error {r[5]:#x} (feature {index} fn {fn})")
             if r[2] == 0x8F:
-                raise HidppError(f"device unreachable ({r[4]:#x})")
+                raise NoAnswer(f"device unreachable ({r[4]:#x})")
             if r[2] == index and (r[3] & 0x0F) == SWID and (r[3] >> 4) == fn:
                 return r[4:]
-        raise HidppError("no reply (mouse asleep?)")
+        raise NoAnswer("no reply (mouse asleep?)")
+
+    def ping(self, timeout=0.4):
+        self.call(0, 1, b"\x00\x00\xAA", timeout=timeout)
+
+    def awake(self, limit=8.0):
+        """Waits for the mouse to answer again. False if it doesn't."""
+        end = time.time() + limit
+        while time.time() < end:
+            try:
+                while self.h.read(64, 1):    # late answers to what was given up
+                    pass
+                self.ping()
+                return True
+            except (HidppError, OSError):
+                time.sleep(0.2)
+        return False
 
     def f(self, fid):
         if fid not in self.feat:
@@ -115,7 +147,35 @@ class Mouse:
             self.feat[fid] = r[0] or None
         return self.feat[fid]
 
+    def need(self, fid):
+        i = self.f(fid)
+        if not i:
+            raise HidppError(f"the mouse lacks feature {fid:#06x}")
+        return i
+
     # ---- reads ----------------------------------------------------------
+    def unit(self):
+        """What this mouse is known by on any connection: a hash of its unit id
+        (which is nobody's business). None if it has none."""
+        if self._unit is None:
+            i = self.f(F_INFO)
+            try:
+                u = self.call(i, 0)[1:5] if i else b""
+            except NoAnswer:
+                raise
+            except HidppError:
+                u = b""
+            real = u and u not in (bytes(4), b"\xff" * 4)
+            self._unit = "u" + hashlib.sha256(b"rgb-studio" + u).hexdigest()[:12] if real else ""
+        return self._unit or None
+
+    def battery(self):
+        """{percent, charging, full}, or None."""
+        i = self.f(F_BATTERY)
+        if not i:
+            return None
+        r = self.call(i, 1)
+        return {"percent": min(r[0], 100), "charging": r[2] in (1, 2, 4), "full": r[2] == 3}
     def name(self):
         i = self.f(F_NAME)
         if not i:
@@ -144,6 +204,36 @@ class Mouse:
         if lo is None:
             lo, hi = (min(plain), max(plain)) if plain else (100, 25600)
         return {"min": lo, "max": hi, "step": step}
+
+    def ext_dpi_range(self, direction):
+        """The DPI values of feature 0x2202, for X (0) or Y (1): `parts` lists
+        [from, to, step]."""
+        i = self.need(F_EXT_DPI)
+        raw = b""
+        for page in range(16):              # a value may begin in one and end in the next
+            raw += self.call(i, 2, bytes([0, direction, page]))[3:16]
+            words = [(raw[k] << 8) | raw[k + 1] for k in range(0, len(raw) - 1, 2)]
+            if 0 in words:
+                words = words[:words.index(0)]
+                break
+        else:
+            raise HidppError("the mouse's list of DPI values has no end")
+        parts = []
+        for k, v in enumerate(words):
+            if v >> 13 == 0x7:              # 0xE000 + step, between two values
+                if not 0 < k < len(words) - 1 or not v & 0x1FFF or not words[k - 1] < words[k + 1] < 0xE000:
+                    raise HidppError("the mouse's list of DPI values is not understood")
+                parts.append([words[k - 1], words[k + 1], v & 0x1FFF])
+            elif not (k and words[k - 1] >> 13 == 0x7) and not (k + 1 < len(words) and words[k + 1] >> 13 == 0x7):
+                parts.append([v, v, 1])     # a value on its own
+        if not parts:
+            raise HidppError("the mouse has no list of DPI values")
+        return {"min": parts[0][0], "max": parts[-1][1], "step": min(p[2] for p in parts), "parts": parts}
+
+    def ext_rates(self, kind):
+        r = self.call(self.need(F_EXT_RATE), 0, bytes([kind]))
+        mask = (r[0] << 8) | r[1]
+        return [hz for b, hz in enumerate(RATES) if mask & (1 << b)]
 
     def rates(self):
         i = self.f(F_RATE)
@@ -197,26 +287,75 @@ class Mouse:
 
 
 def find_mice(hidmod):
-    """Every Logitech HID++ device that answers, as (path, idx, pid)."""
-    found = []
+    """Every Logitech HID++ device that answers, one after the other as (path,
+    idx, pid). One on its own cable may answer on every index, so that is tried
+    first and is enough."""
     seen = set()
     for c in hidmod.enumerate(LOGI_VID, 0):
         if c.get("usage_page") != 0xFF00 or c.get("usage") != 0x0002 or c["path"] in seen:
             continue
         seen.add(c["path"])
-        for idx in (1, 2, 3, 4, 5, 6, 0xFF):
-            m = None
+        for idx in (DIRECT, 1, 2, 3, 4, 5, 6):
+            m, there = None, False
             try:
                 m = Mouse(hidmod, c["path"], idx, c["product_id"])
-                m.call(0, 1, b"\x00\x00\xAA", timeout=0.4)    # ping
-                if m.f(F_ONBOARD) or m.f(F_DPI):
-                    found.append((c["path"], idx, c["product_id"]))
+                m.ping()
+                there = bool(m.f(F_ONBOARD) or m.f(F_DPI))
             except Exception:
                 pass
             finally:
                 if m:
                     m.close()
-    return found
+            if there:
+                yield c["path"], idx, c["product_id"]
+                if idx == DIRECT:
+                    break
+
+
+def mouse_id(m, fmt):
+    """The page's name for a mouse. With format 7 it is the same by cable and by
+    receiver. The others keep the one their saved live DPI is stored under."""
+    return (m.unit() if fmt == 7 else None) or f"{m.pid:04x}-{m.idx}"
+
+
+def scan(hidmod):
+    """Every mouse once. If it answers by receiver and by cable, the cable counts."""
+    found = list(find_mice(hidmod))
+    best = {}
+    for n, target in enumerate(found):
+        m = Mouse(hidmod, *target)
+        try:
+            key = m.unit() or n
+        except HidppError:
+            key = n
+        finally:
+            m.close()
+        if key not in best or target[1] == DIRECT:
+            best[key] = target
+    mice = []
+    for target in found:
+        if target in best.values():
+            m = Mouse(hidmod, *target)
+            try:
+                mice.append(describe(m))
+            finally:
+                m.close()
+    return mice
+
+
+def open_mouse(hidmod, wanted):
+    """The mouse with this id, by whichever connection it answers."""
+    for path, idx, pid in find_mice(hidmod):
+        # By cable the index means nothing: it used to be any of seven.
+        known = wanted == f"{pid:04x}-{idx}" or (idx == DIRECT and str(wanted).rpartition("-")[0] == f"{pid:04x}")
+        m = Mouse(hidmod, path, idx, pid)
+        try:
+            if known or m.unit() == wanted:
+                return m
+        except HidppError:
+            pass
+        m.close()
+    raise HidppError("mouse not found - move it to wake it up")
 
 
 def crc_order(sec):
@@ -231,6 +370,13 @@ def crc_order(sec):
 
 BTN_OFF = 32          # 16 button bindings, 4 bytes each
 ALT_OFF = 96          # 16 G-shift bindings (kept as they are)
+BTN7_OFF = 48         # the same in format 7
+END7_OFF = 208        # where what may be bindings ends there
+RATES = (125, 250, 500, 1000, 2000, 4000, 8000)   # by their number in format 7
+# The names of the lift-off values, [value, name]. The sources disagree: 0 to 2,
+# or 1 to 3. As long as this is empty, the page shows no choice and no value is
+# written that isn't on the mouse already.
+LIFT_NAMES = []
 MARK = b"RGBS"        # tag in the unused tail of macro sectors we wrote
 
 SPECIALS = {0x01: "Scroll left", 0x02: "Scroll right", 0x03: "DPI up", 0x04: "DPI down",
@@ -255,6 +401,26 @@ def parse_profile(sec):
         "shiftIndex": sec[2],
         "dpis": [v for v in dpis if 0 < v < 0xFFFF],
     }
+
+
+def btn_off(fmt):
+    return BTN7_OFF if fmt == 7 else BTN_OFF
+
+
+def supported(desc):
+    return desc["memory"] == 1 and (desc["format"] <= 5 or desc["format"] == 7)
+
+
+def parse_profile7(sec):
+    """Format 7, or None if what is there makes no sense."""
+    slots = [struct.unpack("<HHB", sec[4 + 5 * k:9 + 5 * k]) for k in range(5)]
+    used = [0 < x < 0xFFFF and 0 < y < 0xFFFF for x, y, _ in slots]
+    n = used.index(False) if False in used else 5
+    if not n or any(used[n:]) or max(sec[0], sec[1]) >= len(RATES) or sec[2] >= 5:
+        return None
+    speeds = [{"x": x, "y": y, "lift": lift} for x, y, lift in slots[:n]]
+    return {"wirelessHz": RATES[sec[0]], "cableHz": RATES[sec[1]], "defaultIndex": sec[2], "shiftIndex": sec[3],
+            "speeds": speeds, "dpis": [s["x"] for s in speeds]}
 
 
 def decode_binding(b):
@@ -373,8 +539,20 @@ def encode_macro(steps):
 
 
 def _try_read(m, i, sector, size):
+    """The sector, or None if the mouse has none or doesn't answer."""
     try:
         return m.read_sector(i, sector, size)
+    except HidppError:
+        return None
+
+
+def _read_for_save(m, i, sector, size):
+    """Like _try_read. But when a decision to write depends on it, a mouse that
+    doesn't answer is no "nothing there"."""
+    try:
+        return m.read_sector(i, sector, size)
+    except NoAnswer:
+        raise
     except HidppError:
         return None
 
@@ -389,7 +567,7 @@ def _ours(sec, size):
 
 def directory(m, i, desc):
     """User profile sectors listed in the profile directory (sector 0)."""
-    d = _try_read(m, i, 0x0000, desc["size"])
+    d = _read_for_save(m, i, 0x0000, desc["size"])
     out = []
     if d and crc_order(d):
         for k in range(desc["profiles"]):
@@ -404,11 +582,12 @@ def rom_labels(m, i, desc):
     """Name each physical button by what it does in the factory profile."""
     sec = _try_read(m, i, 0x0101, desc["size"])
     n = min(desc["buttons"], 16)
+    off = btn_off(desc["format"])
     labels, present, factory = [], [], []
     for k in range(n):
         label, here, b = f"Button {k + 1}", True, None
         if sec:
-            raw = sec[BTN_OFF + 4 * k:BTN_OFF + 4 * k + 4]
+            raw = sec[off + 4 * k:off + 4 * k + 4]
             b = decode_binding(raw)
             key = (b["kind"], b.get("btn", b.get("code")))
             label = PHYSICAL.get(key, label)
@@ -421,48 +600,72 @@ def rom_labels(m, i, desc):
     return labels, present, factory
 
 
+def _describe7(m, out):
+    """What only a mouse with format 7 has."""
+    can = m.call(m.need(F_EXT_DPI), 1, b"\x00")[2]
+    out.update(dpi=m.ext_dpi_range(0), rates=m.ext_rates(CABLE), wirelessRates=m.ext_rates(WIRELESS),
+               liftNames=LIFT_NAMES if can & 2 else [], live=False)
+    if can & 1:
+        out["dpiY"] = m.ext_dpi_range(1)
+    try:
+        out["battery"] = m.battery()
+    except HidppError:
+        pass
+
+
 def describe(m):
     out = {"id": f"{m.pid:04x}-{m.idx}", "name": m.name(), "dpi": m.dpi_range(), "rates": m.rates()}
     try:
         i, desc = m.onboard()
+        fmt = desc["format"]
+        out["id"] = mouse_id(m, fmt)
+        if fmt == 7:
+            _describe7(m, out)
         out["onboard"] = desc
-        if desc["memory"] != 1 or desc["format"] > 5:
-            out["why"] = f"unsupported profile format {desc['format']}"
+        if not supported(desc):
+            out["why"] = f"unsupported profile format {fmt}"
         elif desc["current"] >= 0x0100:
             out["why"] = "the mouse is still on its factory (read-only) profile"
         else:
-            sec = m.read_sector(i, desc["current"], desc["size"])
-            order = crc_order(sec)
-            if not order:
-                out["why"] = "the profile's checksum didn't match (unknown layout) - not touching it"
-            else:
-                out["profile"] = parse_profile(sec)
-                out["writable"] = True
-                labels, present, factory = rom_labels(m, i, desc)
-                buttons, cache = [], {}
-                for k in range(len(labels)):
-                    b = decode_binding(sec[BTN_OFF + 4 * k:BTN_OFF + 4 * k + 4])
-                    if b["kind"] == "macro":
-                        pg = b["page"]
-                        if pg not in cache:
-                            cache[pg] = _try_read(m, i, pg, desc["size"])
-                        st = decode_macro(cache[pg], b["offset"]) if cache[pg] else None
-                        if st is None:
-                            b = {"kind": "raw", "raw": b["raw"], "note": "macro made by another app"}
-                        else:
-                            b["steps"] = st
-                    b["label"] = labels[k]
-                    b["present"] = present[k] or b["kind"] not in ("disabled",)
-                    b["factory"] = factory[k]
-                    buttons.append(b)
-                out["buttons"] = buttons
-                out["canMacro"] = desc["macro"] == 1
-                out["macroRoom"] = desc["size"] - 7      # minus END, marker and CRC
-            flog(f"read {out['name']} sector {desc['current']:#06x} fmt {desc['format']} "
-                 f"crc {order} desc {desc}: {sec[:16].hex()} btns {sec[BTN_OFF:BTN_OFF + 4 * min(desc['buttons'], 16)].hex()}")
+            _describe_profile(m, i, desc, out)
     except HidppError as e:
         out["why"] = str(e)
     return out
+
+
+def _describe_profile(m, i, desc, out):
+    sec = m.read_sector(i, desc["current"], desc["size"])
+    order = crc_order(sec)
+    base = btn_off(desc["format"])
+    if not order:
+        out["why"] = "the profile's checksum didn't match (unknown layout) - not touching it"
+        out["restorable"] = True
+        return
+    profile = parse_profile7(sec) if desc["format"] == 7 else parse_profile(sec)
+    if not profile:
+        out["why"] = "the profile holds something unknown - not touching it"
+        return
+    labels, present, factory = rom_labels(m, i, desc)
+    buttons, cache = [], {}
+    for k in range(len(labels)):
+        b = decode_binding(sec[base + 4 * k:base + 4 * k + 4])
+        if b["kind"] == "macro":
+            pg = b["page"]
+            if pg not in cache:
+                cache[pg] = _try_read(m, i, pg, desc["size"])
+            st = decode_macro(cache[pg], b["offset"]) if cache[pg] else None
+            if st is None:
+                b = {"kind": "raw", "raw": b["raw"], "note": "macro made by another app"}
+            else:
+                b["steps"] = st
+        b["label"] = labels[k]
+        b["present"] = present[k] or b["kind"] not in ("disabled",)
+        b["factory"] = factory[k]
+        buttons.append(b)
+    out.update(profile=profile, writable=True, buttons=buttons, canMacro=desc["macro"] == 1,
+               macroRoom=desc["size"] - 7)       # minus END, marker and CRC
+    flog(f"read {out['name']} sector {desc['current']:#06x} fmt {desc['format']} "
+         f"crc {order} desc {desc}: {sec[:29].hex()} btns {sec[base:base + 4 * len(labels)].hex()}")
 
 
 def _backup(backup_dir, pid, sector, data):
@@ -658,23 +861,10 @@ def serve():
             if cmd == "quit":
                 break
             if cmd == "scan":
-                mice = []
-                for path, idx, pid in find_mice(hidmod):
-                    m = Mouse(hidmod, path, idx, pid)
-                    try:
-                        mice.append(describe(m))
-                    finally:
-                        m.close()
-                print(json.dumps({"ok": True, "mice": mice}), flush=True)
+                print(json.dumps({"ok": True, "mice": scan(hidmod)}), flush=True)
                 continue
             if cmd in ("save", "restore"):
-                target = None
-                for path, idx, pid in find_mice(hidmod):
-                    if f"{pid:04x}-{idx}" == req.get("id"):
-                        target = (path, idx, pid)
-                if not target:
-                    raise HidppError("mouse not found - move it to wake it up")
-                m = Mouse(hidmod, *target)
+                m = open_mouse(hidmod, req.get("id"))
                 try:
                     if cmd == "save":
                         res = save(m, req, req["backupDir"])
@@ -685,14 +875,16 @@ def serve():
                     m.close()
                 print(json.dumps({"ok": True, **res}), flush=True)
                 continue
+            if cmd == "battery":              # only reads; asked now and then
+                m = open_mouse(hidmod, req.get("id"))
+                try:
+                    got = m.battery()
+                finally:
+                    m.close()
+                print(json.dumps({"ok": True, "battery": got}), flush=True)
+                continue
             if cmd == "liveDpi":
-                target = None
-                for path, idx, pid in find_mice(hidmod):
-                    if f"{pid:04x}-{idx}" == req.get("id"):
-                        target = (path, idx, pid)
-                if not target:
-                    raise HidppError("mouse not found - move it to wake it up")
-                m = Mouse(hidmod, *target)
+                m = open_mouse(hidmod, req.get("id"))
                 try:
                     got = m.set_live_dpi(int(req["dpi"]), int(req.get("sensor", 0)))
                 finally:
@@ -712,7 +904,7 @@ if __name__ == "__main__":
     # Quick test:  logi_hidpp.py dpi 1600   (set the first Logitech mouse live)
     if len(sys.argv) > 2 and sys.argv[1] == "dpi":
         hid = _load_hid()
-        mice = find_mice(hid)
+        mice = list(find_mice(hid))
         if not mice:
             print("no Logitech mouse found (move it to wake it up, and close RGB Studio first)")
             sys.exit(1)
