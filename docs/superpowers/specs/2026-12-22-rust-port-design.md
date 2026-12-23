@@ -113,7 +113,7 @@ the real v1.1.1 -> new version upgrade.
 - An OpenRGB server that accepts a connection but never answers no longer
   blocks every later scan.
 
-## Step 2: the drivers
+## The drivers
 
 - HID devices (keyboard, mouse, Kraken commands) use `hidapi`; the Kraken
   screen uses WinUSB, bound exactly as it is today. No new Zadig step.

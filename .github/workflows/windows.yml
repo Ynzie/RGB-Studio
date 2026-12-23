@@ -6,6 +6,7 @@ name: Windows
 on:
   push:
     branches: [claude/kind-lovelace-qhaae7]
+    paths-ignore: ['docs/**', '**.md']
   workflow_dispatch:
 
 permissions:
