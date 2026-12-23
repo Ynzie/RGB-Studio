@@ -1,12 +1,13 @@
 # Downloads frame-rust's wallpaper player (3.0.0) into bin\frame-rust.
 # "Build RGB Studio.bat" runs this with -IfNeeded, which does nothing if exactly
-# this version is there. To get it again, quit RGB Studio and run:
+# this version is there. With -Check it only looks for it, and ends with 1 if it
+# isn't. To get it again, quit RGB Studio and run:
 #   powershell -ExecutionPolicy Bypass -File tools\update-wallpaper-player.ps1
 # then "Build RGB Studio.bat". For another version, change the four lines below.
 #
 # frame-rust (GPL-3.0-only, https://github.com/aliumutidiz/frame-rust) stays a
 # program of its own. Its license and notices are kept beside it.
-param([switch]$IfNeeded)
+param([switch]$IfNeeded, [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'      # much faster downloads in Windows PowerShell
@@ -20,7 +21,12 @@ $program = 'e3f613472eb5114b91e7cbf864287fea1eefe9e496fdf6e301ad0ae30c0ce7e3'
 
 $dest = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\frame-rust'
 $exe = Join-Path $dest 'frame-tools.exe'
-if ($IfNeeded -and (Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -eq $program) { exit 0 }
+if ($IfNeeded -or $Check) {
+    $missing = 'frame-tools.exe', 'libmpv-2.dll', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dest $_)) }
+    $there = -not $missing -and (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -eq $program
+    if ($there) { exit 0 }
+    if ($Check) { exit 1 }
+}
 
 # Only a player from this folder is in the way: the .bat files run this before
 # they stop RGB Studio, which has its own copy.
