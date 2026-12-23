@@ -81,6 +81,9 @@ pub struct Wallpaper {
     pub preview: Option<PathBuf>,
     pub workshop: bool,
     pub trouble: Option<String>,  // why it can't be played, for the user
+    /// What the player is given. None if there is trouble. A video's or
+    /// picture's file; else the item's folder, of a preset that of its base.
+    pub play: Option<PathBuf>,
 }
 pub struct Library { pub engine: Option<PathBuf>, pub items: Vec<Wallpaper> }
 /// `steam`: where Steam may be, the likeliest first. `own`: added by the user.
@@ -136,11 +139,17 @@ impl Players {
 }
 ```
 
-- Arguments of a player: `run-wallpaper <path> --no-tray --config <data>/wallpaper-player.json --monitor <device> --fps <n> --volume <n>`, then `--mute` or `--unmute`, `--no-pause` if `pause` is off, `--we-assets <engine>` for a scene. Its own settings file, so a frame-rust the user has installed is left alone.
+- Arguments of a player, by the kind of the wallpaper. Never `run-wallpaper`: that one guesses the kind by itself, looks for a preset's base in its own way, and would run programs. All of them get `--no-tray --monitor <device>`, and `--no-pause` if `pause` is off.
+  - Scene: `run-scene <play> --fps <n> --volume <n> --we-assets <engine>`, `--mute` if muted.
+  - Video and picture: `run-video <play> --volume <n>`, `--unmute` if not muted (it is silent without).
+  - Web: `run-web <play> --fps <n>`, `--mute` if muted or the volume is 0.
+  - Live2D: `run-live2d <play> --fps <n>`.
+  - A preset of a scene or web page (`play` isn't `path`): also `--preset-dir <path>`.
+  - `Application` and `Unknown`, or no `play`: no player at all.
 - Between ending a player and starting the next one on the same monitor: 500 ms, as its browser helpers go a moment later.
 - `state` is `playing`, `waiting` or `failed`. Event: `wallpapers-status`, the same value, on every change.
 
-- [ ] **Step 1: Write the failing tests** with a fake `Host` and paused time: `nothing_picked_starts_nothing`; `one_player_per_monitor`; `arguments_of_a_scene` (the exact list); `only_what_changed_starts_again`; `a_player_that_ends_is_started_again_later` (after 2, 10, 60 s); `three_quick_ends_in_a_row_are_a_failure` (each under 30 s; then only a new `apply` with a change tries again); `one_monitor_failing_leaves_the_other`; `a_missing_monitor_is_waited_for_and_gets_its_wallpaper_back`; `the_same_monitor_under_another_device_name`; `waits_for_the_desktop` (`NotYet`: again every 2 s, not counted as a failure); `a_deleted_item_is_a_failure_with_its_reason`; `not_at_startup_if_switched_off`; `stop_ends_all_and_nothing_comes_back`; `bad_values_in_the_settings_become_the_defaults`.
+- [ ] **Step 1: Write the failing tests** with a fake `Host` and paused time: `nothing_picked_starts_nothing`; `one_player_per_monitor`; `arguments_of_each_kind` (the exact lists, muted and not); `a_preset_is_played_through_its_base`; `a_program_never_starts`; `only_what_changed_starts_again`; `a_player_that_ends_is_started_again_later` (after 2, 10, 60 s); `three_quick_ends_in_a_row_are_a_failure` (each under 30 s; then only a new `apply` with a change tries again); `one_monitor_failing_leaves_the_other`; `a_missing_monitor_is_waited_for_and_gets_its_wallpaper_back`; `the_same_monitor_under_another_device_name`; `waits_for_the_desktop` (`NotYet`: again every 2 s, not counted as a failure); `a_deleted_item_is_a_failure_with_its_reason`; `not_at_startup_if_switched_off`; `stop_ends_all_and_nothing_comes_back`; `bad_values_in_the_settings_become_the_defaults`.
 - [ ] **Step 2: Run them.** `cargo test -p rgb-core wallpapers` Expected: FAIL to compile.
 - [ ] **Step 3: Implement.** One task per monitor; `apply` compares arguments.
 - [ ] **Step 4: Run them.** Expected: PASS.
