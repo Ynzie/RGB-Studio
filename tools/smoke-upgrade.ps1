@@ -30,6 +30,8 @@ $layout = '{"elements":[{"type":"gauge","metric":"liquid","x":320,"y":320,"size"
 $macros = '[{"id":"m1","name":"Quick build","steps":[{"t":"key","code":4,"down":true},{"t":"delay","ms":20},{"t":"key","code":4,"down":false}]}]'
 $profiles = '{"Night":{"some-device":{"enabled":true,"effectId":"static"}}}'
 $backup = '{"device":"Demo Mouse","sectors":[1,2,3]}'
+$ledCounts = '{"demo-board":{"JRAINBOW2":39}}'
+$ledTypes = '{"demo-board":{"JRAINBOW2":{"format":"rgbw","physical":29}}}'
 
 # A machine without RGB Studio.
 function Reset-Machine {
@@ -52,12 +54,17 @@ function Write-UserData([bool]$atLogon) {
   Write-Text (Join-Path $data 'settings.json') ('{"theme":"kara","autoStart":' + "$atLogon".ToLower() + ',"smokeTest":{"kept":[1,"two"]},"periphMacros":' + $macros + '}')
   Write-Text (Join-Path $data 'profiles.json') $profiles
   Write-Text (Join-Path $data 'peripheral-backups\demo-mouse.json') $backup
+  Write-Text (Join-Path $data 'zones.json') $ledCounts
+  Write-Text (Join-Path $data 'zonefmt.json') $ledTypes
 }
 function Test-UserData {
   $settings = Read-Json 'settings.json'
   Check 'settings.json: keeps its keys, also unknown ones' `
     ($settings.theme -eq 'kara' -and ($settings.smokeTest | ConvertTo-Json -Compress) -ceq '{"kept":[1,"two"]}' -and (ConvertTo-Json $settings.periphMacros -Compress -Depth 5) -ceq $macros) `
     "theme $($settings.theme), smokeTest $($settings.smokeTest | ConvertTo-Json -Compress), $(@($settings.periphMacros).Count) macro"
+  $counts = (Read-Json 'zones.json').'demo-board'.JRAINBOW2
+  $type = (Read-Json 'zonefmt.json').'demo-board'.JRAINBOW2
+  Check 'LED counts and types of the headers: kept' ($counts -eq 39 -and $type.format -eq 'rgbw' -and $type.physical -eq 29) "$counts slots, $($type.physical) $($type.format)"
   Check 'profiles and mouse backups: unchanged' `
     ((Get-Content (Join-Path $data 'profiles.json') -Raw) -ceq $profiles -and (Get-Content (Join-Path $data 'peripheral-backups\demo-mouse.json') -Raw) -ceq $backup)
 }

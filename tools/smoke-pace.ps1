@@ -50,7 +50,15 @@ function Read-Times($file) {
   try { $reader.ReadToEnd() -split "`r?`n" | Where-Object { $_ } | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) } } finally { $reader.Close() }
 }
 
+Start-Case 'how often colors are sent'
 if ((Invoke-Setup $Old '/S /currentuser') -ne 0) { throw 'v1.1.1 could not be installed' }
 $before = @{ open = Measure-Gaps 'v1.1.1-open' ''; hidden = Measure-Gaps 'v1.1.1-hidden' '--minimized' }
 if ((Invoke-Setup $New '/S') -ne 0) { throw 'the new version could not be installed' }
 $now = @{ open = Measure-Gaps 'new-open' ''; hidden = Measure-Gaps 'new-hidden' '--minimized' }
+foreach ($window in 'open', 'hidden') {
+  $was, $is = $before[$window], $now[$window]
+  # Motherboards garble what comes too soon. A little less is the network's doing.
+  Check "window ${window}: frames don't come closer together than v1.1.1's" ($is.Close -ge $was.Close - 1.5) ('{0:N1} ms, v1.1.1 {1:N1} ms' -f $is.Close, $was.Close)
+  Check "window ${window}: still fluid" ($is.Rate -ge 20) ('{0:N1} per second, v1.1.1 {1:N1}' -f $is.Rate, $was.Rate)
+}
+Complete-Tests $Out

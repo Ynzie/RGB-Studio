@@ -1,5 +1,4 @@
-# What tools\smoke-upgrade.ps1 and tools\smoke-window.ps1 share. For Windows
-# PowerShell 5.1.
+# What the other tools\smoke-*.ps1 share. For Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
