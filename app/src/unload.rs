@@ -49,8 +49,9 @@ impl Unloading {
         self.keep(false);
     }
 
-    pub fn check(&self, turn: u64) -> Unload {
-        if self.turn.load(Ordering::Relaxed) != turn {
+    /// `open`: whether the window can be seen right now.
+    pub fn check(&self, turn: u64, open: bool) -> Unload {
+        if open || self.turn.load(Ordering::Relaxed) != turn {
             Unload::No
         } else if self.keep.load(Ordering::Relaxed) {
             Unload::Later
@@ -88,7 +89,7 @@ mod tests {
         let (turn, notes) = (page.hidden(), seen.clone());
         tokio::spawn(async move {
             Unloading::wait(|| async {
-                let answer = page.check(turn);
+                let answer = page.check(turn, false);
                 let minutes = start.elapsed().as_secs() / 60;
                 notes.lock().unwrap().push((minutes, answer));
                 answer
@@ -139,10 +140,24 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_can_be_seen_keeps_its_page() {
+        // Showing it takes a moment. If it is hidden in between, that counts as
+        // the last thing that happened, and still the window is there.
+        let page = Unloading::default();
+        page.shown();
+        let turn = page.hidden();
+        assert_eq!(page.check(turn, true), Unload::No);
+        page.keep(true);
+        assert_eq!(page.check(turn, true), Unload::No);
+        page.keep(false);
+        assert_eq!(page.check(turn, false), Unload::Now);
+    }
+
+    #[test]
     fn a_new_page_may_go() {
         let page = Unloading::default();
         page.keep(true);
         page.new_page();
-        assert_eq!(page.check(page.hidden()), Unload::Now);
+        assert_eq!(page.check(page.hidden(), false), Unload::Now);
     }
 }

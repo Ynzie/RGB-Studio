@@ -70,14 +70,15 @@ pub fn show_again(app: &AppHandle) {
 
 /// A click on the tray icon.
 pub fn toggle(app: &AppHandle) {
-    let window = app.get_webview_window(LABEL);
-    let visible = window
-        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-    if visible {
+    if app.get_webview_window(LABEL).is_some_and(|w| is_open(&w)) {
         hide(app);
     } else {
         show(app);
     }
+}
+
+fn is_open(window: &WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
 }
 
 pub fn hide(app: &AppHandle) {
@@ -126,11 +127,10 @@ impl Inner {
 
     async fn unload(&self, turn: u64) -> Unload {
         let _changing = self.changing.lock().await;
-        let answer = self.unloading.check(turn);
-        if answer != Unload::Now {
-            return answer;
-        }
-        let Some(window) = self.app.get_webview_window(LABEL) else {
+        let window = self.app.get_webview_window(LABEL);
+        let open = window.as_ref().is_some_and(is_open);
+        let answer = self.unloading.check(turn, open);
+        let (Unload::Now, Some(window)) = (answer, window) else {
             return answer;
         };
         if let Some(bounds) = window.hwnd().ok().and_then(bounds::of) {
