@@ -38,6 +38,9 @@ jobs:
           key: cargo-tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast -- --show-output
+      - name: Tests of the mouse driver, with a made-up mouse
+        if: ${{ !cancelled() }}
+        run: python -m unittest discover -s tests/driver
       # The Workshop's list is read from a page that is made for people. Only a
       # warning if Steam doesn't answer.
       - name: Look whether Steam's Workshop can still be read
