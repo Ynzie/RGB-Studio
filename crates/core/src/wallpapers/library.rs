@@ -25,7 +25,7 @@ const INCOMPLETE: &str = "A part of this one is missing.";
 const DOWNLOADING: &str = "A part of this one is missing. Steam may still be downloading it.";
 const UNREADABLE: &str = "This one is damaged: its project.json can't be read.";
 const OUTSIDE: &str = "This one is damaged: its file isn't in its own folder.";
-const UNSUPPORTED: &str = "RGB Studio can't play this kind of wallpaper.";
+pub(super) const UNSUPPORTED: &str = "RGB Studio can't play this kind of wallpaper.";
 const PROGRAM: &str = "This one is a program. RGB Studio doesn't run those.";
 const NO_ENGINE: &str = "Needs Wallpaper Engine installed through Steam";
 const BASE_MISSING: &str = "The wallpaper this preset is based on isn't installed.";
@@ -68,10 +68,7 @@ pub struct Library {
 /// `steam`: where Steam may be, the likeliest first. `own`: added by the user.
 pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
     let libraries = libraries(steam);
-    let engine = libraries
-        .iter()
-        .map(|library| tidy(&library.join("steamapps/common/wallpaper_engine/assets")))
-        .find(|assets| assets.is_dir());
+    let engine = engine_in(&libraries);
 
     let mut folders: Vec<PathBuf> = libraries.iter().map(|l| workshop_of(l)).collect();
     if let Some(program) = engine.as_deref().and_then(Path::parent) {
@@ -86,6 +83,18 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
     let mut items = without_copies(looked_at);
     items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.path.clone()));
     Library { engine, items }
+}
+
+/// Wallpaper Engine's `assets` folder, if it is installed. `steam` as in `scan`.
+pub fn engine(steam: &[PathBuf]) -> Option<PathBuf> {
+    engine_in(&libraries(steam))
+}
+
+fn engine_in(libraries: &[PathBuf]) -> Option<PathBuf> {
+    libraries
+        .iter()
+        .map(|library| tidy(&library.join("steamapps/common/wallpaper_engine/assets")))
+        .find(|assets| assets.is_dir())
 }
 
 /// Moving an item to another library may leave a part of it behind. Only one
@@ -639,6 +648,8 @@ mod tests {
         let path = d.item("D/Games", "7", SCENE, &["scene.pkg"]);
         let found = d.scan(&["C/Steam"]);
         assert_eq!(found.engine.as_deref(), Some(&*assets));
+        assert_eq!(engine(&[d.at("C/Steam")]), found.engine);
+        assert_eq!(engine(&[d.at("D/Games")]), None);
         assert_eq!(
             found.items,
             [Wallpaper {

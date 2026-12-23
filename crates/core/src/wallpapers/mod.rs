@@ -1,3 +1,5 @@
 //! Live wallpapers. They are played by a separate program, one per monitor.
 
+pub mod choice;
 pub mod library;
+pub mod players;
