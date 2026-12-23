@@ -547,6 +547,25 @@ async fn a_resized_header_gets_its_mode_again() {
 }
 
 #[tokio::test]
+async fn an_rgbw_strip_set_up_in_v111_works_from_the_start() {
+    let sizes = json!({"b": {"JRAINBOW": 39}});
+    let types = json!({"b": {"JRAINBOW": {"format": "rgbw", "physical": 29}}});
+    let dir = DataDir::new();
+    dir.put("state.json", json!({"b": solid("#ff8040")}));
+    dir.put("zones.json", sizes.clone());
+    dir.put("zonefmt.json", types.clone());
+    // OpenRGB itself starts with an empty header.
+    let mut rig = Rig::connected(dir, vec![board("b", 0)]).await;
+
+    let strip = vec![Rgb::from_hex("#ff8040"); 29];
+    assert_eq!(rig.frame(0).await.1, rgbw::pack(&strip, 39, "rgbw"));
+    let zone = &rig.engine.snapshot()["devices"][0]["zones"][0];
+    assert_eq!(zone["fmt"], types["b"]["JRAINBOW"]);
+    assert_eq!(rig.dir.json("zones.json"), sizes);
+    assert_eq!(rig.dir.json("zonefmt.json"), types);
+}
+
+#[tokio::test]
 async fn late_device_gets_its_saved_look() {
     let dir = DataDir::new();
     dir.put("state.json", json!({"late": solid("#0000ff")}));
