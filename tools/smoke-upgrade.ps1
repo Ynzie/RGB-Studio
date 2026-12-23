@@ -1,0 +1,221 @@
+# Installs the new version over the real v1.1.1 on a real Windows, in every way
+# that v1.1.1 can be installed, and checks what comes of it. For a throwaway
+# machine with admin rights only: it refuses to run unless CI is "true".
+#
+#   powershell -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 `
+#     -Old <v1.1.1's setup> -New <new setup> -Files <dist\win-unpacked> -Out <folder for pictures and logs>
+#
+# tools/test-installer.sh has more cases, but under Wine and without a window.
+param(
+  [Parameter(Mandatory)][string]$Old,
+  [Parameter(Mandatory)][string]$New,
+  [Parameter(Mandatory)][string]$Files,
+  [Parameter(Mandatory)][string]$Out,
+  [string[]]$Only
+)
+if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
+
+$Old = (Resolve-Path $Old).Path
+$New = (Resolve-Path $New).Path
+$Files = (Resolve-Path $Files).Path
+$Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
+$version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
+$newFiles = @(Get-ChildItem $Files -Recurse -File | ForEach-Object { $_.FullName.Substring($Files.Length + 1) })
+# With letters beyond ASCII and an apostrophe. (This file is read as ANSI.)
+$oddFolder = "C:\Pat's Apps & Gr$([char]0xF6)$([char]0xDF)e\RGB Studio"
+
+$layout = '{"elements":[{"type":"gauge","metric":"liquid","x":320,"y":320,"size":270,"color":"#7c5cff","max":60},' +
+  '{"type":"text","text":"CAF\u00c9 25\u00b0","x":320,"y":440,"size":47,"color":"#7c5cff"}]}'
+$macros = '[{"id":"m1","name":"Quick build","steps":[{"t":"key","code":4,"down":true},{"t":"delay","ms":20},{"t":"key","code":4,"down":false}]}]'
+$profiles = '{"Night":{"some-device":{"enabled":true,"effectId":"static"}}}'
+$backup = '{"device":"Demo Mouse","sectors":[1,2,3]}'
+
+# A machine without RGB Studio.
+function Reset-Machine {
+  Stop-Everything
+  # What a case that went wrong has left.
+  foreach ($entry in Get-Entries) {
+    $parts = [regex]::Match($entry.Uninstall, '^"([^"]+)"\s*(.*)$')
+    if (Test-Path -LiteralPath $parts.Groups[1].Value) { [void](Invoke-Setup $parts.Groups[1].Value "$($parts.Groups[2].Value) /S") }
+  }
+  [void](Wait-For 30 { -not (Get-Entries) })
+  if (Get-Entries) { throw "RGB Studio is still installed: $(Get-Entries | Out-String)" }
+  if (Get-Task) { Unregister-ScheduledTask -TaskName 'RGB Studio' -Confirm:$false }
+  foreach ($folder in $data, $ownFolder, "$env:ProgramFiles\RGB Studio", $oddFolder, "$env:LOCALAPPDATA\com.anthony.rgbstudio") {
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+  }
+}
+
+# What the user has set up, besides the app.
+function Write-UserData([bool]$atLogon) {
+  Write-Text (Join-Path $data 'settings.json') ('{"theme":"kara","autoStart":' + "$atLogon".ToLower() + ',"smokeTest":{"kept":[1,"two"]},"periphMacros":' + $macros + '}')
+  Write-Text (Join-Path $data 'profiles.json') $profiles
+  Write-Text (Join-Path $data 'peripheral-backups\demo-mouse.json') $backup
+}
+function Test-UserData {
+  $settings = Read-Json 'settings.json'
+  Check 'settings.json: keeps its keys, also unknown ones' `
+    ($settings.theme -eq 'kara' -and ($settings.smokeTest | ConvertTo-Json -Compress) -ceq '{"kept":[1,"two"]}' -and (ConvertTo-Json $settings.periphMacros -Compress -Depth 5) -ceq $macros) `
+    "theme $($settings.theme), smokeTest $($settings.smokeTest | ConvertTo-Json -Compress), $(@($settings.periphMacros).Count) macro"
+  Check 'profiles and mouse backups: unchanged' `
+    ((Get-Content (Join-Path $data 'profiles.json') -Raw) -ceq $profiles -and (Get-Content (Join-Path $data 'peripheral-backups\demo-mouse.json') -Raw) -ceq $backup)
+}
+
+# Installs v1.1.1 and lets it run once: it makes its scheduled task and stores the
+# overlay's layout in its browser storage itself.
+function Install-Old($arguments, $folder, [bool]$atLogon) {
+  $code = Invoke-Setup $Old $arguments
+  $exe = Join-Path $folder 'RGB Studio.exe'
+  Check 'v1.1.1 is installed' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $folder 'resources\app.asar'))) "exit code $code, $((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion) in $folder, $setupSeconds s"
+  Write-UserData $atLogon
+  [void](Start-App $exe '--remote-debugging-port=9333')
+  $page = Open-Page 9333 'file:///*index.html*' 90
+  if (-not $page) { throw "v1.1.1's page didn't open" }
+  $stored = Invoke-Page $page "(localStorage.setItem('lcdOverlayLayout.v1', '$layout'), JSON.parse(localStorage.getItem('lcdOverlayLayout.v1')).elements.length)"
+  Close-Page $page
+  # Chromium writes it to the disk some seconds later.
+  $written = Wait-For 60 {
+    Get-ChildItem (Join-Path $data 'Local Storage\leveldb') -Filter '*.log' -ErrorAction SilentlyContinue |
+      Where-Object { [Text.Encoding]::ASCII.GetString((Read-Shared $_.FullName)) -match 'lcdOverlayLayout' }
+  }
+  Check 'v1.1.1 has stored an overlay layout' ($stored -eq '2' -and $written) "$stored elements, in $($written.Name)"
+  $task = Wait-For 60 { Get-Task }
+  Check 'v1.1.1 has made its scheduled task' ($task.Actions[0].Execute -eq $exe) $task.Actions[0].Execute
+}
+function Read-Shared($file) {
+  $stream = New-Object IO.FileStream $file, 'Open', 'Read', 'ReadWrite, Delete'
+  $bytes = New-Object IO.MemoryStream
+  try { $stream.CopyTo($bytes); , $bytes.ToArray() } finally { $stream.Close() }
+}
+
+# The new version is whole, alone, running and set up for its place.
+function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desktop = 'one', [switch]$OldFilesStay) {
+  $exe = Join-Path $folder 'RGB Studio.exe'
+  Check "exe is $version" ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -eq $version) (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+  $different = @($newFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $folder $_)) -or (Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Files $_)).Hash })
+  Check 'every file is there as it was built' ($different.Count -eq 0) $(if ($different) { $different -join ', ' } else { "$($newFiles.Count) files" })
+  $others = @(Get-ChildItem -LiteralPath $folder -Recurse -File | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Where-Object { $newFiles -notcontains $_ -and $_ -ne 'uninstall.exe' })
+  if ($OldFilesStay) { Note "$($others.Count) files of v1.1.1 stay, as its uninstaller was missing" }
+  else { Check 'no file of v1.1.1 is left in the folder' ($others.Count -eq 0) $(if ($others) { $others -join ', ' } else { 'none' }) }
+
+  $entries = @(Get-Entries)
+  Check "one entry in Windows' list of apps, in $hive" ($entries.Count -eq 1 -and $entries[0].Hive -eq $hive -and $entries[0].Version -eq $version -and $entries[0].Uninstall -eq "`"$folder\uninstall.exe`"") `
+    ($entries | ForEach-Object { "$($_.Hive) $($_.Version) $($_.Uninstall)" })
+  $oldKeys = @('HKCU', 'HKLM' | ForEach-Object { "${_}:\Software\$oldGuid"; "${_}:\$uninstall\$oldGuid" } | Where-Object { Test-Path $_ })
+  Check "no key of v1.1.1's installer is left" ($oldKeys.Count -eq 0) ($oldKeys -join ', ')
+
+  foreach ($place in 'Start menu', 'desktop') {
+    $links = @(Get-Links $place)
+    if ($place -eq 'desktop' -and $desktop -eq 'none') { Check 'the deleted desktop shortcut stays away' ($links.Count -eq 0) $links.Path; continue }
+    Check "exactly one $place shortcut, for the new exe" ($links.Count -eq 1 -and $links[0].Target -eq $exe) ($links | ForEach-Object { "$($_.Path) to $($_.Target)" })
+    Check "$place shortcut: AppUserModelID" ($links.Count -eq 1 -and $links[0].AppId -eq 'com.anthony.rgbstudio') $links.AppId
+  }
+
+  $app = Wait-For 30 { Get-MainApp $exe }
+  Check 'the new exe is running' $app $app.ExecutablePath
+  if (-not $app) { return }
+  Check 'as admin' ([Native]::IsElevated($app.ProcessId)) "process $($app.ProcessId)"
+  Check 'only one' (@(Get-App).Count -eq 1) "$(@(Get-App).Count) process(es)"
+  $window = Wait-For 60 { Get-VisibleWindow $app.ProcessId }
+  Check 'its window is open' $window $(if ($window) { "$([Native]::RectOf($window)), $([math]::Round(((Get-Date) - $app.CreationDate).TotalSeconds, 1)) s after the start at the latest" })
+  Check 'the page has its WebView2' (Wait-For 30 { Get-WebViews $app.ProcessId }) "$(@(Get-WebViews $app.ProcessId).Count) processes"
+  [void](Wait-For 90 { $lines = @(Read-Log 'app.log' | Select-Object -Skip $logBefore); $lines -match ' logon task:' -and $lines -match ' (connected|connect failed):' })
+  Test-Task $exe $atLogon
+  Check 'its OpenRGB is running' (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $folder 'resources\bin\OpenRGB\OpenRGB.exe') }) (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue).Path
+  Test-UserData
+  Test-AppLog $logBefore
+  Save-Screenshot (Join-Path $Out "$case.png")
+}
+function Test-Overlay {
+  $settings = Read-Json 'settings.json'
+  $expected = $layout | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 5
+  $have = if ($settings.lcdOverlay) { $settings.lcdOverlay | ConvertTo-Json -Compress -Depth 5 }
+  Check 'settings.json: has the overlay layout from v1.1.1' ($have -ceq $expected -and $settings.electronImported -eq $true) $have
+}
+
+function Update-ToNew {
+  $before = @(Read-Log 'app.log').Count
+  $code = Invoke-Setup $New '/S --force-run'
+  Check 'the new installer ended well' ($code -eq 0) "exit code $code, $setupSeconds s"
+  $before
+}
+function Complete-Case {
+  Write-Host '  install.log:'
+  Show-Log 'install.log'
+  Write-Host '  app.log:'
+  Show-Log 'app.log'
+  foreach ($log in 'install.log', 'app.log') {
+    if (Test-Path (Join-Path $data $log)) { Copy-Item (Join-Path $data $log) (Join-Path $Out "$case-$log") }
+  }
+}
+
+$cases = [ordered]@{
+  'per-user' = {
+    # v1.1.1 keeps running, with its helpers: the installer has to close it.
+    Install-Old '/S /currentuser' $ownFolder $true
+    $before = Update-ToNew
+    Test-New $ownFolder 'HKCU' $true $before
+    Test-Overlay
+    Test-Uninstall $ownFolder
+  }
+  'all-users' = {
+    $folder = "$env:ProgramFiles\RGB Studio"
+    Install-Old '/S /allusers' $folder $true
+    Stop-Everything
+    $before = Update-ToNew
+    Test-New $folder 'HKLM' $true $before
+    Test-Overlay
+    Check 'nothing in the folder for one user' (-not (Test-Path $ownFolder))
+    Test-Uninstall $folder
+  }
+  'custom-folder' = {
+    # Without "Start with Windows", and the user has deleted the desktop shortcut.
+    Install-Old "/S /currentuser /D=$oddFolder" $oddFolder $false
+    Stop-Everything
+    Get-Links 'desktop' | ForEach-Object { Remove-Item -LiteralPath $_.Path }
+    $before = Update-ToNew
+    Test-New $oddFolder 'HKCU' $false $before -desktop 'none'
+    Test-Overlay
+    Check 'nothing in the usual folder' (-not (Test-Path $ownFolder))
+    Test-Uninstall $oddFolder
+  }
+  'no-uninstaller' = {
+    Install-Old '/S /currentuser' $ownFolder $true
+    Stop-Everything
+    Remove-Item (Join-Path $ownFolder 'Uninstall RGB Studio.exe')
+    $before = Update-ToNew
+    Test-New $ownFolder 'HKCU' $true $before -OldFilesStay
+    Test-Overlay
+    # What is left of v1.1.1 isn't ours to delete, so it isn't looked at here.
+    [void](Invoke-Setup (Join-Path $ownFolder 'uninstall.exe') '/S')
+    Check 'uninstall: the scheduled task is gone' (Wait-For 60 { -not (Get-Task) }) (Get-Task).TaskName
+    Check 'uninstall: the entry is gone' (Wait-For 30 { -not (Get-Entries) }) (Get-Entries | Out-String)
+    Check 'uninstall: the new exe is gone' (-not (Test-Path (Join-Path $ownFolder 'RGB Studio.exe')))
+    Check 'uninstall: the user''s data stays' (Test-Path (Join-Path $data 'settings.json')) ((Get-ChildItem $data -Name) -join ', ')
+  }
+  'first-install-and-update' = {
+    Write-UserData $true
+    $before = Update-ToNew
+    Test-New $ownFolder 'HKCU' $true $before
+    Note 'and now over itself, while it is running'
+    $first = Get-MainApp (Join-Path $ownFolder 'RGB Studio.exe')
+    $before = Update-ToNew
+    Test-New $ownFolder 'HKCU' $true $before
+    $second = Get-MainApp (Join-Path $ownFolder 'RGB Studio.exe')
+    Check 'the app was started anew' ($second -and $second.ProcessId -ne $first.ProcessId) "process $($first.ProcessId), then $($second.ProcessId)"
+    Test-Uninstall $ownFolder
+  }
+}
+
+Note "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version), PowerShell $($PSVersionTable.PSVersion), session $((Get-Process -Id $PID).SessionId), admin $([Native]::IsElevated($PID)), screen $([Windows.Forms.SystemInformation]::VirtualScreen.Size)"
+foreach ($name in $cases.Keys) {
+  if ($Only -and $Only -notcontains $name) { continue }
+  Start-Case $name
+  try { Reset-Machine; & $cases[$name] }
+  catch { Check 'went through to the end' $false "$_ $($_.ScriptStackTrace)" }
+  try { Save-Screenshot (Join-Path $Out "$name-end.png"); Complete-Case }
+  catch { Note "couldn't keep the logs: $_" }
+}
+Stop-Everything
+Complete-Tests $Out
