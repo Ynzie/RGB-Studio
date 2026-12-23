@@ -146,7 +146,7 @@ node --test tests/ui/page.spec.js
 python3 -m unittest discover -s tests/driver
 ```
 
-The last two need Node.js, and `page.spec.js` needs Playwright with Chromium as
+The two `node` ones need Node.js, and `page.spec.js` needs Playwright with Chromium as
 well. `tools/test-installer.sh` tries the installer under Wine on Linux: updates
 from 1.1.1 in each kind of folder, first installs, and uninstalling.
 `.github\workflows\windows.yml` does it on a real Windows at GitHub, with a look

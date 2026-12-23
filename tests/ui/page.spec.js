@@ -969,6 +969,82 @@ describe('a mouse with profile format 7', () => {
     assert.equal(await page.isEnabled('.savebar .save'), true);
   });
 
+  test('what is edited during a save is still unsaved after it', async (t) => {
+    const page = await tab(t);
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    await page.evaluate(() => app.hold('periph_save_mouse'));
+    await page.click('.savebar .save');
+    await until(page, () => $('#periphGrid .pmsg').textContent === 'Saving…');
+    await page.locator('.psub-btn').nth(1).click();
+    await page.click('.act-tile:has-text("Sniper")');
+    await page.click('.snp[data-i="1"]');
+    assert.equal(await page.isEnabled('.savebar .save'), false); // one at a time
+    await page.evaluate(() => app.release('periph_save_mouse'));
+    await until(page, () => $('#periphGrid .pmsg').textContent === 'Saved to the mouse.');
+    assert.equal(await page.locator('.savebar .state.dirty').count(), 1);
+    const { cfg } = await save(page);
+    assert.deepEqual(cfg.buttons[3], { kind: 'special', code: 7 });
+    assert.equal(cfg.shiftIndex, 1);
+    assert.equal(await page.isEnabled('.savebar .save'), false);
+  });
+
+  for (const cmd of ['periph_save_mouse', 'periph_restore_mouse']) {
+    test(`after a ${cmd} that failed everything is sent`, async (t) => {
+      const page = await tab(t);
+      await page.evaluate((c) => { app.rejects[c] = 'asleep'; }, cmd);
+      if (cmd === 'periph_save_mouse') await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+      await page.click(cmd === 'periph_save_mouse' ? '.savebar .save' : '.savebar .restore');
+      await until(page, () => $('#periphGrid .pmsg').textContent === 'asleep');
+      if (cmd === 'periph_save_mouse') await page.click('.rate-btn[data-which="rate"][data-hz="1000"]'); // as it was
+      await page.evaluate((c) => { delete app.rejects[c]; }, cmd);
+      const { cfg } = await save(page);
+      assert.equal(cfg.buttons.length, 5);
+      assert.equal(cfg.shiftIndex, 0);
+      assert.equal(await page.isEnabled('.savebar .save'), false);
+    });
+  }
+
+  test('up-down is rounded to its own range', async (t) => {
+    const page = await tab(t, (m) => { m.dpiY = { min: 100, max: 32000, step: 10, parts: [[100, 32000, 10]] }; m.profile.speeds = speeds([800], [30000]); m.profile.dpis = [800, 30000]; m.profile.defaultIndex = 0; });
+    await page.click('.chip-add');
+    await page.click('.chip-dpi[data-k="0"]');
+    await type(page, '.dval', 805);
+    assert.deepEqual((await save(page)).cfg.speeds, speeds([805, 810], [30000], [44000, 32000]));
+  });
+
+  test('a value between the steps stays when nothing about it is changed', async (t) => {
+    const page = await tab(t, (m) => { m.profile.speeds[2] = { x: 803, y: 803, lift: 2 }; m.profile.dpis[2] = 803; });
+    await page.click('.splitxy');
+    await page.click('.splitxy');
+    assert.equal((await chips(page))[2], '803');
+    assert.equal(await page.isEnabled('.savebar .save'), false);
+  });
+
+  test('the arrow keys change the speed', async (t) => {
+    const page = await tab(t);
+    for (const [selector, key, result] of [['.dval', 'ArrowUp', '1610'], ['.dval', 'ArrowDown', '1600'],
+      ['.dslide', 'ArrowRight', '1650'], ['.dslide', 'ArrowLeft', '1600']]) {
+      await page.focus(selector);
+      await page.keyboard.press(key);
+      if (selector === '.dval') await page.keyboard.press('Enter');
+      assert.equal((await chips(page))[2], result);
+    }
+  });
+
+  test('a shift speed that is not there', async (t) => {
+    const page = await tab(t, (m) => { m.profile.shiftIndex = 7; m.profile.speeds[0].y = 900; });
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    assert.ok(!('shiftIndex' in (await save(page)).cfg));
+    await page.locator('.psub-btn').nth(1).click();
+    await page.click('.act-tile:has-text("Sniper")');
+    assert.equal(await text(page, '.snp[data-i="0"]'), '800 × 900');
+    assert.equal((await save(page)).cfg.shiftIndex, 0);
+    const other = await tab(t, (m) => { m.profile.shiftIndex = 7; Object.assign(m.buttons[3], { kind: 'special', code: 7 }); });
+    await other.locator('.psub-btn').nth(1).click();
+    await other.click('.snp[data-i="0"]');
+    assert.equal((await save(other)).cfg.shiftIndex, 0);
+  });
+
   test('a broken profile can be put back', async (t) => {
     const page = await tab(t, (m) => { delete m.profile; delete m.buttons; m.writable = false; m.restorable = true; m.why = 'the checksum is wrong'; });
     assert.equal(await page.locator('.ld-apply').count(), 0);
