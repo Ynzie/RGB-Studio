@@ -131,7 +131,7 @@ mod process {
                 CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
                 &HSTRING::from(exe),
                 Some(PWSTR(line.as_mut_ptr())),
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | windows::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB,
                 Some(environment.0),
                 &folder,
                 &how,
@@ -147,6 +147,11 @@ mod process {
             process: Arc::new(process),
             ended,
         };
+        unsafe {
+            let mut its = Default::default();
+            let a = windows::Win32::System::JobObjects::IsProcessInJob(HANDLE(started.process.as_raw_handle()), None, &mut its);
+            println!("with breakaway: in a job {a:?} {its:?}");
+        }
         job.try_add(&started)
             .inspect_err(|e| {
                 #[repr(C)]
