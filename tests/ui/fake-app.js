@@ -268,11 +268,21 @@ function fakeTauri(d) {
   const same = (a, b) => a === b || (!!idOf(a) && idOf(a) === idOf(b));
   const there = (id) => w.monitors.some((m) => m.id === id);
   const told = () => app.emit('wallpapers-status', w.status);
-  const applied = (again = []) => { // a failed one is only tried again when it was picked again
+  // The players follow after the answer. With app.slow, not before app.follow().
+  let behind = null;
+  const applied = (again = []) => {
+    behind = [...(behind || []), ...again];
+    if (!app.slow) setTimeout(app.follow);
+  };
+  app.follow = () => {
+    if (!behind) return;
+    const again = behind; // a failed one is only tried again when it was picked again
+    behind = null;
     const now = {};
     for (const [id, path] of Object.entries(w.choice.monitors)) {
       const was = w.status.monitors[id];
-      if (there(id)) now[id] = was && was.path === path && !(was.state === 'failed' && again.includes(id)) ? was : { path, state: 'waiting', error: null };
+      const stays = there(id) && was && was.path === path && !(was.state === 'failed' && again.includes(id));
+      now[id] = stays ? was : { path, state: 'waiting', error: null }; // also without its monitor
     }
     if (JSON.stringify(now) === JSON.stringify(w.status.monitors)) return;
     w.status.monitors = now;
@@ -280,7 +290,8 @@ function fakeTauri(d) {
   };
   // What becomes of the players: each stays "waiting" until this.
   app.players = (state, error = null, id = null) => {
-    for (const [monitor, one] of Object.entries(w.status.monitors)) if (!id || id === monitor) Object.assign(one, { state, error });
+    app.follow();
+    for (const [monitor, one] of Object.entries(w.status.monitors)) if (id ? id === monitor : there(monitor)) Object.assign(one, { state, error });
     told();
   };
   app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };

@@ -447,6 +447,8 @@
   .wp-now-text { flex: 1; min-width: 0; }
   .wp-now-text b { display: block; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wp-state { display: flex; align-items: baseline; gap: 8px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .wp-now-rows:focus { outline: none; }
+  .wp-said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
   .wp-state .status-dot { width: 8px; height: 8px; }
   .wp-state .waiting { background: #ffb547; box-shadow: 0 0 8px #ffb547; }
   .wp-state .away { background: var(--faint); box-shadow: none; }
@@ -457,8 +459,9 @@
   .wp-empty { margin: auto; padding: 24px; max-width: 520px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
   .wp-empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
   .wp-grid { flex: 1; min-height: 0; overflow-y: auto; margin: 10px -10px 0; padding: 4px 10px 12px;
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 12px; align-content: start; }
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 12px; align-content: start; align-items: start; }
   .wp-card { position: relative; min-width: 0; }
+  .wp-card.going { opacity: .4; pointer-events: none; }
   .wp-play { display: flex; flex-direction: column; width: 100%; height: 100%; padding: 0; border-radius: 12px; overflow: hidden; cursor: pointer; text-align: left; font: inherit; color: var(--text);
     background: var(--glass-sheen), rgba(255,255,255,.03); box-shadow: var(--glass-shadow); border: 1px solid var(--glass-edge); border-top-color: var(--glass-top); }
   .wp-play:hover { border-color: var(--muted); }
@@ -685,7 +688,7 @@
     <div class="setup" id="wpNoEngine" hidden>Scenes need Wallpaper Engine, installed through Steam. Your own videos, pictures and web pages work without it.</div>
     <div class="wp-monitors" id="wpMonitors" hidden></div>
     <div class="card wp-now" id="wpNow" hidden>
-      <div class="wp-now-rows" id="wpNowRows"></div>
+      <div class="wp-now-rows" id="wpNowRows" tabindex="-1"></div>
       <button class="btn secondary" id="wpStop">Stop</button>
     </div>
     <div class="card wp-lib">
@@ -3111,6 +3114,7 @@ let wpChosen = null;               // the monitor to play on, null = all of them
 let wpKind = 'all';
 let wpLookFailed = false;          // and the message says so
 const wpPicks = [];                // clicks on their way: { monitor, path }, null as in pick()
+const wpRetried = new Set();       // monitors whose failed one was clicked again, until the app says that it is on it
 const wpCards = new Map();         // path -> { el, made }, kept so that pictures stay loaded
 const wpBroken = new Set();        // paths whose picture didn't load
 const wpRemoving = new Set();
@@ -3144,22 +3148,25 @@ async function wpAsk(anew) {
   const asked = ++wpTime;
   const r = anew ? await window.rgb.wallpapers.scan() : await window.rgb.wallpapers.get();
   if (!r.ok) {
+    if (!anew && asked < wpShown) return; // a newer one has answered
     wpSay('Could not look for wallpapers: ' + r.error, true);
     wpLookFailed = true;
     if (!wpLibrary) $('#wpEmpty').hidden = true;
     return;
   }
   if (wpLookFailed) wpSay('');
-  const stays = (part) => asked < wpShown || wpNews[part] > asked;
-  if (anew || !stays('library')) wpLibrary = { items: r.items, engine: r.engine, installed: r.installed };
   if (anew) {
-    wpNews.library = ++wpTime;
     for (const path of wpBroken) wpCards.delete(path); // another try
     wpBroken.clear();
+    // Files were added or removed meanwhile. The app has put both together.
+    if (wpNews.library > asked) return wpAsk();
   }
+  const stays = (part) => asked < wpShown || wpNews[part] > asked;
+  if (anew || !stays('library')) wpLibrary = { items: r.items, engine: r.engine, installed: r.installed };
+  if (anew) wpNews.library = ++wpTime;
   if (!stays('engineRuns')) wpEngineRuns = r.engineRunning;
   if (!stays('monitors')) wpMonitors = r.monitors;
-  if (!stays('status')) wpStatus = r.status.monitors;
+  if (!stays('status')) wpTakeStatus(r.status.monitors);
   if (!stays('own')) wpChoice.own = r.choice.own;
   if (!stays('picks')) wpChoice.monitors = r.choice.monitors;
   for (const key of ['fps', 'volume', 'muted', 'pause', 'atStartup']) if (!stays(key)) wpChoice[key] = r.choice[key];
@@ -3168,8 +3175,12 @@ async function wpAsk(anew) {
   wpShowSettings();
 }
 
-window.rgb.wallpapers.onStatus(({ monitors }) => {
+function wpTakeStatus(monitors) {
   wpStatus = monitors;
+  for (const id of wpRetried) if (!monitors[id] || monitors[id].state !== 'failed') wpRetried.delete(id);
+}
+window.rgb.wallpapers.onStatus(({ monitors }) => {
+  wpTakeStatus(monitors);
   wpNews.status = ++wpTime;
   wpShow();
   // It plays something this page knows nothing of.
@@ -3182,7 +3193,7 @@ window.rgb.wallpapers.onMonitors((monitors) => {
   wpShow();
   if (wpOpen()) wpAsk();
 });
-document.querySelector('nav button[data-page="wallpapers"]').addEventListener('click', () => { wpSay(''); wpAsk(); });
+document.querySelector('nav button[data-page="wallpapers"]').addEventListener('click', () => { wpSay(''); wpRetried.clear(); wpAsk(); });
 // Wallpaper Engine may have been started or quit meanwhile.
 window.addEventListener('focus', () => { if (wpOpen() && wpLibrary) wpAsk(); });
 
@@ -3213,9 +3224,7 @@ function wpStateOf(id, path) {
   if (!wpMonitors.some((m) => m.id === id)) return { state: 'away' };
   const now = wpStatus[id];
   if (!now || wpKey(now.path) !== wpKey(path)) return { state: 'waiting' };
-  // One that has failed and was clicked again.
-  const again = now.state === 'failed' && wpPicks.some((p) => p.monitor === null || p.monitor === id);
-  return again ? { state: 'waiting' } : now;
+  return wpRetried.has(id) ? { state: 'waiting' } : now;
 }
 
 // What plays on the chosen monitor, or on all of them: in one row if it is the
@@ -3243,6 +3252,9 @@ function wpRows() {
 // shows at once what was clicked, until the app's own word for it is here.
 async function wpPick(monitor, path, title) {
   const pick = { monitor, path };
+  const again = wpMonitors.map((m) => m.id).filter((id) => path !== null && (monitor === null || monitor === id)
+    && wpStatus[id] && wpStatus[id].state === 'failed' && wpKey(wpStatus[id].path) === wpKey(path));
+  again.forEach((id) => wpRetried.add(id));
   wpPicks.push(pick);
   wpSay('');
   wpShow();
@@ -3255,6 +3267,7 @@ async function wpPick(monitor, path, title) {
     wpShow();
   } else {
     wpPicks.splice(wpPicks.indexOf(pick), 1);
+    again.forEach((id) => wpRetried.delete(id));
     wpSay(path === null ? r.error : `Could not play ${title.length > 60 ? title.slice(0, 59) + '\u2026' : title}: ${r.error}`, true);
     wpShow();
     wpAsk();
@@ -3302,21 +3315,23 @@ function wpShowMonitors() {
 }
 
 function wpShowNow(rows) {
+  const box = $('#wpNowRows'), focus = document.activeElement;
+  const lost = box.contains(focus) || focus === $('#wpStop');
   $('#wpNow').hidden = false;
   $('#wpStop').hidden = !rows.length;
   $('#wpStop').textContent = rows.length > 1 ? 'Stop all' : 'Stop'; // it is beside one of them
   const shown = rows.map((r) => ({ ...r, item: wpLibrary.items.find((x) => wpKey(x.path) === wpKey(r.path)) }));
   if (!wpChanged('now', [shown, wpAt(), !wpLibrary.items.length])) return;
-  $('#wpNowRows').replaceChildren(...shown.map((r) => {
+  box.replaceChildren(...shown.map((r) => {
     const row = wpEl('div', 'wp-now-row');
     const pic = wpFrame(r.item);
     if (r.item) wpPicture(pic, r.item);
     const title = wpEl('b', '', (r.item && r.item.title) || wpName(r.path));
     title.title = title.textContent;
     const state = wpEl('div', 'wp-state');
-    state.append(wpEl('span', 'status-dot ' + (r.state === 'playing' ? 'on' : r.state)),
-      wpEl('span', '', (r.name ? r.name + ' \u00b7 ' : '') + WP_STATES[r.state] + (r.error ? ': ' + r.error : '')));
-    if (r.state === 'away') state.title = 'It plays again when its monitor is back.';
+    const said = (r.name ? r.name + ' \u00b7 ' : '') + WP_STATES[r.state] + (r.error ? ': ' + r.error : '');
+    state.append(wpEl('span', 'status-dot ' + (r.state === 'playing' ? 'on' : r.state)), wpEl('span', 'wp-said', said));
+    state.title = r.state === 'away' ? 'It plays again when its monitor is back.' : said; // long ones are cut off
     const text = wpEl('div', 'wp-now-text');
     text.append(title, state);
     row.append(pic, text);
@@ -3327,7 +3342,9 @@ function wpShowNow(rows) {
     }
     return row;
   }));
-  if (!shown.length) $('#wpNowRows').append(wpEl('div', 'wp-nothing', `Nothing plays ${wpAt() ? 'on this monitor' : 'right now'}.${wpLibrary.items.length ? ' Click a wallpaper to start it.' : ''}`));
+  if (!shown.length) box.append(wpEl('div', 'wp-nothing', `Nothing plays ${wpAt() ? 'on this monitor' : 'right now'}.${wpLibrary.items.length ? ' Click a wallpaper to start it.' : ''}`));
+  // The button with the focus is gone: the keyboard goes on beside it.
+  if (lost && document.activeElement !== $('#wpStop')) (shown.length ? $('#wpStop') : box).focus();
 }
 
 // A picture's place. Until it is loaded, and without one, it has the kind's name.
@@ -3419,8 +3436,9 @@ function wpShowList() {
   else if (wpKind === 'own') $('#wpEmpty').textContent = 'No files of your own yet. Click Add file to pick a video, picture or web page.';
   else if (items.length) $('#wpEmpty').textContent = 'You have no wallpapers of this kind.';
   else {
-    $('#wpEmpty').replaceChildren(wpEl('b', '', 'No wallpapers yet'),
-      'In the Steam Workshop of Wallpaper Engine, click Subscribe on the ones you like. Once Steam has downloaded them, click Rescan. Or click Add file to use a video, picture or web page of your own.');
+    $('#wpEmpty').replaceChildren(wpEl('b', '', 'No wallpapers yet'), !wpLibrary.engine
+      ? 'Click Add file to use a video, picture or web page of your own. The ones in the Steam Workshop need Wallpaper Engine: once you have installed it and subscribed to some, click Rescan.'
+      : 'In the Steam Workshop of Wallpaper Engine, click Subscribe on the ones you like. Once Steam has downloaded them, click Rescan. Or click Add file to use a video, picture or web page of your own.');
   }
 }
 
@@ -3433,6 +3451,8 @@ function wpMark(rows) {
     const state = all && ['waiting', 'failed', 'playing'].find((s) => all.includes(s));
     let badge = el.querySelector('.wp-badge');
     el.classList.toggle('on', !!state);
+    if (el.classList.toggle('going', wpRemoving.has(path))) el.lastChild.setAttribute('aria-disabled', 'true');
+    else if (el.lastChild !== el.firstChild) el.lastChild.removeAttribute('aria-disabled');
     if (!state) { if (badge) badge.remove(); continue; }
     if (!badge) el.firstChild.prepend(badge = wpEl('span', ''));
     badge.className = 'wp-badge ' + state;
@@ -3470,6 +3490,7 @@ $('#wpAdd').onclick = (e) => wpBusy(e.target, 'Adding\u2026', async () => {
   const before = wpChoice.own;
   const r = await window.rgb.wallpapers.add(); // asks for the files first
   if (!r.ok) return wpSay(r.error, true);
+  wpNews.library = ++wpTime;
   await wpAsk();
   const added = wpChoice.own.filter((path) => !before.includes(path));
   if (added.length) wpSay(added.length === 1 ? `Added ${wpName(added[0])}.` : `Added ${added.length} files.`);
@@ -3479,12 +3500,15 @@ async function wpRemove(path, title) {
   if (wpRemoving.has(path)) return;
   wpRemoving.add(path);
   wpSay('');
+  wpShow();
   const r = await window.rgb.wallpapers.remove(path);
   if (r.ok) {
+    wpNews.library = ++wpTime;
     await wpAsk();
     if (!wpLookFailed) wpSay(`${title} is off the list. The file is still on your disk.`);
   } else wpSay(r.error, true);
   wpRemoving.delete(path);
+  wpShow();
 }
 
 // ---- How they are played ----

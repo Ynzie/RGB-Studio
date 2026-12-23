@@ -1068,6 +1068,7 @@ describe('wallpapers', () => {
   test('a monitor that is not connected', async (t) => {
     const page = await withTwo(t, (w) => {
       w.choice.monitors = { gone: w.items[1].path };
+      w.status.monitors = { gone: { path: w.items[1].path, state: 'waiting', error: null } };
     });
     assert.deepEqual(await now(page), ['Forest Rain | Not connected']);
     assert.equal(await page.locator('.wp-card.on').count(), 0);
@@ -1156,7 +1157,10 @@ describe('wallpapers', () => {
     const page = await tab(t, (w) => { w.engine = false; w.items = []; w.choice.own = []; });
     assert.match(await text(page, '#wpNoEngine'), /Scenes need Wallpaper Engine, installed through Steam\. Your own videos, pictures and web pages work without it\./);
     assert.ok(await page.isVisible('#wpNoEngine'));
-    assert.match(await text(page, '#wpEmpty'), /Steam Workshop.*Subscribe.*Rescan.*Add file/s);
+    // What works comes first, and nobody is sent to the Workshop for nothing.
+    assert.match(await text(page, '#wpEmpty'), /^No wallpapers yetClick Add file.*Steam Workshop need Wallpaper Engine.*Rescan/);
+    const none = await tab(t, (w) => { w.items = []; w.choice.own = []; });
+    assert.match(await text(none, '#wpEmpty'), /Steam Workshop.*Subscribe.*Rescan.*Add file/s);
     const has = await tab(t);
     assert.ok(!await has.isVisible('#wpNoEngine'));
     assert.ok(!await has.isVisible('#wpNoPlayer'));
@@ -1228,6 +1232,23 @@ describe('wallpapers', () => {
     assert.equal(await page.getAttribute('#wpMsg', 'class'), 'msg err');
   });
 
+  test('a slider in the hand stays there, also when its value was refused', async (t) => {
+    const page = await tab(t);
+    await page.evaluate(() => { app.rejects.wallpapers_set = 'The disk is full.'; });
+    const box = await page.locator('#wpVolume').boundingBox();
+    const at = (part) => [box.x + box.width * part, box.y + box.height / 2];
+    await page.mouse.move(...at(0.5));
+    await page.mouse.down();
+    await page.mouse.move(...at(0.8), { steps: 4 });
+    await until(page, () => $('#wpMsg').textContent === 'The disk is full.' && app.count('wallpapers_get') > 1);
+    await page.waitForTimeout(50);
+    const held = +await page.inputValue('#wpVolume');
+    assert.ok(held > 70, String(held));
+    assert.equal(await text(page, '#wpVolumeText'), held + '%');
+    await page.mouse.up();
+    await until(page, () => wpVolume.value === '50' && wpVolumeText.textContent === '50%');
+  });
+
   test('a failure shows its reason', async (t) => {
     const page = await withTwo(t);
     await play(page, 'Forest Rain');
@@ -1249,6 +1270,68 @@ describe('wallpapers', () => {
     await until(page, () => $('#wpMsg').textContent === 'Could not play Neon Street: This one is gone, or its drive is.');
     assert.equal(await page.getAttribute('#wpMsg', 'class'), 'msg err');
     await nowIs(page, ['Forest Rain | DELL U2720Q 1 \u00b7 Playing', 'Forest Rain | DELL U2720Q 2 \u00b7 Starting\u2026']);
+  });
+
+  test('events that come long after the answer', async (t) => {
+    const page = await withTwo(t);
+    await page.evaluate(() => { app.slow = true; });
+    const answered = async (n) => { await until(page, (k) => app.count('wallpapers_get') === k, n); await page.waitForTimeout(50); };
+    await play(page, 'Forest Rain');
+    await answered(2);
+    assert.deepEqual(await now(page), ['Forest Rain | All monitors \u00b7 Starting\u2026']);
+    await state(page, 'playing');
+    assert.deepEqual(await now(page), ['Forest Rain | All monitors \u00b7 Playing']);
+    // Another one: the app still says that the old one plays.
+    await play(page, 'Neon Street');
+    await answered(3);
+    assert.deepEqual(await now(page), ['Neon Street | All monitors \u00b7 Starting\u2026']);
+    await state(page, 'failed', 'It broke.');
+    assert.deepEqual(await now(page), ['Neon Street | All monitors \u00b7 Failed: It broke.']);
+    // Try again: the app still says that it has failed, and says so once more for the other monitor.
+    await page.click('.wp-again');
+    await answered(4);
+    assert.deepEqual(await now(page), ['Neon Street | All monitors \u00b7 Starting\u2026']);
+    await emit(page, 'wallpapers-status', await page.evaluate(() => app.data.wallpapers.status));
+    assert.deepEqual(await now(page), ['Neon Street | All monitors \u00b7 Starting\u2026']);
+    await page.evaluate(() => app.follow());
+    await state(page, 'failed', 'It broke.');
+    assert.deepEqual(await now(page), ['Neon Street | All monitors \u00b7 Failed: It broke.']);
+    // A refused one has still failed.
+    await page.evaluate(() => { app.rejects.wallpapers_pick = 'It is gone.'; });
+    await page.click('.wp-again');
+    await until(page, () => $('#wpMsg').textContent.endsWith('It is gone.'));
+    await nowIs(page, ['Neon Street | All monitors \u00b7 Failed: It broke.']);
+  });
+
+  test('Try again and Stop keep the keyboard on what plays', async (t) => {
+    const page = await tab(t);
+    await play(page, 'Forest Rain');
+    await state(page, 'failed', 'It broke.');
+    await page.focus('.wp-again');
+    await page.keyboard.press('Enter');
+    await nowIs(page, ['Forest Rain | Starting\u2026']);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wpStop');
+    await page.keyboard.press('Enter');
+    await nowIs(page, []);
+    await page.waitForTimeout(50);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wpNowRows');
+    // What happens by itself doesn't take the focus.
+    await play(page, 'Forest Rain');
+    await page.focus('#wpSearch');
+    await state(page, 'failed', 'It broke.');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wpSearch');
+  });
+
+  test('a long reason leaves room for the other monitors', async (t) => {
+    const page = await withTwo(t, null, { viewport: { width: 800, height: 600 } });
+    const reason = 'It broke in a long way. '.repeat(13).slice(0, 300);
+    await play(page, 'Forest Rain');
+    await state(page, 'playing');
+    await state(page, 'failed', reason, LEFT.id);
+    const line = page.locator('.wp-now-row .wp-state').first();
+    assert.ok((await line.boundingBox()).height < 65);
+    assert.ok((await line.getAttribute('title')).includes(reason));
+    assert.ok(await page.evaluate(() => wpNowRows.scrollHeight <= wpNowRows.clientHeight)); // the other one is in view
   });
 
   test('a click is seen at once, whatever comes in meanwhile', async (t) => {
@@ -1370,6 +1453,57 @@ describe('wallpapers', () => {
     assert.deepEqual(await titles(page), ['Forest Rain']);
   });
 
+  test('a file added during a Rescan stays, and what that has found is shown too', async (t) => {
+    const page = await tab(t, (w) => { w.chosen = ['C:\\Videos\\City lights.mp4']; });
+    await page.evaluate(() => app.delay('wallpapers_scan')); // it was looked before the file was added
+    await page.click('#wpRescan');
+    await page.click('#wpAdd');
+    await until(page, () => $('#wpMsg').textContent === 'Added City lights.mp4.');
+    await page.evaluate(() => app.arrive('wallpapers_scan'));
+    await until(page, () => !$('#wpRescan').disabled);
+    assert.ok((await titles(page)).includes('City lights'));
+    // The same with a removed one.
+    await page.evaluate(() => app.delay('wallpapers_scan'));
+    await page.click('#wpRescan');
+    await card(page, 'City lights').locator('.wp-remove').click();
+    await until(page, () => /still on your disk/.test($('#wpMsg').textContent));
+    await page.evaluate(() => app.arrive('wallpapers_scan'));
+    await until(page, () => !$('#wpRescan').disabled);
+    assert.ok(!(await titles(page)).includes('City lights'));
+    // Canceled: then only the Rescan has news.
+    await page.evaluate(() => { app.data.wallpapers.found = [app.data.wallpapers.items[1]]; app.hold('wallpapers_scan'); });
+    await page.click('#wpRescan');
+    await page.click('#wpAdd');
+    await until(page, () => !$('#wpAdd').disabled);
+    await page.evaluate(() => app.release('wallpapers_scan'));
+    await until(page, () => document.querySelectorAll('.wp-card').length === 1);
+  });
+
+  test('an old question that fails late is passed over, a Rescan is not', async (t) => {
+    const page = await tab(t);
+    const late = (cmd, ask) => page.evaluate(([c, a]) => {
+      app.hold(c);
+      if (a) document.querySelector(a).click(); else window.dispatchEvent(new Event('focus'));
+      return new Promise((go) => setTimeout(() => {
+        const waiting = app.held[c];
+        delete app.held[c];
+        window.fail = () => { app.rejects[c] = 'It broke.'; waiting.forEach((w) => w()); setTimeout(() => { delete app.rejects[c]; }, 20); };
+        window.dispatchEvent(new Event('focus'));
+        go();
+      }, 20));
+    }, [cmd, ask]);
+    await late('wallpapers_get');
+    await until(page, () => app.count('wallpapers_get') === 3);
+    await page.waitForTimeout(50);
+    await page.evaluate(() => window.fail());
+    await page.waitForTimeout(50);
+    assert.equal(await text(page, '#wpMsg'), '');
+    await late('wallpapers_scan', '#wpRescan');
+    await page.waitForTimeout(50);
+    await page.evaluate(() => window.fail());
+    await until(page, () => $('#wpMsg').textContent === 'Could not look for wallpapers: It broke.');
+  });
+
   test('a first look that fails says so, and Rescan tries again', async (t) => {
     const page = await open(t);
     await page.evaluate(() => { app.rejects.wallpapers_get = 'It broke.'; });
@@ -1402,7 +1536,12 @@ describe('wallpapers', () => {
     const remove = card(page, 'Holiday & sea').locator('.wp-remove');
     assert.equal(await remove.getAttribute('aria-label'), 'Remove Holiday & sea from the list');
     assert.match(await remove.getAttribute('title'), /The file stays on your disk/);
+    await page.evaluate(() => app.hold('wallpapers_remove'));
     await remove.click();
+    const going = () => page.locator('.wp-card.going .wp-title').allTextContents();
+    assert.deepEqual(await going(), ['Holiday & sea']);
+    assert.equal(await remove.getAttribute('aria-disabled'), 'true');
+    await page.evaluate(() => app.release('wallpapers_remove'));
     await until(page, () => document.querySelectorAll('.wp-card').length === 6);
     assert.deepEqual(await calls(page, 'wallpapers_remove'), [{ path: OWN }]);
     assert.equal(await count(page, 'wallpapers_pick'), 0);
@@ -1411,6 +1550,7 @@ describe('wallpapers', () => {
     await card(page, 'City lights').locator('.wp-remove').click();
     await until(page, () => $('#wpMsg').textContent === 'The disk is full.');
     assert.ok(await card(page, 'City lights').locator('.wp-remove').isEnabled());
+    assert.deepEqual(await going(), []);
   });
 
   test('300 items stay quick', async (t) => {
