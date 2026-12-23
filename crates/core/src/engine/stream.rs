@@ -7,7 +7,7 @@ use crate::openrgb::ClientError;
 use crate::render::{is_dram, min_gap, render_device};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio::time::{sleep_until, Instant};
 
 /// Failed writes in a row that are ridden out before the connection counts as
 /// lost.
@@ -25,14 +25,14 @@ pub(super) struct Sent {
 
 impl Engine {
     pub(super) async fn frame_loop(self, mut fx: Effects) {
-        let mut ticks = interval(self.0.timings.tick);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut failed = 0;
         loop {
-            // The time the tick was due, not when it ran: a tick that is a
-            // little early after a late one must not count as too soon.
-            let now = ticks.tick().await;
+            // Counted from when this tick really ran. One that woke up late
+            // must not be followed by an early one: some controllers garble a
+            // frame that comes too soon after the last.
+            let now = Instant::now();
             self.tick(&mut fx, now, &mut failed);
+            sleep_until(now + self.0.timings.tick).await;
         }
     }
 
@@ -119,6 +119,7 @@ mod tests {
     use serde_json::{json, Map};
     use std::sync::Arc;
     use tokio::net::TcpListener;
+    use tokio::time::{advance, pause, sleep};
 
     struct Nothing;
 
@@ -242,6 +243,29 @@ mod tests {
             let want: Vec<u64> = (0..12).step_by(every).collect();
             assert_eq!(b.sent_at(12), want, "{name}");
         }
+    }
+
+    /// Windows wakes a waiting program up to 16 ms late. The frame after a late
+    /// one must not make up for it: some controllers garble what comes too soon.
+    #[tokio::test]
+    async fn a_frame_after_a_late_one_is_not_early() {
+        let b = Bench::new("Board").await;
+        lock(&b.engine.0.core).looks.states[0].effect_id = "spectrumCycle".into();
+        pause();
+        let frames = tokio::spawn(b.engine.clone().frame_loop(Effects::new()));
+        let last = || lock(&b.engine.0.sent)["s"].at;
+        let ms = Duration::from_millis;
+        sleep(ms(2)).await;
+        let first = last();
+        advance(ms(60)).await; // it was due after 33
+        sleep(ms(2)).await;
+        let late = last();
+        assert_ne!(late, first);
+        sleep(ms(29)).await;
+        assert_eq!(last(), late);
+        sleep(ms(5)).await;
+        assert_ne!(last(), late);
+        frames.abort();
     }
 
     #[tokio::test]
