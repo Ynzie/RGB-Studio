@@ -90,34 +90,37 @@ function Test-Shipped {
   }
 }
 
-# Without admin rights, as after a double click: the scheduled task starts the app.
+# ---- Started by the scheduled task, at logon or for a program without admin rights ----
 function Test-HandOver {
   Stop-Everything
-  $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-  Note "EnableLUA $($policy.EnableLUA), ConsentPromptBehaviorAdmin $($policy.ConsentPromptBehaviorAdmin)"
-  try {
-    Start-WithoutAdmin "$env:SystemRoot\System32\ping.exe" '-n 20 127.0.0.1'
-    $ping = Wait-For 20 { Get-Process 'ping' -ErrorAction SilentlyContinue | Select-Object -First 1 }
-    if (-not $ping -or [Native]::IsElevated($ping.Id)) { Note 'every program has admin rights here, so this can''t be tried'; return }
-    Start-WithoutAdmin $exe
-    $app = Wait-For 45 { Get-CimInstance Win32_Process -Filter "Name = 'RGB Studio.exe'" | Where-Object { $_.CommandLine -like '*--minimized*' } }
-    Check 'started without admin rights: the scheduled task starts the app' $app $app.CommandLine
+  $before = @(Read-Log 'app.log').Count
+  Start-ScheduledTask -TaskName 'RGB Studio'
+  $app = Wait-For 20 { Get-MainApp $exe }
+  Check 'the scheduled task starts the app, as admin' ($app -and $app.CommandLine -like '*--minimized*' -and [Native]::IsElevated($app.ProcessId)) $app.CommandLine
+  [void](Wait-For 60 { @(Read-Log 'app.log' | Select-Object -Skip $before) -match ' connected:' })
+  Start-Sleep 2
+  Check 'in the tray: no window and no page are made' (-not (Get-Window $app.ProcessId) -and -not (Get-WebViews $app.ProcessId)) "$(@(Get-WebViews $app.ProcessId).Count) WebView2 processes"
+  Show-Memory 'started in the tray' $app.ProcessId
+
+  $told = Join-Path $env:PUBLIC 'task.txt'
+  $id = Start-WithoutAdmin "powershell.exe -NoProfile -Command `"Start-Sleep 3; try { (Get-ScheduledTask 'RGB Studio' -ErrorAction Stop).Actions[0].Execute } catch { `$_ } *>&1 | Out-File '$told'`""
+  Check 'a program can be started without admin rights here' (-not [Native]::IsElevated($id)) "process $id"
+  [void](Wait-For 30 { -not (Get-Process -Id $id -ErrorAction SilentlyContinue) })
+  $answer = if (Test-Path $told) { (Get-Content $told -Raw).Trim() }
+  Check 'it can read the scheduled task' ($answer -eq $exe) $answer
+
+  foreach ($state in 'while it is in the tray', 'while it is not running') {
+    if ($state -eq 'while it is not running') { Stop-Everything }
+    $id = Start-WithoutAdmin "`"$exe`""
+    $app = Wait-For 45 { Get-MainApp $exe | Where-Object { $_.ProcessId -ne $id -and (Get-VisibleWindow $_.ProcessId) } }
+    Check "opened without admin rights $state`: the window opens, as admin" ($app -and [Native]::IsElevated($app.ProcessId)) $app.CommandLine
+    Check "$state`: through the task, without a prompt" ($app.CommandLine -like '*--minimized*' -and -not (Get-Process 'consent' -ErrorAction SilentlyContinue)) $app.CommandLine
+    Check "$state`: only that one is left" (Wait-For 10 { @(Get-App).Count -eq 1 }) "$(@(Get-App).Count) process(es)"
     if (-not $app) {
       Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'RGB Studio|consent|powershell|schtasks' } |
         ForEach-Object { Note "$($_.Name) $($_.ProcessId), started by $($_.ParentProcessId): $($_.CommandLine)" }
-      return
     }
-    Check 'that one is admin' ([Native]::IsElevated($app.ProcessId)) "process $($app.ProcessId)"
-    Check 'and opens its window all the same' (Wait-For 60 { Get-VisibleWindow $app.ProcessId })
-    Check 'the first one has ended' (Wait-For 10 { @(Get-App).Count -eq 1 }) "$(@(Get-App).Count) process(es)"
-
-    # Once more, now that it runs: this shows the window it has.
-    $window = Get-Window $app.ProcessId
-    Push-TitleButton $window 'close'
-    [void](Wait-For 10 { -not [Native]::IsWindowVisible($window) })
-    Start-WithoutAdmin $exe
-    Check 'started again while it runs: shows its window' (Wait-For 45 { [Native]::IsWindowVisible($window) }) "$(@(Get-App).Count) process(es)"
-  } finally { Unregister-ScheduledTask -TaskName 'Smoke test' -Confirm:$false }
+  }
 }
 
 # ---- The page ----
@@ -132,31 +135,31 @@ function Test-Page($app) {
 
   # Commands of every kind, with what they have to answer on a PC without devices.
   $calls = @(
-    @('attach', 'rgb.attach()', '"connected":true.*"devices":\[\]')
-    @('connect', 'rgb.connect()', '"ok":true')
-    @('refresh', 'rgb.refresh()', '"ok":true')
-    @('listEffects', 'rgb.listEffects()', '"rainbowWave"')
-    @('sensors', 'rgb.sensors()', '"cpu":.*"gpu":')
-    @('hw', 'rgb.hw()', '"kraken":false.*"monsgeek":false')
-    @('appInfo', 'rgb.appInfo()', '"version":"1\.')
-    @('getSettings', 'rgb.getSettings()', '"smokeTest"')
-    @('setSettings', 'rgb.setSettings({ smokeTest: "changed" })', '"ok":true')
-    @('getSettings again', 'rgb.getSettings()', '"smokeTest":"changed"')
-    @('saveProfile', 'rgb.saveProfile("Smoke")', '"ok":true.*"Smoke"')
-    @('loadProfiles', 'rgb.loadProfiles()', '"Night".*"Smoke"')
-    @('applyProfile', 'rgb.applyProfile("Smoke")', '"ok":true')
-    @('applyAll', 'rgb.applyAll({ effectId: "static" })', '"ok":true')
-    @('autoSetZones', 'rgb.autoSetZones("max")', '"ok":true')
-    @('setTitleBar', 'rgb.setTitleBar("#0c0911")', '^null$')
-    @('periph.integrations', 'rgb.periph.integrations()', '^\{')
-    @('periph.scan', 'rgb.periph.scan()', '"ok":')
-    @('periph.kbScan', 'rgb.periph.kbScan()', '"ok":false')
-    @('periph.runAction', 'rgb.periph.runAction({ id: "nobody" })', '"ok":false')
-    @('lcd.status', 'rgb.lcd.status()', '"ok":')
-    @('lcd.overlayGet', 'rgb.lcd.overlayGet()', '"ok":true.*"elements"')
-    @('lcd.overlaySet', 'rgb.lcd.overlaySet({ intervalMs: 5000 })', '"ok":true.*5000')
-    @('giphyDownload elsewhere', 'rgb.giphyDownload("https://example.com/a.gif", "a")', 'Only giphy\.com')
-    @('update.check', 'rgb.update.check()', '"state":"available".*"version":"1\.')
+    , @('attach', 'rgb.attach()', '"connected":true.*"devices":\[\]')
+    , @('connect', 'rgb.connect()', '"ok":true')
+    , @('refresh', 'rgb.refresh()', '"ok":true')
+    , @('listEffects', 'rgb.listEffects()', '"rainbowWave"')
+    , @('sensors', 'rgb.sensors()', '"cpu":.*"gpu":')
+    , @('hw', 'rgb.hw()', '"kraken":false.*"monsgeek":false')
+    , @('appInfo', 'rgb.appInfo()', '"version":"1\.')
+    , @('getSettings', 'rgb.getSettings()', '"smokeTest"')
+    , @('setSettings', 'rgb.setSettings({ smokeTest: "changed" })', '"ok":true')
+    , @('getSettings again', 'rgb.getSettings()', '"smokeTest":"changed"')
+    , @('saveProfile', 'rgb.saveProfile("Smoke")', '"ok":true.*"Smoke"')
+    , @('loadProfiles', 'rgb.loadProfiles()', '"Night".*"Smoke"')
+    , @('applyProfile', 'rgb.applyProfile("Smoke")', '"ok":true')
+    , @('applyAll', 'rgb.applyAll({ effectId: "static" })', '"ok":true')
+    , @('autoSetZones', 'rgb.autoSetZones("max")', '"ok":true')
+    , @('setTitleBar', 'rgb.setTitleBar("#0c0911")', '^null$')
+    , @('periph.integrations', 'rgb.periph.integrations()', '^\{')
+    , @('periph.scan', 'rgb.periph.scan()', '"ok":')
+    , @('periph.kbScan', 'rgb.periph.kbScan()', '"ok":false')
+    , @('periph.runAction', 'rgb.periph.runAction({ id: "nobody" })', '"ok":false')
+    , @('lcd.status', 'rgb.lcd.status()', '"ok":')
+    , @('lcd.overlayGet', 'rgb.lcd.overlayGet()', '"ok":true.*"elements"')
+    , @('lcd.overlaySet', 'rgb.lcd.overlaySet({ intervalMs: 5000 })', '"ok":true.*5000')
+    , @('giphyDownload elsewhere', 'rgb.giphyDownload("https://example.com/a.gif", "a")', 'Only giphy\.com')
+    , @('update.check', 'rgb.update.check()', '"state":"available".*"version":"1\.')
   )
   foreach ($call in $calls) {
     $answer = Invoke-Page $page $call[1]
@@ -293,7 +296,7 @@ $parts = [ordered]@{
     Test-AppLog 0 'installing update 1\.\d+\.\d+$'
     Test-Task $exe $true
   }
-  'started without admin rights' = { Test-HandOver }
+  'started by the scheduled task' = { Test-HandOver }
   'uninstall' = { Test-Uninstall $ownFolder }
 }
 foreach ($name in $parts.Keys) {

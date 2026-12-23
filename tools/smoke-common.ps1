@@ -27,6 +27,11 @@ using System.Text;
 public static class Native {
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom;
     public override string ToString() { return Left + "," + Top + " " + (Right - Left) + "x" + (Bottom - Top); } }
+  [StructLayout(LayoutKind.Sequential)] struct Label { public IntPtr Sid; public uint Attributes; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StartupInfo {
+    public int cb; public string reserved, desktop, title; public int x, y, w, h, cw, ch, fill, flags;
+    public short show, reserved2; public IntPtr reserved3, stdin, stdout, stderr; }
+  [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   delegate bool OnWindow(IntPtr window, IntPtr more);
 
   [DllImport("user32.dll")] static extern bool EnumWindows(OnWindow each, IntPtr more);
@@ -43,6 +48,14 @@ public static class Native {
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int what, out int value, int size, out int needed);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, int a, IntPtr b, int c, IntPtr d, int e, IntPtr f, out IntPtr made);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int what, ref Label value, int size);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int what, ref IntPtr value, int size);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string text, out IntPtr sid);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, int revision, out IntPtr made, IntPtr size);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr list, out bool byDefault);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr token, string exe, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string folder, ref StartupInfo start, out ProcessInfo made);
 
   static Native() { SetProcessDPIAware(); }
 
@@ -55,6 +68,30 @@ public static class Native {
       if (!GetTokenInformation(token, 20, out elevated, 4, out needed)) throw new Win32Exception(); // TokenElevation
       return elevated != 0;
     } finally { CloseHandle(token); CloseHandle(process); }
+  }
+
+  static void Must(bool done) { if (!done) throw new Win32Exception(); }
+  // Starts a program with what is left of an administrator's rights after a
+  // double click. The runners' own user always has all of them, so Windows
+  // doesn't make such a token by itself there.
+  public static int StartWithoutAdmin(string line, string folder, string user) {
+    IntPtr mine, less, owner, descriptor, list; bool present, byDefault; ProcessInfo made;
+    var medium = new Label { Attributes = 0x20 }; // SE_GROUP_INTEGRITY
+    Must(OpenProcessToken(GetCurrentProcess(), 0xF01FF, out mine)); // TOKEN_ALL_ACCESS
+    Must(CreateRestrictedToken(mine, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out less)); // LUA_TOKEN
+    Must(ConvertStringSidToSid("S-1-16-8192", out medium.Sid));
+    Must(SetTokenInformation(less, 25, ref medium, Marshal.SizeOf(medium) + 12)); // TokenIntegrityLevel
+    // What it makes belongs to the user, not to the administrators, or it
+    // couldn't use its own things.
+    Must(ConvertStringSidToSid(user, out owner));
+    Must(SetTokenInformation(less, 4, ref owner, IntPtr.Size)); // TokenOwner
+    Must(ConvertStringSecurityDescriptorToSecurityDescriptor("D:(A;;GA;;;SY)(A;;GA;;;" + user + ")", 1, out descriptor, IntPtr.Zero));
+    Must(GetSecurityDescriptorDacl(descriptor, out present, out list, out byDefault));
+    Must(SetTokenInformation(less, 6, ref list, IntPtr.Size)); // TokenDefaultDacl
+    var start = new StartupInfo(); start.cb = Marshal.SizeOf(start);
+    Must(CreateProcessAsUser(less, null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, folder, ref start, out made)); // CREATE_NO_WINDOW
+    CloseHandle(made.thread); CloseHandle(made.process);
+    return made.pid;
   }
 
   // A process has more windows than the one people see.
@@ -141,14 +178,9 @@ function Start-App($exe, $arguments = '') {
   $start.UseShellExecute = $true
   [Diagnostics.Process]::Start($start)
 }
-# Starts a program as a double click does: with only the ordinary half of an
-# administrator's rights. Windows itself takes the other half away.
-function Start-WithoutAdmin($exe, $arguments = ' ') {
-  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-  $action = New-ScheduledTaskAction -Execute $exe -Argument $arguments
-  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName 'Smoke test' -Action $action -Principal $principal -Force | Out-Null
-  Start-ScheduledTask -TaskName 'Smoke test'
+function Start-WithoutAdmin($line) {
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  [Native]::StartWithoutAdmin($line, "$env:SystemRoot\System32", $user)
 }
 function Get-App { @(Get-Process 'RGB Studio' -ErrorAction SilentlyContinue) }
 # The app's own process, not its helpers: v1.1.1's have the same name.
