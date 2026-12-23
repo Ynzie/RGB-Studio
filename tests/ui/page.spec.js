@@ -1322,6 +1322,63 @@ describe('wallpapers', () => {
     assert.equal(await page.evaluate(() => document.activeElement.id), 'wpSearch');
   });
 
+  test('a change by itself keeps the focus on Try again, and never puts it on Stop', async (t) => {
+    const page = await withTwo(t);
+    // Which button has the focus: its row's text, or its id.
+    const focus = () => page.evaluate(() => {
+      const el = document.activeElement;
+      return el.matches('.wp-again') ? 'again: ' + el.closest('.wp-now-row').querySelector('.wp-state').textContent : el.id;
+    });
+    await play(page, 'Forest Rain');
+    await state(page, 'failed', 'It broke.', LEFT.id);
+    await page.focus('.wp-again');
+    await state(page, 'playing', null, RIGHT.id);
+    assert.equal(await focus(), 'again: DELL U2720Q 1 \u00b7 Failed: It broke.');
+    // Both the same: one row for them, and two again.
+    await state(page, 'failed', 'It broke.', RIGHT.id);
+    assert.equal(await focus(), 'again: All monitors \u00b7 Failed: It broke.');
+    await state(page, 'failed', 'Another reason.', RIGHT.id);
+    assert.equal(await focus(), 'again: DELL U2720Q 1 \u00b7 Failed: It broke.');
+    // Its own button goes away, the other monitor's stays: that one isn't meant.
+    await state(page, 'playing', null, LEFT.id);
+    assert.equal(await focus(), 'wpNowRows');
+    await page.keyboard.press('Enter');
+    assert.equal(await count(page, 'wallpapers_pick'), 1);
+    // The user's own click: to the button beside it.
+    await page.focus('.wp-again');
+    await page.keyboard.press('Enter');
+    assert.equal(await focus(), 'wpStop');
+    assert.deepEqual((await picks(page)).at(-1), { monitorId: RIGHT.id, path: RAIN });
+  });
+
+  test('Starting does not stay when the app has nothing new to say', async (t) => {
+    const page = await tab(t);
+    await play(page, 'Forest Rain');
+    await state(page, 'failed', 'It broke.');
+    await page.clock.install();
+    await page.evaluate(() => { app.slow = true; }); // and it never follows
+    await page.click('.wp-again');
+    await until(page, () => app.count('wallpapers_get') === 3);
+    await page.clock.fastForward(3000);
+    assert.deepEqual(await now(page), ['Forest Rain | Starting\u2026']);
+    // Clicked once more: the time of the first click doesn't count for this one.
+    await play(page, 'Forest Rain');
+    await until(page, () => app.count('wallpapers_get') === 4);
+    await page.clock.fastForward(3000);
+    assert.deepEqual(await now(page), ['Forest Rain | Starting\u2026']);
+    assert.equal(await count(page, 'wallpapers_get'), 4);
+    await page.clock.fastForward(3000);
+    await nowIs(page, ['Forest Rain | Failed: It broke.']);
+    assert.equal(await count(page, 'wallpapers_get'), 5);
+    // One that did follow isn't asked for again.
+    await page.evaluate(() => { app.slow = false; });
+    await page.click('.wp-again');
+    await until(page, () => app.count('wallpapers_get') === 6);
+    await state(page, 'playing');
+    await page.clock.fastForward(6000);
+    assert.equal(await count(page, 'wallpapers_get'), 6);
+  });
+
   test('a long reason leaves room for the other monitors', async (t) => {
     const page = await withTwo(t, null, { viewport: { width: 800, height: 600 } });
     const reason = 'It broke in a long way. '.repeat(13).slice(0, 300);

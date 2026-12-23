@@ -3114,7 +3114,7 @@ let wpChosen = null;               // the monitor to play on, null = all of them
 let wpKind = 'all';
 let wpLookFailed = false;          // and the message says so
 const wpPicks = [];                // clicks on their way: { monitor, path }, null as in pick()
-const wpRetried = new Set();       // monitors whose failed one was clicked again, until the app says that it is on it
+const wpRetried = new Map();       // monitors whose failed one was clicked again -> that click, until the app is on it
 const wpCards = new Map();         // path -> { el, made }, kept so that pictures stay loaded
 const wpBroken = new Set();        // paths whose picture didn't load
 const wpRemoving = new Set();
@@ -3177,7 +3177,7 @@ async function wpAsk(anew) {
 
 function wpTakeStatus(monitors) {
   wpStatus = monitors;
-  for (const id of wpRetried) if (!monitors[id] || monitors[id].state !== 'failed') wpRetried.delete(id);
+  for (const id of wpRetried.keys()) if (!monitors[id] || monitors[id].state !== 'failed') wpRetried.delete(id);
 }
 window.rgb.wallpapers.onStatus(({ monitors }) => {
   wpTakeStatus(monitors);
@@ -3254,7 +3254,9 @@ async function wpPick(monitor, path, title) {
   const pick = { monitor, path };
   const again = wpMonitors.map((m) => m.id).filter((id) => path !== null && (monitor === null || monitor === id)
     && wpStatus[id] && wpStatus[id].state === 'failed' && wpKey(wpStatus[id].path) === wpKey(path));
-  again.forEach((id) => wpRetried.add(id));
+  again.forEach((id) => wpRetried.set(id, pick));
+  // True if the app hasn't said anything new for one of them.
+  const forget = () => again.filter((id) => wpRetried.get(id) === pick && wpRetried.delete(id)).length > 0;
   wpPicks.push(pick);
   wpSay('');
   wpShow();
@@ -3262,12 +3264,14 @@ async function wpPick(monitor, path, title) {
   if (r.ok) {
     wpChoice.monitors = wpWith(wpChoice.monitors, pick);
     wpNews.picks = ++wpTime;
+    // The monitor may have been gone for a moment just then. So it isn't waited for forever.
+    if (again.length) setTimeout(() => { if (forget()) { wpShow(); if (wpOpen()) wpAsk(); } }, 5000);
     await wpAsk();
     wpPicks.splice(0, wpPicks.indexOf(pick) + 1); // those before it are answered too
     wpShow();
   } else {
     wpPicks.splice(wpPicks.indexOf(pick), 1);
-    again.forEach((id) => wpRetried.delete(id));
+    forget();
     wpSay(path === null ? r.error : `Could not play ${title.length > 60 ? title.slice(0, 59) + '\u2026' : title}: ${r.error}`, true);
     wpShow();
     wpAsk();
@@ -3314,14 +3318,17 @@ function wpShowMonitors() {
   });
 }
 
+let wpAgains = new Map();          // each "Try again" -> its monitor
+let wpTrying = false;              // while the user's click on one is carried out
 function wpShowNow(rows) {
   const box = $('#wpNowRows'), focus = document.activeElement;
-  const lost = box.contains(focus) || focus === $('#wpStop');
+  const held = wpAgains.get(focus), lost = held !== undefined || focus === $('#wpStop');
   $('#wpNow').hidden = false;
   $('#wpStop').hidden = !rows.length;
   $('#wpStop').textContent = rows.length > 1 ? 'Stop all' : 'Stop'; // it is beside one of them
   const shown = rows.map((r) => ({ ...r, item: wpLibrary.items.find((x) => wpKey(x.path) === wpKey(r.path)) }));
   if (!wpChanged('now', [shown, wpAt(), !wpLibrary.items.length])) return;
+  wpAgains = new Map();
   box.replaceChildren(...shown.map((r) => {
     const row = wpEl('div', 'wp-now-row');
     const pic = wpFrame(r.item);
@@ -3337,14 +3344,23 @@ function wpShowNow(rows) {
     row.append(pic, text);
     if (r.state === 'failed') {
       const again = wpEl('button', 'btn secondary wp-again', 'Try again');
-      again.onclick = () => wpPick(r.monitor, r.path, title.textContent);
+      again.onclick = () => {
+        wpTrying = true;
+        wpPick(r.monitor, r.path, title.textContent); // shows it at once
+        wpTrying = false;
+      };
+      wpAgains.set(again, r.monitor);
       row.append(again);
     }
     return row;
   }));
   if (!shown.length) box.append(wpEl('div', 'wp-nothing', `Nothing plays ${wpAt() ? 'on this monitor' : 'right now'}.${wpLibrary.items.length ? ' Click a wallpaper to start it.' : ''}`));
-  // The button with the focus is gone: the keyboard goes on beside it.
-  if (lost && document.activeElement !== $('#wpStop')) (shown.length ? $('#wpStop') : box).focus();
+  // The button with the focus is gone. The keyboard goes on with the new one of
+  // the same monitor (null is all of them), or beside it. Not on Stop when this
+  // came by itself: the next Enter would stop everything.
+  if (!lost || (focus === $('#wpStop') && shown.length)) return;
+  const same = [...wpAgains].find(([, id]) => held !== undefined && (held === null || id === null || id === held));
+  (same ? same[0] : wpTrying ? $('#wpStop') : box).focus();
 }
 
 // A picture's place. Until it is loaded, and without one, it has the kind's name.
