@@ -417,6 +417,14 @@ class Saving(DriverTest):
         self.assertTrue(self.restore()["ok"])
         self.assertEqual(self.sim.sectors, before)
 
+    def test_a_foreign_macro_that_came_later_is_kept_as_a_file(self):
+        self.save(cableHz=500)
+        foreign = self.full_of_foreign_macros()[15]
+        self.assertTrue(self.save(buttons=self.buttons(b3=self.MACRO))["ok"])
+        kept, = [f for f in os.listdir(self.backups) if f.endswith("sector15.bin")]
+        with open(os.path.join(self.backups, kept), "rb") as f:
+            self.assertEqual(f.read(), foreign)
+
     def test_a_restore_that_did_not_finish_says_so(self):
         self.full_of_foreign_macros()
         before = dict(self.sim.sectors)
@@ -621,6 +629,32 @@ class Saving(DriverTest):
                 self.assertTrue(self.restore()["ok"])
                 self.assertEqual((self.changed(), self.sim.current), ({}, 1))
         self.assertEqual(self.sim.sectors[2], new_mouse().sectors[2])
+
+    def test_restore_after_a_broken_save_leaves_the_profile_in_use_alone(self):
+        self.sim.current = 2
+        self.save(cableHz=250)
+        second = self.sim.sectors[2]
+        self.sim.current = 1
+        self.fall_asleep()
+        self.sim.current = 2
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual((self.changed(), self.sim.sectors[2], self.sim.current), ({}, second, 1))
+
+    def test_macros_can_be_changed_for_ever_beside_blank_profiles(self):
+        self.sim.sectors.update({k: blank() for k in range(2, 6)})
+        for ms in range(1, 30):
+            macro = {"kind": "macro", "steps": [{"t": "delay", "ms": ms}]}
+            self.assertTrue(self.save(buttons=self.buttons(b3=macro))["ok"])
+        self.assertLessEqual({s for s in self.sim.sectors if self.sim.sectors[s] != blank()}, {0, 1, 0x0101, 14, 15})
+
+    def test_a_macro_of_ours_that_was_there_first_is_put_back(self):
+        self.save(buttons=self.buttons(b3=self.MACRO))
+        for f in os.listdir(self.backups):          # as on another PC
+            os.remove(os.path.join(self.backups, f))
+        for ms in (1, 2, 3):
+            self.assertTrue(self.save(buttons=self.buttons(b3={"kind": "macro", "steps": [{"t": "delay", "ms": ms}]}))["ok"])
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual(self.mouse()["buttons"][3]["steps"], self.STEPS)
 
     def test_pulling_the_cable_in_the_middle_is_told(self):
         def pull(_sim, feature, fn, _p):

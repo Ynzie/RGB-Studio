@@ -85,6 +85,8 @@ def crc16(data, crc=0xFFFF):
 
 
 class Mouse:
+    _tag = 7                              # the last request's number, of all mice
+
     def __init__(self, hidmod, path, idx, pid):
         self.h = hidmod.device()
         self.h.open_path(path)
@@ -92,7 +94,6 @@ class Mouse:
         self.pid = pid
         self.feat = {}
         self._unit = None
-        self._tag = 7
 
     def close(self):
         try:
@@ -103,8 +104,8 @@ class Mouse:
     def call(self, index, fn, params=b"", timeout=1.0):
         # Each request has another number than the ones before (8 to 15), or a
         # late answer to one that was given up would count for the next.
-        self._tag = self._tag + 1 if self._tag < 15 else 8
-        what = (fn << 4) | self._tag
+        Mouse._tag = Mouse._tag + 1 if Mouse._tag < 15 else 8
+        what = (fn << 4) | Mouse._tag
         msg = bytes([0x11, self.idx, index, what]) + bytes(params)
         try:
             self.h.write(msg + bytes(20 - len(msg)))
@@ -753,7 +754,10 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
     for p in profiles:
         sec = old if p == cur else _read_for_save(m, i, desc, p)
         if not sec or not crc_order(sec):
-            unsure = True
+            # A blank one that we never wrote to was never in use. One of ours
+            # may be blank because a save broke off.
+            if not _blank(sec) or os.path.exists(os.path.join(backup_dir, f"{prefix}{p}.bin")):
+                unsure = True
             continue
         if desc["format"] == 7:           # all that may be a binding, but our own buttons
             links = range(base + 4 * n if p == cur else base, END7_OFF, 4)
@@ -969,6 +973,13 @@ def save(m, req, backup_dir):
     new = bytearray(old)
     (_fill7 if fmt == 7 else _fill_older)(m, new, req)
     prefix = _backup_prefix(m, fmt)
+    if fmt == 7 and not os.path.exists(os.path.join(backup_dir, f"{prefix}{sector}.bin")):
+        # Its macros first: they may be ours from another PC, and be written over.
+        for s in _linked7(old) - set(directory(m, i, desc)):
+            if 0 < s < desc["sectors"]:
+                data = _read_for_save(m, i, desc, s)
+                if not _blank(data):
+                    _backup(backup_dir, prefix, s, data)
     bk = _backup(backup_dir, prefix, sector, old)
     buttons = req.get("buttons")
     if buttons is not None:
@@ -1015,6 +1026,9 @@ def restore(m, backup_dir):
     def file(s):
         return os.path.join(backup_dir, f"{prefix}{s}.bin")
 
+    if fmt == 7:                                       # first what broke off, whatever is in use now
+        who = mouse_id(m, fmt)
+        sector = next((s for w, s in _unfinished if w == who and os.path.exists(file(s))), sector)
     if not os.path.exists(file(sector)):
         sector = next((s for s in _broken_profiles(m, i, desc) if os.path.exists(file(s))), None)
     if sector is None:
@@ -1033,11 +1047,16 @@ def restore(m, backup_dir):
     return {"restored": True}
 
 
+def _linked7(profile):
+    """The macro sectors that a format 7 profile may link to."""
+    return {profile[o + 1] for o in range(BTN7_OFF, END7_OFF, 4) if profile[o] == 0x00}
+
+
 def _restore_macros7(m, i, desc, profile, file):
     """Puts back the macros that the profile links to, if we had to take their
     sectors. Fails if one can't be: it can be pressed again."""
     taken = set(directory(m, i, desc)) | {0}
-    for s in sorted({profile[o + 1] for o in range(BTN7_OFF, END7_OFF, 4) if profile[o] == 0x00} - taken):
+    for s in sorted(_linked7(profile) - taken):
         if s < desc["sectors"] and os.path.exists(file(s)):
             with open(file(s), "rb") as f:
                 data = f.read()
