@@ -3,10 +3,6 @@ param([string]$New, [string]$Smoke, [string]$Out)
 . (Join-Path $PSScriptRoot 'smoke-desktop.ps1')
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $exe = Join-Path $ownFolder 'RGB Studio.exe'
-$video = Join-Path $env:PUBLIC 'v.avi'; New-Video $video ([Drawing.Color]::FromArgb(20, 170, 90))
-$image = Join-Path $env:PUBLIC 'v.png'; New-Picture $image ([Drawing.Color]::FromArgb(230, 20, 120))
-[void](Invoke-Setup (Resolve-Path $New).Path '/S')
-Stop-Desktop; [void](Start-Desktop)
 $look = Join-Path $env:TEMP 'look.ps1'
 [IO.File]::WriteAllText($look, @'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -16,23 +12,22 @@ $w = [D]::GetSystemMetrics(0); $h = [D]::GetSystemMetrics(1)
 $b = New-Object Drawing.Bitmap $w, $h; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size)
 "fresh ${w}x$h virtual $([Windows.Forms.SystemInformation]::VirtualScreen): " + ((@(100,100),@(1000,700),@(1100,100),@(100,800),@(1500,900) | % { $x=[math]::Min($_[0],$w-1); $y=[math]::Min($_[1],$h-1); $c=$b.GetPixel($x,$y); "$x,$y=$($c.R)/$($c.G)/$($c.B)" }) -join '  ')
 '@)
+Add-Type 'using System; using System.Runtime.InteropServices; public static class P { [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t); }'
 function Look($what) {
   Write-Host "== $what, process says $([Desktop]::Screen())"
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $look | Write-Host
-  $f = Join-Path $Out 'x.png'; Save-Screenshot $f; $b = New-Object Drawing.Bitmap $f
-  Write-Host "own $($b.Size): " (Get-Share ([Drawing.Color]::FromArgb(20, 170, 90)) 60) (Get-Share ([Drawing.Color]::FromArgb(230, 20, 120)))
-  $b.Dispose()
-  foreach ($p in Get-Player) { foreach ($w in [Desktop]::WindowsOf($p.Id)) { Write-Host "   $($p.Id) $([Desktop]::Path($w) -join ' < ') $([Native]::RectOf($w)) visible $([Native]::IsWindowVisible($w))" } }
+  $progman = [P]::FindWindow('Progman', $null)
+  Write-Host "   Progman $([Native]::RectOf($progman))"
+  foreach ($c in 'SHELLDLL_DefView', 'WorkerW') { $w = [P]::FindWindowEx($progman, [IntPtr]::Zero, $c, $null); if ($w -ne [IntPtr]::Zero) { Write-Host "   $c $([Native]::RectOf($w))" } }
+  Write-Host "   taskbar $([Native]::RectOf([P]::FindWindow('Shell_TrayWnd', $null)))"
 }
-Write-Host ([Desktop]::Screens() -join ' ')
-$run = { param($file) Start-WithoutAdmin "`"$player`" run-video `"$file`" --no-tray --monitor \\.\DISPLAY1" }
-foreach ($file in $image, $video) {
-  Write-Host "######## $file"
-  $id = & $run $file; Start-Sleep 8; [void][Desktop]::Clear(); Start-Sleep 1
+foreach ($kind in 'the runner''s Explorer', 'the lowered one') {
+  Write-Host "######## $kind"
+  if ($kind -like '*lowered*') { Stop-Desktop; [void](Start-Desktop) }
+  [void][Desktop]::Clear(); Start-Sleep 1
   Look 'at first'
-  foreach ($size in '1920x1080', '1280x720', '1024x768') {
-    Write-Host "set $size : $([Desktop]::SetScreen($size))"; Start-Sleep 5; [void][Desktop]::Clear(); Start-Sleep 1; Look $size
-    if ($size -eq '1920x1080') { Start-Sleep 20; Look 'later'; Stop-Process -Id $id -Force; Start-Sleep 1; $id = & $run $file; Start-Sleep 8; Look 'started there' }
-  }
-  Stop-Process -Id $id -Force; Start-Sleep 2; Look 'without'
+  Write-Host ([Desktop]::SetScreen('1920x1080')); Start-Sleep 3; [void][Desktop]::Clear(); Start-Sleep 1; Look 'a moment later'
+  Start-Sleep 20; Look 'later'
+  Stop-Desktop; [void](Start-Desktop); [void][Desktop]::Clear(); Start-Sleep 3; Look 'a new Explorer in this resolution'
+  Write-Host ([Desktop]::SetScreen('1024x768')); Start-Sleep 5; Look 'back'
 }
