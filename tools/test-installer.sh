@@ -56,6 +56,8 @@ C
 #   "gone" it waits until the file is deleted, and makes it anew.
 #   Without arguments it just stays for a minute.
 #   third-time.exe: fails twice, then ends well.
+#   powershell.exe: ends with the number in C:\says, and leaves in C:\asked for
+#   which player it was asked.
 helpers() {
   cat > "$WORK/hold.c" <<'C'
 #include <windows.h>
@@ -87,8 +89,20 @@ int main(void) {
   return tries < 2;
 }
 C
+  cat > "$WORK/powershell.c" <<'C'
+#include <windows.h>
+#include <stdio.h>
+int main(void) {
+  char path[MAX_PATH] = ""; int code = 1;
+  FILE *file = fopen("C:\\says", "r");
+  if (file) { fscanf(file, "%d", &code); fclose(file); }
+  GetEnvironmentVariableA("RGB_STUDIO_PLAYER", path, MAX_PATH);
+  if ((file = fopen("C:\\asked", "w"))) { fputs(path, file); fclose(file); }
+  return code;
+}
+C
   local name
-  for name in hold third-time; do
+  for name in hold third-time powershell; do
     x86_64-w64-mingw32-gcc -O1 -s -mwindows -o "$WORK/$name.exe" "$WORK/$name.c" -lshell32 || exit 1
   done
 }
@@ -458,15 +472,37 @@ case_new-over-new-all-users() {
   check "shared desktop shortcut" link_leads_to "$shared_desktop" "$folder"
   check "no shortcuts for one user" test ! -e "$desktop" -a ! -e "$menu"
 }
-case_other-player() { # another program with the name of the wallpaper player
+# A program with the name of the wallpaper player runs. Whose it is and closing it
+# is up to PowerShell, which isn't here (see run). So this only shows that the
+# installer goes on without it, and what it makes of each answer, which a stand-in
+# gives. The real thing is in tools/smoke-upgrade.ps1.
+case_other-player() {
+  local folder="C:\\Pat's Apps\\RGB Studio" at
   mkdir -p "$PREFIX/drive_c/other"
   cp "$WORK/hold.exe" "$PREFIX/drive_c/other/frame-tools.exe"
-  setup "$NEW" /S
+  setup "$NEW" "/S /D=$folder"
   run_hidden 'C:\other\frame-tools.exe'
   check "it runs" wait_for running 'frame-tools.exe'
   update
-  new_version "$OWN_FOLDER" HKCU; own_links "$OWN_FOLDER"
+  new_version "$folder" HKCU; own_links "$folder"
   check "it still does" running 'frame-tools.exe'
+  check "without PowerShell: said so" log_has "couldn't look for wallpaper players that were left (error), going on"
+  for at in "$PREFIX"/drive_c/windows/sys*/WindowsPowerShell/v1.0; do cp "$WORK/powershell.exe" "$at/"; done
+  answered() { # number, line
+    win wineserver -k; sleep 1 # the app, which would have to be waited for
+    run_hidden 'C:\other\frame-tools.exe'
+    wait_for running 'frame-tools.exe' || fail "the stand-in didn't start"
+    rm -f "$data/install.log" "$PREFIX/drive_c/asked"
+    echo "$1" > "$PREFIX/drive_c/says"
+    update
+    check "answer $1: $2" log_has "$2"
+    check "answer $1: only one line about it" test "$(iconv -f utf-16 -t utf-8 "$data/install.log" | grep -c 'player\|frame-tools')" = 1
+    check "answer $1: asked for the one in the app's folder" test "$(cat "$PREFIX/drive_c/asked")" = "$folder\\resources\\bin\\frame-rust\\frame-tools.exe"
+  }
+  answered 100 'a frame-tools.exe of another program goes on'
+  answered 101 'closed a wallpaper player that was left'
+  answered 102 "a wallpaper player that was left can't be closed, going on"
+  answered 1 "couldn't look for wallpaper players that were left (1), going on"
 }
 case_both-kinds() { # v1.1.1 for all users and once more for this one
   local folder='C:\Program Files\RGB Studio'

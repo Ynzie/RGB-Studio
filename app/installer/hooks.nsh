@@ -165,7 +165,8 @@ FunctionEnd
 ; The wallpaper players end with the app, a moment later. One that doesn't is
 ; closed here, but only one of this folder: anyone can have a frame-tools.exe
 ; of their own. The path goes to PowerShell in a variable, as it can have an
-; apostrophe in it.
+; apostrophe in it. The answer is 100 if there is none, 101 if it was closed and
+; 102 if it still runs.
 Function ${UN}StopPlayers
   ${For} $1 1 12
     nsis_tauri_utils::FindProcess "frame-tools.exe"
@@ -176,13 +177,15 @@ Function ${UN}StopPlayers
     Sleep 250
   ${Next}
   System::Call 'kernel32::SetEnvironmentVariable(t "RGB_STUDIO_PLAYER", t "$INSTDIR\resources\bin\frame-rust\frame-tools.exe")'
-  nsExec::Exec /TIMEOUT=${READER_LIMIT} '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$mine = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq $$env:RGB_STUDIO_PLAYER }); $$mine | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }; exit 100 + $$mine.Count"'
+  nsExec::Exec /TIMEOUT=${READER_LIMIT} '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$find = { Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:RGB_STUDIO_PLAYER } }; $$mine = @(& $$find); if ($$mine.Count -eq 0) { exit 100 }; $$mine | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }; foreach ($$n in 1..12) { if (-not (& $$find)) { exit 101 }; Start-Sleep -Milliseconds 250 }; exit 102"'
   Pop $0
   !if "${UN}" == ""
     ${If} $0 == "100"
       ${Log} "a frame-tools.exe of another program goes on"
-    ${ElseIf} $0 > 100
+    ${ElseIf} $0 == "101"
       ${Log} "closed a wallpaper player that was left"
+    ${ElseIf} $0 == "102"
+      ${Log} "a wallpaper player that was left can't be closed, going on"
     ${Else}
       ${Log} "couldn't look for wallpaper players that were left ($0), going on"
     ${EndIf}
