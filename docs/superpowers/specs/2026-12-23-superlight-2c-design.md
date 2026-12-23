@@ -43,4 +43,5 @@ An unused speed is written as 0, as in the older formats (inferred: all five wer
 - **Late answers.** Each request has its own number, so that a late answer to an earlier one isn't taken for the next.
 - **Another profile after a broken save.** If the mouse went on to another one, Save and Restore still go to the one that broke, and select it again.
 - **Macros.** All of 112 to 207 is searched for links to macro sectors, so that none is overwritten. A macro goes into a sector nothing uses, so the old profile stays whole until the new one is written. Buttons are only sent when one changed.
+- **Restoring macros.** They come before the profile. If another profile has its own macro in that sector by now, the original goes to a blank sector and is linked there.
 - **The battery** is asked once a minute while the page is shown, with a command that only reads.

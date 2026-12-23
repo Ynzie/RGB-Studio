@@ -1022,11 +1022,11 @@ describe('a mouse with profile format 7', () => {
 
   test('the arrow keys change the speed', async (t) => {
     const page = await tab(t);
-    for (const [selector, key, result] of [['.dval', 'ArrowUp', '1610'], ['.dval', 'ArrowDown', '1600'],
-      ['.dslide', 'ArrowRight', '1650'], ['.dslide', 'ArrowLeft', '1600']]) {
+    await page.click('.splitxy');
+    for (const [selector, key, result] of [['.dval', 'ArrowUp', '1630 × 1600'], ['.dval', 'ArrowDown', '1600'],
+      ['.dslide', 'ArrowRight', '1750 × 1600'], ['.dslide', 'ArrowLeft', '1600'], ['.dvaly', 'ArrowUp', '1600 × 1630']]) {
       await page.focus(selector);
-      await page.keyboard.press(key);
-      if (selector === '.dval') await page.keyboard.press('Enter');
+      for (let n = 0; n < 3; n++) await page.keyboard.press(key);
       assert.equal((await chips(page))[2], result);
     }
   });

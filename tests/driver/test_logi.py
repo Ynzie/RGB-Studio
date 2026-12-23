@@ -640,6 +640,44 @@ class Saving(DriverTest):
         self.assertTrue(self.restore()["ok"])
         self.assertEqual((self.changed(), self.sim.sectors[2], self.sim.current), ({}, second, 1))
 
+    def test_restore_leaves_a_macro_alone_that_another_profile_has_by_now(self):
+        theirs, original = (signed(bytes([0x43, 0, k, 0xFF]) + bytes(249)) for k in (4, 5))
+        for rest in (blank(), theirs):          # with and without room for ours
+            with self.subTest(room=rest == blank()):
+                mine, other = profile7(), profile7("03030000")
+                mine[60:64] = other[64:68] = b"\0\x0f\0\0"
+                self.sim.sectors.update({k: blank() for k in range(6, 15)})
+                self.sim.sectors.update({1: signed(mine), 2: new_mouse().sectors[2], 15: original})
+                self.assertTrue(self.save(cableHz=500)["ok"])
+                self.sim.sectors.update({2: signed(other), 15: theirs})
+                self.sim.sectors.update({k: rest for k in range(6, 15)})
+                self.sim.log.clear()
+                answer = self.restore()
+                self.assertEqual(self.sim.sectors[15], theirs)
+                self.assertEqual(self.sim.sectors[2], signed(other))
+                if rest == blank():
+                    self.assertTrue(answer["ok"])
+                    self.assertEqual(self.sim.sectors[14], original)
+                    self.assertEqual(self.changed(signed(mine)), {61: 14})
+                else:
+                    self.assertIn("no free space", answer["error"])
+                    self.assertEqual(self.sim.writes, [])
+
+    def test_a_restore_that_broke_off_goes_on_where_it_was(self):
+        for then in ("restore", "save"):
+            with self.subTest(then):
+                self.sim.sectors[1] = signed(profile7())
+                self.sim.current = 2
+                self.save(cableHz=250)
+                second = self.sim.sectors[2]
+                self.sim.current = 1
+                self.save(cableHz=500)
+                self.once(ONBOARD, 8, lambda sim: setattr(sim, "asleep_until", None))
+                self.assertFalse(self.restore()["ok"])
+                self.sim.asleep_until, self.sim.current = 0, 2
+                self.assertTrue((self.restore() if then == "restore" else self.save(cableHz=1000))["ok"])
+                self.assertEqual((self.changed(), self.sim.sectors[2], self.sim.current), ({}, second, 1))
+
     def test_macros_can_be_changed_for_ever_beside_blank_profiles(self):
         self.sim.sectors.update({k: blank() for k in range(2, 6)})
         for ms in range(1, 30):

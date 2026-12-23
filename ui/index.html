@@ -2494,8 +2494,14 @@ function renderPerfView(view, m) {
         </div>
       </div>
     </div>`;
-  const setVal = (v) => { e.dpis[e.sel] = snap(v); if (newer && !split) e.dpiY[e.sel] = snapDpi(rngY, e.dpis[e.sel]); renderPeriph(); };
-  const setY = (v) => { e.dpiY[e.sel] = snapDpi(rngY, +v || rngY.min); renderPeriph(); };
+  const redraw = () => { // the control in use stays in use, for the next press of a key
+    const at = ['.dvaly', '.dval', '.dslide'].find((c) => document.activeElement && document.activeElement.matches(c));
+    renderPeriph();
+    const el = at && $('#periphGrid ' + at);
+    if (el) el.focus();
+  };
+  const setVal = (v) => { e.dpis[e.sel] = snap(v); if (newer && !split) e.dpiY[e.sel] = snapDpi(rngY, e.dpis[e.sel]); redraw(); };
+  const setY = (v) => { e.dpiY[e.sel] = snapDpi(rngY, +v || rngY.min); redraw(); };
   view.querySelectorAll('.chip-dpi').forEach((c) => { c.onclick = () => { e.sel = +c.dataset.k; renderPeriph(); }; });
   const add = view.querySelector('.chip-add');
   if (add) add.onclick = () => { e.dpis.push(snap(Math.min(rng.max, (e.dpis[e.dpis.length - 1] || 800) * 2)));
