@@ -282,6 +282,26 @@ function Show-Load($what, [int]$id) {
 function Show-PlayerLogs {
   foreach ($log in Get-ChildItem $data -Filter 'wallpaper-*.log') { Write-Host "  $($log.Name):"; Show-Log $log.Name }
 }
+# Waits for the window of the next player, a scene's, to become visible, and looks
+# at once whether the scene was loaded by then, by what the player says before it
+# draws. On a slow machine that look may come late and miss a window that was
+# visible too early, but it never blames one that wasn't. `how` tells how often
+# the window was seen while it was hidden.
+function Wait-FirstPicture($before) {
+  $hidden = 0
+  $end = (Get-Date).AddSeconds(40)
+  while ((Get-Date) -lt $end) {
+    foreach ($id in @(Get-Player | Where-Object { $_.Id -ne $before } | ForEach-Object { $_.Id })) {
+      $window = [Desktop]::WindowsOf($id) | Where-Object { [Desktop]::Path($_)[0] -like 'FrameRustWallpaperWindow_*' } | Select-Object -First 1
+      if (-not $window) { continue }
+      if (-not [Native]::IsWindowVisible($window)) { $hidden++; continue }
+      $said = @(Get-ChildItem $data -Filter 'wallpaper-*.log' | ForEach-Object { Read-Log $_.Name })
+      return @{ loaded = [bool]($said -match '^Target FPS '); how = "seen $hidden times while it was hidden, then visible; the log had $($said.Count) lines" }
+    }
+    Start-Sleep -Milliseconds 5
+  }
+  @{ loaded = $false; how = "never visible, seen $hidden times while it was hidden" }
+}
 function Get-Starts { @((Read-Log 'app.log') -match ' wallpaper player started on ').Count }
 
 $parts = [ordered]@{
@@ -381,8 +401,12 @@ $parts = [ordered]@{
     Test-Seen 'preset' $colors.preset
   }
   'a scene' = {
+    $before = (Get-Player).Id
     Select-Wallpaper 'Smoke Scene'
+    $first = Wait-FirstPicture $before
+    Check 'its window can''t be seen before it is loaded' $first.loaded $first.how
     Check 'the tab says that it plays' (Wait-State 'Smoke Scene' 'on') (Read-Rows)
+    Check 'and only then: its window is there by now' (Get-WallpaperWindow (Get-Player).Id)
     $script:last = Test-Player 'scene'
     Test-Seen 'scene' $colors.scene
     Show-PlayerLogs

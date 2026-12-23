@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::future::{poll_fn, Future};
+use std::future::{pending, poll_fn, Future};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -49,6 +49,9 @@ const DESKTOP: Duration = Duration::from_secs(2);
 /// From the end of a player to the next one on the same monitor: its browser
 /// helpers go a moment later.
 const GAP: Duration = Duration::from_millis(500);
+
+/// Among a player's arguments if its window stays hidden until its first picture.
+pub const READY_EVENT: &str = "--ready-event";
 
 const PANICKED: &str = "RGB Studio had a problem with this wallpaper.";
 
@@ -94,6 +97,16 @@ pub trait Player: Send {
     /// After its end: why, for the user, if the host knows.
     fn why(&self) -> Option<String> {
         None
+    }
+    /// Becomes true with its first picture on the desktop. None if there is
+    /// nothing to wait for.
+    fn shown(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+    /// After its end: it had all the time it could need and showed nothing, so
+    /// that another try is no use.
+    fn hopeless(&self) -> bool {
+        false
     }
 }
 
@@ -170,6 +183,16 @@ async fn caught<F: Future>(work: F) -> Result<F::Output, Box<dyn Any + Send>> {
         step.map_or_else(|panic| Poll::Ready(Err(panic)), |poll| poll.map(Ok))
     })
     .await
+}
+
+/// Returns when it is there. Never if there is nothing to wait for.
+async fn first_picture(shown: &mut Option<watch::Receiver<bool>>) {
+    if let Some(shown) = shown {
+        if shown.wait_for(|shown| *shown).await.is_ok() {
+            return;
+        }
+    }
+    pending().await
 }
 
 impl Players {
@@ -605,7 +628,10 @@ impl Keeper {
             }
         }
         players.log(&format!("wallpaper player started on {device}: {what}"));
-        self.show(wish, State::Playing);
+        let mut shown = player.shown();
+        if shown.is_none() {
+            self.show(wish, State::Playing);
+        }
 
         let by_itself = loop {
             tokio::select! {
@@ -616,9 +642,22 @@ impl Keeper {
                         break None;
                     }
                 }
+                () = first_picture(&mut shown) => {
+                    shown = None;
+                    self.show(wish, State::Playing);
+                }
             }
         };
-        let ran = since.elapsed();
+        let hopeless = by_itself.is_some() && player.hopeless();
+        if hopeless {
+            self.attempt.quick = TRIES - 1;
+        }
+        // Without a picture, the time it took doesn't make it one that works.
+        let ran = if hopeless {
+            Duration::ZERO
+        } else {
+            since.elapsed()
+        };
         let (code, how) = match by_itself {
             Some(code) => (code, "ended by itself"),
             None => {
@@ -735,9 +774,19 @@ fn arguments(
     let muted = choice.muted || silent;
     let (fps, volume) = (choice.fps.to_string(), choice.volume.to_string());
     let mut args: Vec<OsString> = Vec::new();
+    // Has the player hide its window until there is something in it. What
+    // follows is the name of an event that it sets then. We look at the window
+    // instead, and without a name it looks for no event. Not for videos: mpv
+    // can stop for good in a window that is hidden at first.
+    let hidden = [READY_EVENT, ""].map(OsString::from);
+    let gif = |file: &Path| {
+        file.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+    };
     match item.kind {
         Kind::Scene => {
             args.extend(["run-scene".into(), play.into()]);
+            args.extend(hidden);
             args.extend(["--fps", &fps, "--we-assets"].map(Into::into));
             args.push(engine?.into());
             if muted {
@@ -745,6 +794,15 @@ fn arguments(
             } else {
                 args.extend(["--volume", &volume].map(Into::into));
             }
+        }
+        // Shown by a browser, without mpv.
+        Kind::Image => {
+            args.extend(["run-video".into(), play.into()]);
+            args.extend(hidden);
+        }
+        Kind::Video if gif(play) => {
+            args.extend(["run-video".into(), play.into()]);
+            args.extend(hidden);
         }
         // Silent unless it is told otherwise. Without a name of a graphics card
         // it takes the one that saves power, which often isn't the monitor's;
@@ -756,9 +814,9 @@ fn arguments(
                 args.extend(["--volume", &volume, "--unmute"].map(Into::into));
             }
         }
-        Kind::Image => args.extend(["run-video".into(), play.into()]),
         Kind::Web => {
             args.extend(["run-web".into(), play.into()]);
+            args.extend(hidden);
             args.extend(["--fps", &fps].map(Into::into));
             // It knows no volume.
             if muted || choice.volume == 0 {
@@ -767,6 +825,7 @@ fn arguments(
         }
         Kind::Live2d => {
             args.extend(["run-live2d".into(), play.into()]);
+            args.extend(hidden);
             args.extend(["--fps", &fps].map(Into::into));
         }
         Kind::Application | Kind::Unknown => return None,
@@ -826,6 +885,9 @@ mod tests {
         why: Option<String>,
         /// How long it takes to end when it is killed.
         dying: Duration,
+        /// Whether its first picture is there.
+        shown: watch::Sender<bool>,
+        hopeless: bool,
     }
 
     impl Life {
@@ -878,6 +940,16 @@ mod tests {
             assert!(!self.life.runs(), "asked while it runs");
             self.life.why.clone()
         }
+
+        fn shown(&self) -> Option<watch::Receiver<bool>> {
+            let shown = self.life.shown.subscribe();
+            let already = *shown.borrow();
+            (!already).then_some(shown)
+        }
+
+        fn hopeless(&self) -> bool {
+            self.life.hopeless
+        }
     }
 
     impl Drop for FakePlayer {
@@ -903,6 +975,9 @@ mod tests {
         looking: Mutex<Option<mpsc::Receiver<()>>>,
         starting: Mutex<Duration>,
         dying: Mutex<Duration>,
+        /// The next ones take their time until there is something to see.
+        slow: Mutex<bool>,
+        hopeless: Mutex<bool>,
         /// What must never happen.
         wrong: Mutex<Vec<String>>,
     }
@@ -965,6 +1040,8 @@ mod tests {
                 ended_at: Mutex::default(),
                 why: lock(&self.why).clone(),
                 dying: *lock(&self.dying),
+                shown: watch::Sender::new(!*lock(&self.slow)),
+                hopeless: *lock(&self.hopeless),
             });
             lock(&self.lives).push(life.clone());
             let panics = lock(&self.panics).take();
@@ -1215,6 +1292,7 @@ mod tests {
         let web = rig.item("3", "web", "index.html");
         let live2d = rig.item("4", "live2d", "cat.model3.json");
         let picture = rig.file("sea.png");
+        let moving = rig.file("waves.GIF");
         let engine = lock(&rig.host.engine).clone().unwrap();
         let text = |path: &Path| path.to_str().unwrap().to_string();
         let (engine, file) = (text(&engine), text(&video.join("rain.mp4")));
@@ -1223,12 +1301,12 @@ mod tests {
         let loud = |c: &mut Choice| (c.muted, c.volume, c.fps) = (false, 70, 60);
         let at_zero = |c: &mut Choice| (c.muted, c.volume, c.fps) = (false, 0, 15);
         type Set<'a> = &'a dyn Fn(&mut Choice);
-        let cases: [(&Path, Set, String); 13] = [
+        let cases: [(&Path, Set, String); 14] = [
             (
                 &scene,
                 &quiet,
                 format!(
-                    "run-scene|{}|--fps|30|--we-assets|{engine}|--mute",
+                    "run-scene|{}|--ready-event||--fps|30|--we-assets|{engine}|--mute",
                     text(&scene)
                 ),
             ),
@@ -1236,7 +1314,7 @@ mod tests {
                 &scene,
                 &loud,
                 format!(
-                    "run-scene|{}|--fps|60|--we-assets|{engine}|--volume|70",
+                    "run-scene|{}|--ready-event||--fps|60|--we-assets|{engine}|--volume|70",
                     text(&scene)
                 ),
             ),
@@ -1244,7 +1322,7 @@ mod tests {
                 &scene,
                 &at_zero,
                 format!(
-                    "run-scene|{}|--fps|15|--we-assets|{engine}|--volume|0",
+                    "run-scene|{}|--ready-event||--fps|15|--we-assets|{engine}|--volume|0",
                     text(&scene)
                 ),
             ),
@@ -1254,33 +1332,50 @@ mod tests {
                 &loud,
                 format!("run-video|{file}|--adapter||--volume|70|--unmute"),
             ),
-            (&picture, &quiet, format!("run-video|{}", text(&picture))),
-            (&picture, &loud, format!("run-video|{}", text(&picture))),
+            (
+                &moving,
+                &quiet,
+                format!("run-video|{}|--ready-event|", text(&moving)),
+            ),
+            (
+                &picture,
+                &quiet,
+                format!("run-video|{}|--ready-event|", text(&picture)),
+            ),
+            (
+                &picture,
+                &loud,
+                format!("run-video|{}|--ready-event|", text(&picture)),
+            ),
             (
                 &web,
                 &quiet,
-                format!("run-web|{}|--fps|30|--mute", text(&web)),
+                format!("run-web|{}|--ready-event||--fps|30|--mute", text(&web)),
             ),
-            (&web, &loud, format!("run-web|{}|--fps|60", text(&web))),
+            (
+                &web,
+                &loud,
+                format!("run-web|{}|--ready-event||--fps|60", text(&web)),
+            ),
             (
                 &web,
                 &at_zero,
-                format!("run-web|{}|--fps|15|--mute", text(&web)),
+                format!("run-web|{}|--ready-event||--fps|15|--mute", text(&web)),
             ),
             (
                 &live2d,
                 &quiet,
-                format!("run-live2d|{}|--fps|30", text(&live2d)),
+                format!("run-live2d|{}|--ready-event||--fps|30", text(&live2d)),
             ),
             (
                 &live2d,
                 &loud,
-                format!("run-live2d|{}|--fps|60", text(&live2d)),
+                format!("run-live2d|{}|--ready-event||--fps|60", text(&live2d)),
             ),
             (
                 &live2d,
                 &at_zero,
-                format!("run-live2d|{}|--fps|15", text(&live2d)),
+                format!("run-live2d|{}|--ready-event||--fps|15", text(&live2d)),
             ),
         ];
         for (path, set, own) in cases {
@@ -1350,6 +1445,57 @@ mod tests {
             let line = format!("started on \\\\.\\DISPLAY1: {said}\n");
             assert!(log.contains(&line), "{log}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_plays_once_its_first_picture_is_there() {
+        let mut rig = Rig::new(&["a"]);
+        rig.begin().await;
+        *lock(&rig.host.slow) = true;
+        rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+        rig.apply().await;
+        while rig.events.try_recv().is_ok() {}
+        // Whatever happens until then: it is still the same start.
+        rig.apply().await;
+        rig.players.monitors_changed().await;
+        sleep(secs(60)).await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("waiting", 1));
+        assert!(rig.events.try_recv().is_err());
+        rig.last("a").shown.send_replace(true);
+        sleep(ms(10)).await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("playing", 1));
+        rig.apply().await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("playing", 1));
+
+        // One that ends before is started again, like any other.
+        assert_eq!(rig.comes_back("a", 1).await, Some(2));
+        assert_eq!(rig.state("a"), "waiting");
+        rig.pick("a", None);
+        rig.apply().await;
+        assert_eq!((rig.state("a").as_str(), rig.running()), ("none", 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_never_shows_anything_has_failed_at_once() {
+        let rig = Rig::new(&["a"]);
+        rig.begin().await;
+        (*lock(&rig.host.slow), *lock(&rig.host.hopeless)) = (true, true);
+        *lock(&rig.host.why) = Some("Can't draw it.".into());
+        rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+        rig.apply().await;
+        // Longer than a quick end takes.
+        sleep(secs(200)).await;
+        assert_eq!(rig.comes_back("a", 1).await, None);
+        assert_eq!(
+            (rig.error("a").as_str(), rig.starts("a")),
+            ("Can't draw it.", 1)
+        );
+        rig.players.retry("a").await;
+        sleep(secs(1)).await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("waiting", 2));
+        rig.last("a").shown.send_replace(true);
+        sleep(secs(1)).await;
+        assert_eq!(rig.state("a"), "playing");
     }
 
     #[tokio::test(start_paused = true)]

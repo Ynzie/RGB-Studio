@@ -543,6 +543,67 @@ fn has_no_video(log: &Path) -> bool {
     said.lines().any(|line| line.contains("] vo=None "))
 }
 
+/// How often to look for a player's first picture.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// A scene that is loaded is drawn at once, but the graphics driver may have
+/// much to prepare for that.
+const DRAWN_WITHIN: Duration = Duration::from_secs(30);
+/// Large scenes on a slow disk take their time.
+const LOADED_WITHIN: Duration = Duration::from_secs(180);
+
+const NOT_DRAWN: &str = "The player can't draw this wallpaper.";
+const NOT_LOADED: &str = "The player didn't get this wallpaper loaded within three minutes.";
+
+/// Waits for the first picture of a player that hides its window until then. It
+/// goes on by itself if it never gets one, and nobody would know. The looks are
+/// counted, not the time: that also passes while the PC sleeps.
+#[derive(Default)]
+struct FirstPicture {
+    looks: u32,
+    /// The look at which it had loaded.
+    loaded: Option<u32>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Nothing,
+    Picture,
+    /// There won't be one any more. Why, for the user.
+    GivenUp(&'static str),
+}
+
+impl FirstPicture {
+    fn look(&mut self, visible: bool, loaded: bool) -> Seen {
+        if visible {
+            return Seen::Picture;
+        }
+        let looks = |time: Duration| (time.as_millis() / LOOK_EVERY.as_millis()) as u32;
+        self.looks += 1;
+        if loaded {
+            self.loaded.get_or_insert(self.looks);
+        }
+        match self.loaded {
+            Some(at) if self.looks - at >= looks(DRAWN_WITHIN) => Seen::GivenUp(NOT_DRAWN),
+            None if self.looks >= looks(LOADED_WITHIN) => Seen::GivenUp(NOT_LOADED),
+            _ => Seen::Nothing,
+        }
+    }
+}
+
+/// Whether the player has said the last thing before it draws a scene.
+fn has_loaded(log: &Path) -> bool {
+    let said = end_of(log).unwrap_or_default();
+    said.lines().any(|line| line.starts_with("Target FPS "))
+}
+
+/// The last thing that went wrong with drawing. It says so for each picture.
+fn drawing_trouble(log: &Path) -> Option<String> {
+    let said = end_of(log)?;
+    let of_line = |line: &str| Some(line.split_once(" render warning: ")?.1.trim().to_string());
+    let said = said.lines().rev().find_map(of_line)?;
+    Some(said.chars().take(MAX_REASON).collect())
+}
+
 /// The player prints an error of WebView2 as its source code has it.
 fn for_people(said: &str) -> String {
     let mut text = said;
@@ -571,10 +632,11 @@ mod this_pc {
     use crate::job::Job;
     use crate::paths::Paths;
     use async_trait::async_trait;
-    use rgb_core::wallpapers::players::{HostError, Player};
+    use rgb_core::wallpapers::players::{HostError, Player, READY_EVENT};
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use tokio::time::{sleep_until, Instant};
+    use tokio::sync::watch;
+    use tokio::time::{sleep, sleep_until, Instant};
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -585,7 +647,8 @@ mod this_pc {
         RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetClassNameW, GetDesktopWindow, GetWindowThreadProcessId,
+        EnumChildWindows, GetClassNameW, GetDesktopWindow, GetWindowLongPtrW,
+        GetWindowThreadProcessId, GWL_STYLE, WS_VISIBLE,
     };
 
     const PLAYER: &str = "bin/frame-rust/frame-tools.exe";
@@ -689,6 +752,10 @@ mod this_pc {
         log: Option<PathBuf>,
         /// When to look whether there is a video. None once that is done.
         look: Option<Instant>,
+        /// None once there is one, and for those that show their window at once.
+        first: Option<FirstPicture>,
+        shown: watch::Sender<bool>,
+        given_up: bool,
         why: Option<String>,
     }
 
@@ -714,10 +781,14 @@ mod this_pc {
                 .store
                 .log(&format!("wallpaper player without a log: {e}"));
         }
+        let hidden = args.iter().any(|arg| arg == READY_EVENT);
         Ok(Running {
             log: started.log_error.is_none().then_some(log),
             started,
             look: Some(Instant::now() + VIDEO_WITHIN),
+            first: hidden.then(FirstPicture::default),
+            shown: watch::Sender::new(!hidden),
+            given_up: false,
             why: None,
         })
     }
@@ -733,11 +804,42 @@ mod this_pc {
             let read = blocking(move || user.with_rights(|| read(&log)).ok());
             read.await.ok().flatten()
         }
+
+        /// Until its first picture is there, or it is ended for having none, or
+        /// has ended.
+        async fn first_picture(&mut self) {
+            while let Some(first) = &self.first {
+                let loaded = first.loaded.is_some();
+                tokio::select! {
+                    biased;
+                    _ = self.started.wait() => break,
+                    () = sleep(LOOK_EVERY) => {}
+                }
+                let id = self.started.id();
+                let visible = blocking(move || shows_wallpaper(id)).await == Ok(true);
+                let loaded = loaded || self.read_log(has_loaded).await == Some(true);
+                let Some(first) = &mut self.first else { break };
+                match first.look(visible, loaded) {
+                    Seen::Nothing => continue,
+                    Seen::Picture => drop(self.shown.send_replace(true)),
+                    Seen::GivenUp(why) => {
+                        let trouble = self.read_log(drawing_trouble).await.flatten();
+                        let trouble = trouble.map(|said| format!("{why} It says: {said}"));
+                        self.why = Some(trouble.unwrap_or(why.into()));
+                        self.given_up = true;
+                        self.started.kill();
+                    }
+                }
+                break;
+            }
+            self.first = None;
+        }
     }
 
     #[async_trait]
     impl Player for Running {
         async fn wait(&mut self) -> Option<i32> {
+            self.first_picture().await;
             if let Some(look) = self.look {
                 tokio::select! {
                     biased;
@@ -756,6 +858,7 @@ mod this_pc {
             }
             let code = self.started.wait().await;
             if self.started.desktop_ended() {
+                self.given_up = false;
                 self.why = Some(NO_DESKTOP.into());
             } else if self.started.lowered {
                 self.why = Some(LOWERED.into());
@@ -772,14 +875,38 @@ mod this_pc {
         fn why(&self) -> Option<String> {
             self.why.clone()
         }
+
+        fn shown(&self) -> Option<watch::Receiver<bool>> {
+            self.first.is_some().then(|| self.shown.subscribe())
+        }
+
+        fn hopeless(&self) -> bool {
+            self.given_up
+        }
     }
 
-    /// Whether a process has a window of that class, wherever it is: the one of a
-    /// video is within the player's own, and that is within the desktop.
+    /// Whether a process has a window of that class.
     fn has_window(process: u32, class: &str) -> bool {
+        any_window(process, |_, name| name == class)
+    }
+
+    /// Whether the player has shown its own window. If the desktop that it is in
+    /// can be seen doesn't matter.
+    fn shows_wallpaper(process: u32) -> bool {
+        any_window(process, |window, name| {
+            // SAFETY: only asks. The window may be gone by now.
+            let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
+            name.starts_with("FrameRustWallpaperWindow_") && style & WS_VISIBLE.0 != 0
+        })
+    }
+
+    /// Whether a process has a window that `is` one of those looked for, wherever
+    /// it is: the one of a video is within the player's own, and that is within
+    /// the desktop.
+    fn any_window(process: u32, is: impl Fn(HWND, &str) -> bool) -> bool {
         struct Search<'a> {
             process: u32,
-            class: &'a str,
+            is: &'a dyn Fn(HWND, &str) -> bool,
             found: bool,
         }
         extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
@@ -792,12 +919,12 @@ mod this_pc {
                 GetClassNameW(window, &mut class)
             };
             let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
-            search.found = process == search.process && class == search.class;
+            search.found = process == search.process && (search.is)(window, &class);
             (!search.found).into()
         }
         let mut search = Search {
             process,
-            class,
+            is: &is,
             found: false,
         };
         // SAFETY: `search` outlives the call.
@@ -847,6 +974,7 @@ mod this_pc {
     mod tests {
         use super::*;
         use crate::testdir::TestDir;
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
 
         #[test]
         fn running_programs_are_found_by_name() {
@@ -905,6 +1033,48 @@ mod this_pc {
             assert!(!has_window(own, "ScrollBar"));
         }
 
+        #[test]
+        fn a_wallpaper_is_shown_once_its_window_is_visible() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow,
+                SW_SHOWNA, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_POPUP,
+            };
+            extern "system" fn plain(window: HWND, what: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                // SAFETY: passes on what Windows has sent.
+                unsafe { DefWindowProcW(window, what, w, l) }
+            }
+            let class = w!("FrameRustWallpaperWindow_1");
+            let kind = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let make = |class, style, parent| {
+                let (name, extra) = (w!("RGB Studio test"), WINDOW_EX_STYLE(0));
+                // SAFETY: the texts outlive the call.
+                unsafe {
+                    CreateWindowExW(
+                        extra, class, name, style, 0, 0, 10, 10, parent, None, None, None,
+                    )
+                }
+                .unwrap()
+            };
+            // SAFETY: the class and its procedure are there until the program ends.
+            assert_ne!(unsafe { RegisterClassW(&kind) }, 0);
+            let own = std::process::id();
+            // Within another one, as in the desktop, which isn't shown here.
+            let outer = make(w!("Static"), WS_POPUP, None);
+            let inner = make(class, WS_CHILD, Some(outer));
+            assert!(!shows_wallpaper(own));
+            // SAFETY: our own windows.
+            unsafe {
+                let _ = ShowWindow(inner, SW_SHOWNA);
+                assert!(shows_wallpaper(own) && !shows_wallpaper(0));
+                DestroyWindow(outer).unwrap();
+            }
+            assert!(!shows_wallpaper(own));
+        }
+
         #[tokio::test]
         async fn without_the_player_only_the_start_fails() {
             let dir = TestDir::new();
@@ -914,6 +1084,35 @@ mod this_pc {
                 Err(HostError::Failed(why)) => assert_eq!(why, MISSING),
                 _ => panic!("it did start"),
             }
+        }
+
+        /// Needs admin rights, as the tests in desktop_user.rs do. The clock
+        /// jumps from look to look.
+        #[tokio::test(start_paused = true)]
+        async fn a_player_that_never_draws_is_ended_and_says_why() {
+            let dir = TestDir::new();
+            let pc = pc(&dir);
+            let player = dir.file(&format!("app/resources/{PLAYER}"));
+            std::fs::copy(crate::paths::system().join("cmd.exe"), player).unwrap();
+            let say = "echo Target FPS   : 30& echo Monitor 1 render warning: no card& \
+                       ping -n 300 127.0.0.1 >nul& rem";
+            let args = ["/d", "/c", say, READY_EVENT].map(OsString::from).into();
+            let mut player = pc.start("a", args).await.unwrap();
+            let name = format!("wallpaper-{}.log", short_name("a"));
+            let log = pc.shared.store.dir.join(name);
+            let begin = std::time::Instant::now();
+            while drawing_trouble(&log).is_none() {
+                assert!(begin.elapsed() < Duration::from_secs(20), "it says nothing");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let shown = player.shown().unwrap();
+            assert!(player.wait().await.is_some());
+            assert!(!*shown.borrow() && player.hopeless());
+            assert!(begin.elapsed() < Duration::from_secs(60));
+            let why = player.why().unwrap();
+            // Explorer has admin rights on GitHub's machines.
+            let wanted = format!("{NOT_DRAWN} It says: no card");
+            assert!(why == LOWERED || why == wanted, "{why}");
         }
 
         /// Needs admin rights, as the tests in desktop_user.rs do.
@@ -1591,6 +1790,46 @@ mod tests {
             fs::write(&log, format!("{begin}{line}\n")).unwrap();
             assert_eq!(has_no_video(&log), wanted, "{line}");
         }
+    }
+
+    #[test]
+    fn a_first_picture_is_waited_for_but_not_for_ever() {
+        // What each look finds, and how many it takes.
+        let looks = |at: &dyn Fn(u32) -> (bool, bool)| {
+            let mut first = FirstPicture::default();
+            let mut count = 0;
+            loop {
+                count += 1;
+                let (visible, loaded) = at(count);
+                match first.look(visible, loaded) {
+                    Seen::Nothing => {}
+                    seen => return (seen, count / 4),
+                }
+            }
+        };
+        assert_eq!(looks(&|_| (true, false)), (Seen::Picture, 0));
+        assert_eq!(looks(&|n| (n == 700, n > 600)), (Seen::Picture, 175));
+        assert_eq!(looks(&|_| (false, false)), (Seen::GivenUp(NOT_LOADED), 180));
+        // Loaded late: it still has all of its time to draw.
+        let late = |n| (false, n == 640);
+        assert_eq!(looks(&late), (Seen::GivenUp(NOT_DRAWN), 190));
+    }
+
+    #[test]
+    fn a_players_log_tells_how_far_a_scene_is() {
+        let dir = TestDir::new();
+        let log = dir.file("player.log");
+        assert!(!has_loaded(&log) && drawing_trouble(&log).is_none());
+        // As it printed them on a real Windows.
+        let begin = "=== frame-rust Phase 4b Scene Runner ===\nScene        : C:\\Target FPS \n";
+        fs::write(&log, begin).unwrap();
+        assert!(!has_loaded(&log));
+        let begin = format!("{begin}Target FPS   : 30 | Monitors: 1 | Audio: muted\n");
+        fs::write(&log, &begin).unwrap();
+        assert!(has_loaded(&log) && drawing_trouble(&log).is_none());
+        let trouble = |what| format!("Monitor \\\\.\\DISPLAY1 render warning: {what}\n");
+        fs::write(&log, begin + &trouble("first") + &trouble("last") + "bye").unwrap();
+        assert_eq!(drawing_trouble(&log).as_deref(), Some("last"));
     }
 
     #[test]
