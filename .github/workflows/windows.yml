@@ -61,11 +61,13 @@ jobs:
             target
           key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      # The same three steps as in "Build Installer.bat".
+      # The same steps as in "Build Installer.bat".
       - name: Look for the tools, get the Tauri one if it is missing
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Check -Installer
       - name: Get OpenRGB
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\update-openrgb.ps1
+      - name: Get the wallpaper player
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\update-wallpaper-player.ps1
       - name: Get LibreHardwareMonitor
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\update-lhm.ps1
       - name: Build the installer

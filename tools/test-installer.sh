@@ -10,7 +10,7 @@
 #       makes a program to build into the installer in place of Microsoft's
 #       WebView2 setup:
 #   pwsh tools/build.ps1 -Installer -Target x86_64-pc-windows-gnu \
-#       -WithoutOpenRGB -WebView2Setup <file.exe>
+#       -WithoutOpenRGB -WithoutPlayer -WebView2Setup <file.exe>
 #   tools/test-installer.sh compile <nsis folder> <new setup>
 #       makes the setup once more from the script that build.ps1 has left, with
 #       the Windows makensis.exe of Tauri's own NSIS and with Windows paths. It

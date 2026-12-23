@@ -15,7 +15,8 @@ $version = '2.5.1'
 $url = 'https://github.com/aliumutidiz/frame-rust/releases/download/v2.5.1/frame-rust-v2.5.1-win64-portable.zip'
 $sha256 = '931f03e4e3d58595538a6f61d12c617fbb5056b37596972105a68ae3c0d6c58c'
 
-if (Get-Process 'RGB Studio', 'frame-tools' -ErrorAction SilentlyContinue) {
+# Only the player itself: the .bat files run this before they stop RGB Studio.
+if (Get-Process 'frame-tools' -ErrorAction SilentlyContinue) {
     throw 'Quit RGB Studio first (tray icon > Quit). If it keeps running, use an admin cmd: taskkill /f /t /im "RGB Studio.exe"'
 }
 

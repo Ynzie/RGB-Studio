@@ -307,34 +307,32 @@ mod process {
         }
     }
 
-    /// Room for what is asked for here, with the SID that it points to.
+    /// Room for an answer that points to a SID, and for that SID.
     type Answer = [usize; 16];
 
-    fn ask(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS, answer: &mut Answer) -> Result<()> {
-        let mut size = size_of::<Answer>() as u32;
-        let into = Some(answer.as_mut_ptr().cast::<c_void>());
+    /// `T` has to be what Windows answers this with. For some it must have
+    /// exactly the right size.
+    fn ask<T>(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS, answer: &mut T) -> Result<()> {
+        let mut size = size_of::<T>() as u32;
+        let into: *mut T = answer;
         // SAFETY: the size is that of the buffer.
-        unsafe { GetTokenInformation(handle(token), what, into, size, &mut size) }
+        unsafe { GetTokenInformation(handle(token), what, Some(into.cast()), size, &mut size) }
     }
 
     /// Whether a program with these rights is neither admin nor above others.
     fn is_ordinary(token: &OwnedHandle) -> Result<bool> {
-        let mut elevation = Answer::default();
+        let mut elevation = TOKEN_ELEVATION::default();
         let mut label = Answer::default();
         ask(token, TokenElevation, &mut elevation)?;
         ask(token, TokenIntegrityLevel, &mut label)?;
-        // SAFETY: Windows has put these structures there, and the SID beside its
-        // own has at least one part.
-        let (elevated, level) = unsafe {
-            let elevation = &*elevation.as_ptr().cast::<TOKEN_ELEVATION>();
+        // SAFETY: Windows has put that structure there, and its SID has at least
+        // one part.
+        let level = unsafe {
             let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
             let last = u32::from(*GetSidSubAuthorityCount(sid)) - 1;
-            (
-                elevation.TokenIsElevated != 0,
-                *GetSidSubAuthority(sid, last),
-            )
+            *GetSidSubAuthority(sid, last)
         };
-        Ok(!elevated && level <= SECURITY_MANDATORY_MEDIUM_RID as u32)
+        Ok(elevation.TokenIsElevated == 0 && level <= SECURITY_MANDATORY_MEDIUM_RID as u32)
     }
 
     /// Room for a SID of any length.

@@ -4,13 +4,15 @@
 #   tools\build.ps1 -Check      -> only looks for the tools it needs
 # Ends with 2 if a tool is missing, and says how to get it.
 #
-# The last three switches are for testing the installer on another system, where
-# there is no OpenRGB and Microsoft's download may be out of reach.
+# The last four switches are for testing the installer on another system, where
+# there is no OpenRGB and no wallpaper player, and Microsoft's download may be
+# out of reach.
 param(
   [switch]$Installer,
   [switch]$Check,
   [string]$Target,
   [switch]$WithoutOpenRGB,
+  [switch]$WithoutPlayer,
   [string]$WebView2Setup
 )
 
@@ -134,6 +136,12 @@ $openRGB = Test-Path (Join-Path $root 'bin\OpenRGB\OpenRGB.exe')
 if (-not $openRGB) {
   $missing = 'bin\OpenRGB\OpenRGB.exe is missing. tools\update-openrgb.ps1 downloads it.'
   if ($Installer -and -not $WithoutOpenRGB) { throw $missing }
+  Write-Warning $missing
+}
+$player = Test-Path (Join-Path $root 'bin\frame-rust\frame-tools.exe')
+if (-not $player) {
+  $missing = 'bin\frame-rust\frame-tools.exe is missing. tools\update-wallpaper-player.ps1 downloads it.'
+  if ($Installer -and -not $WithoutPlayer) { throw $missing }
   Write-Warning $missing
 }
 

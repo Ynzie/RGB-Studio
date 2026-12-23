@@ -14,7 +14,7 @@ public static class Tree {
   public static List<string> Of(int pid) {
     var all = new List<string>();
     OnWindow each = (w, m) => { int o; GetWindowThreadProcessId(w, out o); if (o == pid) {
-      var s = Class(w) + " visible=" + IsWindowVisible(w) + " " + Native.RectOf(w); IntPtr p = GetAncestor(w, 1);
+      var s = Class(w) + " visible=" + IsWindowVisible(w); IntPtr p = GetAncestor(w, 1);
       while (p != IntPtr.Zero) { s += " < " + Class(p); p = GetAncestor(p, 1); } all.Add(s); } return true; };
     EnumWindows((w, m) => { each(w, m); EnumChildWindows(w, each, IntPtr.Zero); return true; }, IntPtr.Zero);
     return all; }

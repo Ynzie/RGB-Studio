@@ -19,6 +19,11 @@ if not exist "bin\OpenRGB\OpenRGB.exe" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update-openrgb.ps1"
     if errorlevel 1 goto failed
 )
+if not exist "bin\frame-rust\frame-tools.exe" (
+    echo Wallpaper player missing - downloading it...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update-wallpaper-player.ps1"
+    if errorlevel 1 goto failed
+)
 
 echo [1/3] Stopping RGB Studio...
 taskkill /f /t /im "RGB Studio.exe" >nul 2>&1
