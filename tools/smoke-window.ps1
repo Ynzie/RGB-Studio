@@ -56,6 +56,10 @@ function Test-Shipped {
   $listening = Get-NetTCPConnection -State Listen -LocalPort 9222, 9444 -ErrorAction SilentlyContinue
   Check 'nobody can open a debugging port with a variable' (-not $listening) $(if ($listening) { "port $($listening.LocalPort)" } else { 'ports 9222 and 9444 are closed' })
   Save-Screenshot (Join-Path $Out 'shipped-window.png')
+  Test-Colors 'shipped' $window
+  $texts = Wait-For 40 { $all = Get-Texts $window; if ($all -match '^Connected') { $all } }
+  $missing = @('Devices', 'Effects', 'Profiles', 'Peripherals', 'Settings', 'Minimize', 'Maximize', 'Close' | Where-Object { $texts -notcontains $_ })
+  Check 'shipped: the page has its texts and says it is connected' ($texts -and $missing.Count -eq 0) $(if ($texts) { $texts -join ' | ' } else { "only: $((Get-Texts $window) -join ' | ')" })
   Show-Memory 'shipped, window open' $app.ProcessId
 
   # With the real mouse. These clicks go through the page and its commands.
@@ -88,16 +92,32 @@ function Test-Shipped {
 
 # Without admin rights, as after a double click: the scheduled task starts the app.
 function Test-HandOver {
-  [void](Wait-For 60 { Get-Task })
   Stop-Everything
-  $id = [Native]::StartWithoutAdmin($exe, $ownFolder)
-  if (-not $id) { Note 'admin rights can''t be taken from a program here, so the start through the task is not tried'; return }
-  $app = Wait-For 40 { Get-MainApp $exe | Where-Object { $_.ProcessId -ne $id } }
-  Check 'started without admin rights: the task starts the app' ($app -and $app.CommandLine -like '*--minimized*') $app.CommandLine
-  if (-not $app) { return }
-  Check 'that one is admin' ([Native]::IsElevated($app.ProcessId)) "process $($app.ProcessId), started by $((Get-Process -Id $app.ParentProcessId -ErrorAction SilentlyContinue).Name)"
-  Check 'and opens its window all the same' (Wait-For 60 { Get-VisibleWindow $app.ProcessId })
-  Check 'the first one has ended' (Wait-For 10 { @(Get-App).Count -eq 1 }) "$(@(Get-App).Count) process(es)"
+  $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+  Note "EnableLUA $($policy.EnableLUA), ConsentPromptBehaviorAdmin $($policy.ConsentPromptBehaviorAdmin)"
+  try {
+    Start-WithoutAdmin "$env:SystemRoot\System32\ping.exe" '-n 20 127.0.0.1'
+    $ping = Wait-For 20 { Get-Process 'ping' -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if (-not $ping -or [Native]::IsElevated($ping.Id)) { Note 'every program has admin rights here, so this can''t be tried'; return }
+    Start-WithoutAdmin $exe
+    $app = Wait-For 45 { Get-CimInstance Win32_Process -Filter "Name = 'RGB Studio.exe'" | Where-Object { $_.CommandLine -like '*--minimized*' } }
+    Check 'started without admin rights: the scheduled task starts the app' $app $app.CommandLine
+    if (-not $app) {
+      Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'RGB Studio|consent|powershell|schtasks' } |
+        ForEach-Object { Note "$($_.Name) $($_.ProcessId), started by $($_.ParentProcessId): $($_.CommandLine)" }
+      return
+    }
+    Check 'that one is admin' ([Native]::IsElevated($app.ProcessId)) "process $($app.ProcessId)"
+    Check 'and opens its window all the same' (Wait-For 60 { Get-VisibleWindow $app.ProcessId })
+    Check 'the first one has ended' (Wait-For 10 { @(Get-App).Count -eq 1 }) "$(@(Get-App).Count) process(es)"
+
+    # Once more, now that it runs: this shows the window it has.
+    $window = Get-Window $app.ProcessId
+    Push-TitleButton $window 'close'
+    [void](Wait-For 10 { -not [Native]::IsWindowVisible($window) })
+    Start-WithoutAdmin $exe
+    Check 'started again while it runs: shows its window' (Wait-For 45 { [Native]::IsWindowVisible($window) }) "$(@(Get-App).Count) process(es)"
+  } finally { Unregister-ScheduledTask -TaskName 'Smoke test' -Confirm:$false }
 }
 
 # ---- The page ----
@@ -162,6 +182,7 @@ function Test-Page($app) {
     Start-Sleep 1
     Check "page: $name" ((Invoke-Page $page "document.querySelector('.page.visible').id") -eq "`"page-$name`"")
     Save-Screenshot (Join-Path $Out "page-$name.png")
+    Test-Colors "page $name" (Get-Window $app.ProcessId)
   }
   Test-Messages 'after opening every page'
 }
@@ -254,7 +275,6 @@ $parts = [ordered]@{
     $script:shippedHash = (Get-FileHash $exe).Hash
   }
   'the app as people get it' = { Test-Shipped }
-  'started without admin rights' = { Test-HandOver }
   'the page' = {
     Stop-Everything
     Copy-Item $Smoke $exe -Force
@@ -268,10 +288,12 @@ $parts = [ordered]@{
   'unloading the page of a maximized window' = { Test-Unload $app $true }
   'an update' = { Test-Update $app }
   'the logs' = {
-    [void](Wait-For 60 { @((Read-Log 'app.log') -match ' connected:').Count -ge 4 })
+    # The app that the update has started is still finding its devices.
+    [void](Wait-For 60 { ((Read-Log 'app.log') -join "`n") -match '(?s) installing update .* connected:' })
     Test-AppLog 0 'installing update 1\.\d+\.\d+$'
     Test-Task $exe $true
   }
+  'started without admin rights' = { Test-HandOver }
   'uninstall' = { Test-Uninstall $ownFolder }
 }
 foreach ($name in $parts.Keys) {

@@ -16,7 +16,7 @@ $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $global:results = New-Object Collections.ArrayList
 $global:case = ''
 
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -IgnoreWarnings -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -27,11 +27,6 @@ using System.Text;
 public static class Native {
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom;
     public override string ToString() { return Left + "," + Top + " " + (Right - Left) + "x" + (Bottom - Top); } }
-  [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StartupInfo {
-    public int cb; public string reserved, desktop, title; public int x, y, w, h, cw, ch, fill, flags;
-    public short show, reserved2; public IntPtr reserved3, stdin, stdout, stderr; }
-  [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   delegate bool OnWindow(IntPtr window, IntPtr more);
 
   [DllImport("user32.dll")] static extern bool EnumWindows(OnWindow each, IntPtr more);
@@ -39,51 +34,27 @@ public static class Native {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool paint);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int what, out int value, int size, out int needed);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int what, ref SidAndAttributes value, int size);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, int a, IntPtr b, int c, IntPtr d, int e, IntPtr f, out IntPtr made);
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string text, out IntPtr sid);
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr token, string exe, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string folder, ref StartupInfo start, out ProcessInfo made);
 
   static Native() { SetProcessDPIAware(); }
 
-  static bool TokenElevated(IntPtr token) {
-    int elevated, needed;
-    if (!GetTokenInformation(token, 20, out elevated, 4, out needed)) throw new Win32Exception(); // TokenElevation
-    return elevated != 0;
-  }
   public static bool IsElevated(int pid) {
     IntPtr process = OpenProcess(0x1000, false, pid), token; // PROCESS_QUERY_LIMITED_INFORMATION
     if (process == IntPtr.Zero) throw new Win32Exception();
     if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception(); // TOKEN_QUERY
-    try { return TokenElevated(token); } finally { CloseHandle(token); CloseHandle(process); }
-  }
-
-  // Starts a program as Windows does for a double click by an administrator:
-  // without the admin rights. Returns 0 if they can't be taken away here.
-  public static int StartWithoutAdmin(string exe, string folder) {
-    IntPtr mine, less;
-    if (!OpenProcessToken(GetCurrentProcess(), 0xF01FF, out mine)) throw new Win32Exception(); // all access
-    if (!CreateRestrictedToken(mine, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out less)) throw new Win32Exception(); // LUA_TOKEN
-    var medium = new SidAndAttributes { Attributes = 0x20 }; // SE_GROUP_INTEGRITY
-    if (!ConvertStringSidToSid("S-1-16-8192", out medium.Sid)) throw new Win32Exception();
-    if (!SetTokenInformation(less, 25, ref medium, Marshal.SizeOf(medium) + 12)) throw new Win32Exception(); // TokenIntegrityLevel
-    if (TokenElevated(less)) return 0;
-    var start = new StartupInfo(); start.cb = Marshal.SizeOf(start);
-    ProcessInfo made;
-    if (!CreateProcessAsUser(less, exe, new StringBuilder("\"" + exe + "\""), IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, folder, ref start, out made)) throw new Win32Exception();
-    CloseHandle(made.thread); CloseHandle(made.process);
-    return made.pid;
+    int elevated, needed;
+    try {
+      if (!GetTokenInformation(token, 20, out elevated, 4, out needed)) throw new Win32Exception(); // TokenElevation
+      return elevated != 0;
+    } finally { CloseHandle(token); CloseHandle(process); }
   }
 
   // A process has more windows than the one people see.
@@ -169,6 +140,15 @@ function Start-App($exe, $arguments = '') {
   $start = New-Object Diagnostics.ProcessStartInfo $exe, $arguments
   $start.UseShellExecute = $true
   [Diagnostics.Process]::Start($start)
+}
+# Starts a program as a double click does: with only the ordinary half of an
+# administrator's rights. Windows itself takes the other half away.
+function Start-WithoutAdmin($exe, $arguments = ' ') {
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $action = New-ScheduledTaskAction -Execute $exe -Argument $arguments
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName 'Smoke test' -Action $action -Principal $principal -Force | Out-Null
+  Start-ScheduledTask -TaskName 'Smoke test'
 }
 function Get-App { @(Get-Process 'RGB Studio' -ErrorAction SilentlyContinue) }
 # The app's own process, not its helpers: v1.1.1's have the same name.
@@ -269,6 +249,32 @@ function Save-Screenshot($file) {
   try { $canvas.CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size); $picture.Save($file) }
   finally { $canvas.Dispose(); $picture.Dispose() }
 }
+# How many different colors a window shows, and how much of it is in the most
+# common one. An empty page has one color.
+function Get-Colors($window) {
+  $rect = [Native]::RectOf($window)
+  $screen = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  $left = [math]::Max($rect.Left, 0); $top = [math]::Max($rect.Top, 0)
+  $width = [math]::Min($rect.Right, $screen.Right) - $left; $height = [math]::Min($rect.Bottom, $screen.Bottom) - $top
+  $picture = New-Object Drawing.Bitmap $width, $height
+  $canvas = [Drawing.Graphics]::FromImage($picture)
+  $canvas.CopyFromScreen($left, $top, 0, 0, $picture.Size)
+  $canvas.Dispose()
+  $seen = @{}
+  for ($y = 0; $y -lt $height; $y += 5) { for ($x = 0; $x -lt $width; $x += 5) { $seen[$picture.GetPixel($x, $y).ToArgb()]++ } }
+  $picture.Dispose()
+  $most = ($seen.Values | Measure-Object -Maximum -Sum)
+  [pscustomobject]@{ Count = $seen.Count; Most = [math]::Round(100 * $most.Maximum / $most.Sum) }
+}
+function Test-Colors($what, $window) {
+  $colors = Get-Colors $window
+  Check "${what}: the window isn't blank" ($colors.Count -gt 40 -and $colors.Most -lt 95) "$($colors.Count) colors, $($colors.Most)% in one"
+}
+# The texts of the page, as a screen reader gets them.
+function Get-Texts($window) {
+  $all = [Windows.Automation.AutomationElement]::FromHandle($window).FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)
+  @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -Unique)
+}
 # A click with the real mouse on one of the page's own three window buttons,
 # which are 46 wide and 36 high.
 function Push-TitleButton($window, $name) {
@@ -368,7 +374,8 @@ function Test-Uninstall($folder) {
   # It goes on in a copy of itself, so the first process ends early.
   $gone = Wait-For 60 { -not (Test-Path (Join-Path $folder 'uninstall.exe')) -and -not (Get-Task) -and -not (Get-Entries) }
   Check 'uninstall: ended' $gone "exit code $code"
-  $left = @(Get-ChildItem $folder -Recurse -File -ErrorAction SilentlyContinue)
+  # Asked for a folder that isn't there, Get-ChildItem looks through all beside it.
+  $left = @(if (Test-Path -LiteralPath $folder) { Get-ChildItem -LiteralPath $folder -Recurse -File })
   Check 'uninstall: the program is gone' ($left.Count -eq 0) $(if ($left) { "$($left.Count) files left: $($left[0].FullName)" } else { 'no file left' })
   Check 'uninstall: the entry is gone' (-not (Get-Entries)) (Get-Entries | Out-String)
   $links = @('Start menu', 'desktop' | ForEach-Object { Get-Links $_ })

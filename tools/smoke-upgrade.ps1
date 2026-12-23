@@ -125,6 +125,7 @@ function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desk
   Check 'its OpenRGB is running' (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $folder 'resources\bin\OpenRGB\OpenRGB.exe') }) (Get-Process 'OpenRGB' -ErrorAction SilentlyContinue).Path
   Test-UserData
   Test-AppLog $logBefore
+  if ($window) { Test-Colors 'it' $window }
   Save-Screenshot (Join-Path $Out "$case.png")
 }
 function Test-Overlay {
