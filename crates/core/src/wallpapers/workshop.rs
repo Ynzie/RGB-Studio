@@ -200,10 +200,9 @@ pub fn read_list(html: &str) -> Result<Page, Unreadable> {
     if html.len() > MAX_ANSWER {
         return Err(Unreadable("it is too long"));
     }
+    let data = data_of(html).ok_or(Unreadable("there is no data in it"))?;
     let mut list = None;
-    for json in parsed_texts(html) {
-        look_for_list(Value::String(json), MAX_WITHIN, &mut list);
-    }
+    look_for_list(data, MAX_WITHIN, &mut list);
     let list = list.ok_or(Unreadable("there is no list in it"))?;
     if number(list.get("eresult")).is_some_and(|result| result != 1) {
         return Err(Unreadable("the list is an error"));
@@ -233,19 +232,14 @@ pub fn read_item(json: &str) -> Result<Page, Unreadable> {
     })
 }
 
-/// The texts that the page's scripts take apart as JSON.
-fn parsed_texts(html: &str) -> impl Iterator<Item = String> + '_ {
-    const CALL: &str = "JSON.parse(";
-    let mut rest = html;
-    std::iter::from_fn(move || loop {
-        rest = &rest[rest.find(CALL)? + CALL.len()..];
-        // The text is written as JSON has them too.
-        let mut texts = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-        if let Some(Ok(text)) = texts.next() {
-            rest = &rest[texts.byte_offset()..];
-            return Some(text);
-        }
-    })
+/// What Steam's own scripts make the page of. It is JSON, in an element of its
+/// own.
+fn data_of(html: &str) -> Option<Value> {
+    let (_, rest) = html.split_once("id=\"valve-ssr-data\"")?;
+    let (_, rest) = rest.split_once('>')?;
+    // Whatever comes behind it doesn't matter.
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter();
+    values.next()?.ok()
 }
 
 /// Looks through all of it, also through what is JSON in a text again. There can
@@ -628,41 +622,31 @@ mod tests {
         json!({"eresult": 1, "total_pages": 334, "total_count": 10_000, "results": items})
     }
 
-    /// The same as a text, as often as it says.
-    fn within(json: &Value, times: usize) -> String {
-        let text = json.to_string();
-        (0..times).fold(text, |text, _| {
-            // Steam writes this so that nothing in a text ends its script.
-            json!(text).to_string().replace('<', r"\u003c")
-        })
-    }
-
-    /// A page with the list in it as a script has it, `times` in a text.
+    /// A page as Steam makes them, with the list in it, `times` as a text.
     fn page(json: &Value, times: usize) -> String {
-        let inner = match times {
-            1 => within(json, 1),
-            _ => {
-                let state = json!({"queries": [
-                    {"key": ["other"], "state": {"data": {"total": 3}}},
-                    {"key": ["list"], "state": {"data": json}},
-                ]});
-                within(
-                    &json!({"queryData": state.to_string(), "user": null}),
-                    times - 1,
-                )
-            }
-        };
+        let query = |key: &str, data: &Value| json!({"state": {"data": data, "status": "success"}, "queryKey": [key, 431960]});
+        let queries = [query("app", &json!({"total": 3})), query("list", json)];
+        let queries = json!({"mutations": [], "queries": queries});
+        let queries = (0..times).fold(queries, |all, _| json!(all.to_string()));
+        let data = json!({
+            "loaderData": ["{\"serverQuery\":{\"childpublishedfileid\":\"\"}}", "{}", "null"],
+            "clientAssets": {"js": [{"href": "https://example.com/a.js"}]},
+            "renderContext": {"queryData": queries},
+        });
+        // Or a title could end the element.
+        let data = data.to_string().replace('<', r"\u003c");
         format!(
-            "<!DOCTYPE html><html><head><title>Steam \"Workshop\"</title>\
-             <script>window.a = JSON.parse(\"{{}}\"); JSON.parse(b);</script></head>\
+            "<!DOCTYPE html><html><head><title>Steam \"Workshop\"</title></head>\
              <body><div data-x=\"1\">It's</div>\
-             <script>window.SSR.renderContext=JSON.parse({inner});</script></body></html>"
+             <script type=\"application/json\" id=\"valve-ssr-data\">{data}</script>\
+             <script>{{const e=document.getElementById(\"valve-ssr-data\");\
+             const d=JSON.parse(e.textContent);}}</script></body></html>"
         )
     }
 
     #[test]
     fn reads_the_list_however_deep_it_is() {
-        for times in [1, 2, 3] {
+        for times in [0, 1, 2] {
             let html = page(
                 &list(json!([item("11", "Rain"), item("12", "Snow")])),
                 times,
@@ -687,7 +671,7 @@ mod tests {
     }
 
     fn read(items: Value) -> Vec<Found> {
-        read_list(&page(&list(items), 2)).unwrap().items
+        read_list(&page(&list(items), 1)).unwrap().items
     }
 
     #[test]
@@ -698,9 +682,9 @@ mod tests {
             r"\u0041 and \n",
             "Größe 雨 🌧",
             r#"{"total_count":1,"results":[]}"#,
-            r#"JSON.parse("{}")"#,
+            r#"id="valve-ssr-data">{}"#,
         ] {
-            for times in [1, 2, 3] {
+            for times in [0, 1, 2] {
                 let html = page(&list(json!([item("11", title)])), times);
                 assert_eq!(read_list(&html).unwrap().items[0].title, title);
             }
@@ -796,15 +780,14 @@ mod tests {
             pages: 0,
             count: 0,
         };
-        assert_eq!(read_list(&page(&none, 2)), Ok(nothing));
+        assert_eq!(read_list(&page(&none, 1)), Ok(nothing));
     }
 
     #[test]
     fn the_list_with_items_counts() {
-        let none = page(&list(json!([])), 2);
-        let some = page(&list(json!([item("11", "Rain")])), 2);
-        for html in [format!("{none}{some}"), format!("{some}{none}")] {
-            assert_eq!(read_list(&html).unwrap().items.len(), 1);
+        let (none, some) = (list(json!([])), list(json!([item("11", "Rain")])));
+        for both in [json!([none, some]), json!([some, none])] {
+            assert_eq!(read_list(&page(&both, 1)).unwrap().items.len(), 1);
         }
     }
 
@@ -822,18 +805,29 @@ mod tests {
             "",
             "<html><body>An error was encountered while processing your request</body></html>",
             "<html><form action=\"https://steamcommunity.com/login/dologin\"></form></html>",
-            "<script>x = JSON.parse(\"{\\\"total_count\\\": 3}\")</script>",
-            "JSON.parse(",
-            "JSON.parse(\"",
+            "document.getElementById(\"valve-ssr-data\")",
+            "id=\"valve-ssr-data\"",
+            "id=\"valve-ssr-data\">",
+            "id=\"valve-ssr-data\">{\"a\":</script>",
         ] {
-            assert_eq!(why(html), "there is no list in it", "{html}");
+            assert_eq!(why(html), "there is no data in it", "{html}");
+        }
+        for data in [
+            "{}",
+            "[null]",
+            "{\"total_count\":3}",
+            "\"total_count\"",
+            "\"{total_count\"",
+        ] {
+            let html = format!("<script id=\"valve-ssr-data\">{data}</script>");
+            assert_eq!(why(&html), "there is no list in it", "{html}");
         }
         let mut refused = list(json!([]));
         refused["eresult"] = json!(15);
-        assert_eq!(why(&page(&refused, 2)), "the list is an error");
+        assert_eq!(why(&page(&refused, 1)), "the list is an error");
         let renamed = list(json!([{"id": "11", "title": "Rain"}]));
-        assert_eq!(why(&page(&renamed, 2)), "no item has a number");
-        for nonsense in ["x", "JSON.parse(\"", "\"\\", "[", "ü"] {
+        assert_eq!(why(&page(&renamed, 1)), "no item has a number");
+        for nonsense in ["x", "id=\"valve-ssr-data\">", "\"\\", "[", "ü"] {
             let html = nonsense.repeat((9 << 20) / nonsense.len());
             assert_eq!(why(&html), "it is too long");
         }
@@ -853,7 +847,7 @@ mod tests {
 
     #[test]
     fn nothing_that_is_cut_or_changed_ends_the_app() {
-        let good = page(&list(json!([item("11", "Rä\"in"), item("12", "Snow")])), 3);
+        let good = page(&list(json!([item("11", "Rä\"in"), item("12", "Snow")])), 2);
         let answer = json!({"response": {"publishedfiledetails": [item("11", "Rain")]}});
         let manifest = "\"AppWorkshop\" { \"WorkshopItemsInstalled\" { \"11\" { } } }";
         let read_all = |text: &str| {
@@ -882,7 +876,10 @@ mod tests {
         }
         // Deeper than any stack.
         read_all(&"[".repeat(1 << 20));
-        read_all(&format!("JSON.parse({})", json!("[".repeat(1 << 20))));
+        let data = "<script id=\"valve-ssr-data\">";
+        read_all(&format!("{data}{}", "[".repeat(1 << 20)));
+        let within = "[".repeat(1 << 20) + "total_count";
+        read_all(&format!("{data}{}", json!(within)));
         read_all(&"{".repeat(1 << 20));
     }
 
@@ -890,14 +887,16 @@ mod tests {
     fn nonsense_doesnt_take_long() {
         let start = std::time::Instant::now();
         for part in [
-            "JSON.parse(\"",
-            "JSON.parse(",
-            "JSON.parse(\"total_count\\q",
-            "JSON.parse(\"{\")",
-            "JSON.parse(\\\"",
-            "JSON.parse(\"[\\\"total_count\\\",[]]\")",
+            "id=\"valve-ssr-data\">",
+            "id=\"valve-ssr-data\">[",
+            "id=\"valve-ssr-data\">\"total_count",
+            "[\"total_count\",[]],",
+            "\"[\\\"total_count\\\",[]]\",",
         ] {
-            assert!(read_list(&part.repeat(MAX_ANSWER / part.len())).is_err());
+            let begins = "<script id=\"valve-ssr-data\">[";
+            let parts = (MAX_ANSWER - begins.len() - 5) / part.len();
+            let html = format!("{begins}{}null]", part.repeat(parts));
+            assert!(read_list(&html).is_err());
         }
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }

@@ -559,8 +559,8 @@ mod tests {
 
     fn page_with(items: &Value) -> String {
         let list = json!({"eresult": 1, "total_pages": 9, "total_count": 250, "results": items});
-        let text = json!(list.to_string());
-        format!("<html><script>window.x=JSON.parse({text});</script></html>")
+        let data = json!({"renderContext": {"queryData": list.to_string()}});
+        format!("<html><script id=\"valve-ssr-data\">{data}</script></html>")
     }
 
     /// A PC with a made-up Steam folder and no monitor.
@@ -878,7 +878,7 @@ mod tests {
         assert_eq!(rig.titles("rain").await.unwrap(), ["rain 1"]);
         let log = std::fs::read_to_string(rig.dir.0.join("data/app.log")).unwrap();
         assert!(log.contains("workshop: no such host"), "{log}");
-        assert!(log.contains("of 20 bytes: there is no list in it"), "{log}");
+        assert!(log.contains("of 20 bytes: there is no data in it"), "{log}");
         let too_long = log.matches("workshop: Steam's answer is too long");
         assert_eq!(too_long.count(), 2, "{log}");
     }
@@ -892,7 +892,10 @@ mod tests {
         assert_eq!(rig.titles("").await, Err((DIFFERENT.into(), true)));
         assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
         let log = std::fs::read_to_string(rig.dir.0.join("data/app.log")).unwrap();
-        assert!(log.contains("workshop: Steam's answer is too long"), "{log}");
+        assert!(
+            log.contains("workshop: Steam's answer is too long"),
+            "{log}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1059,55 +1062,28 @@ mod tests {
     /// Prints what tells how an answer looks, for the day it looks different.
     #[cfg(windows)]
     fn describe(text: &str) {
-        for mark in [
-            "JSON.parse(",
-            "window.SSR",
-            "loaderData",
-            "renderContext",
-            "queryData",
-            "eresult",
-            "total_pages",
-            "total_count",
-            "results",
-            "publishedfileid",
-            "preview_url",
-            "file_size",
-            "subscriptions",
-            "display_name",
-            "workshopItem",
-            "sharedfile_",
-            "openid",
-            "/login/",
-            "g_steamID",
-            "captcha",
-        ] {
+        let print = |mark: &str, before: usize, after: usize| {
             let count = text.matches(mark).count();
-            println!("  {mark}: {count} times, first at {:?}", text.find(mark));
-        }
-        let print = |name: &str, place: usize, before: usize, after: usize| {
+            let Some(place) = text.find(mark) else {
+                return println!("  no {mark}");
+            };
             let start = text.floor_char_boundary(place.saturating_sub(before));
             let end = text.ceil_char_boundary((place + after).min(text.len()));
-            println!("  {name}: {}", text[start..end].replace(['\n', '\r'], " "));
+            let around = text[start..end].replace(['\n', '\r'], " ");
+            println!("  {mark}, {count} times: {around}");
         };
-        print("begins", 0, 0, 300);
-        for (n, (place, _)) in text.match_indices("JSON.parse(").enumerate().take(5) {
-            print(&format!("JSON.parse {n}"), place, 60, 200);
-        }
-        if let Some(place) = text.find("total_count") {
-            print("around total_count", place, 300, 600);
-        }
-        if let Some(place) = text.find("publishedfileid") {
-            print("around publishedfileid", place, 300, 5000);
-        }
-        if let Some(place) = text.find("sharedfile_") {
-            print("around sharedfile_", place, 1000, 2000);
+        print("id=\"valve-ssr-data\"", 60, 120);
+        print("queryData", 20, 100);
+        print("total_count", 60, 240);
+        print("serverQuery", 0, 420);
+        for mark in ["preview_url", "file_size", "/login/", "openid", "<form"] {
+            print(mark, 0, 60);
         }
     }
 
     /// One question to the real Steam. None if it doesn't answer it.
     #[cfg(windows)]
     async fn ask_steam(web: &dyn Web, name: &str, query: Query) -> Option<Result<Page, Trouble>> {
-        println!("\n{name}: {:?}", query.ask());
         let ask = query.ask();
         let (Ask::List(first) | Ask::Item(first, _)) = &ask;
         let form = match &ask {
@@ -1115,6 +1091,7 @@ mod tests {
             Ask::List(_) => None,
         };
         let mut url = first.clone();
+        println!("\n{name}: {url}");
         let mut text = Vec::new();
         for _ in 0..5 {
             sleep(PAUSE).await;
@@ -1171,50 +1148,74 @@ mod tests {
     #[ignore = "asks Steam over the internet"]
     async fn steam_still_answers() {
         let web = crate::net::Steam::new().unwrap();
-        let query = |search: &str, page: u32| query_of(&json!({"search": search, "page": page}));
         let mut all = Vec::new();
         for (name, query) in [
-            ("the first page", query("", 1)),
-            ("the second page", query("", 2)),
-            ("rain", query("rain", 1)),
-            ("nothing", query("qzxjvkwqzxjvkwqzxjvkw", 1)),
+            ("the first page", json!({})),
+            ("the second page", json!({"page": 2})),
+            ("rain", json!({"search": "rain"})),
+            (
+                "popular scenes",
+                json!({"kind": "scene", "sort": "mostSubscribed"}),
+            ),
+            (
+                "the best web pages",
+                json!({"kind": "web", "sort": "topRated"}),
+            ),
+            (
+                "new videos for all ages",
+                json!({"kind": "video", "sort": "newest", "adult": true}),
+            ),
+            ("one item", json!({"search": "1081733658"})),
+            ("nothing", json!({"search": "qzxjvkwqzxjvkwqzxjvkw"})),
         ] {
-            all.push(ask_steam(&web, name, query).await);
+            all.push(ask_steam(&web, name, query_of(&query)).await);
         }
-        let first = all
-            .iter()
-            .flatten()
-            .flatten()
-            .find_map(|page| page.items.first());
-        let id = first.map_or("1081733658".into(), |item| item.id.clone());
-        all.push(ask_steam(&web, "one item", query(&id, 1)).await);
+        let first = all.first().and_then(|page| page.as_ref()?.as_ref().ok());
+        let pictures = first.iter().flat_map(|page| &page.items);
+        for picture in pictures.filter_map(|item| item.picture.as_ref()).take(4) {
+            for size in ["", "?imw=320&imh=320&ima=fit&impolicy=Letterbox"] {
+                sleep(PAUSE).await;
+                let url = Url::parse(&format!("{picture}{size}")).unwrap();
+                let answer = web.send(&url, None).await;
+                let answer = answer.map(|a| (a.status, a.content_length));
+                println!("a picture{size}: {answer:?}");
+            }
+        }
         if all.iter().any(Option::is_none) {
-            println!("\n::warning title=Steam::Steam didn't answer everything, so nobody knows whether the Workshop's list can still be read");
-        }
-        let read: Vec<_> = all
-            .into_iter()
-            .map(|page| page.map(Result::unwrap))
-            .collect();
-        let items = |n: usize| read[n].as_ref().map(|page| &page.items);
-        for n in [0, 1, 2, 4] {
-            let Some(items) = items(n) else { continue };
-            assert!(
-                items.len() >= if n == 4 { 1 } else { 20 },
-                "{}",
-                items.len()
+            println!(
+                "\n::warning title=Steam::Steam didn't answer everything, so nobody knows \
+                 whether the Workshop's list can still be read"
             );
-            assert!(items.iter().any(|item| item.picture.is_some()));
-            assert!(items.iter().any(|item| item.kind.is_some()));
-            assert!(items
-                .iter()
-                .any(|item| item.subscribers > 0 && item.size > 0));
-            assert!(items
-                .iter()
-                .all(|item| item.everyone && item.title != "Untitled"));
         }
-        if let (Some(one), Some(two)) = (items(0), items(1)) {
-            assert_ne!(one, two);
+
+        let read = all.into_iter().map(|page| page.map(Result::unwrap));
+        let read: Vec<_> = read.collect();
+        let nothing = read.last().unwrap();
+        assert!(nothing.as_ref().is_none_or(|page| page.items.is_empty()));
+        let pages: Vec<_> = read[..read.len() - 1].iter().flatten().collect();
+        for page in &pages {
+            assert!(page.items.len() == 1 || page.items.len() > 10);
+            assert!(page.pages > 0 && page.count >= page.items.len() as u64);
+            // Single ones may lack something.
+            for has in [
+                |item: &Found| item.title != "Untitled",
+                |item: &Found| item.picture.is_some(),
+                |item: &Found| item.kind.is_some(),
+                |item: &Found| item.size > 0,
+            ] {
+                let have = page.items.iter().filter(|item| has(item)).count();
+                assert!(have * 2 > page.items.len(), "{:?}", page.items);
+            }
         }
-        assert!(items(3).is_none_or(Vec::is_empty));
+        // Each is another list.
+        for (n, page) in pages.iter().enumerate() {
+            assert!(!pages[..n].contains(page));
+        }
+        for (n, kind) in [(3, Kind::Scene), (4, Kind::Web), (5, Kind::Video)] {
+            for item in read[n].iter().flat_map(|page| &page.items) {
+                assert_eq!(item.kind, Some(kind), "{item:?}");
+                assert!(item.everyone || n == 5, "{item:?}");
+            }
+        }
     }
 }
