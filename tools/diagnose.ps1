@@ -156,9 +156,9 @@ if (Test-Path $cfg) {
     Get-ChildItem $cfg -Recurse -ErrorAction SilentlyContinue | Select-Object -First 40 |
         ForEach-Object { W ($_.FullName.Substring($cfg.Length) + '  ' + $_.LastWriteTime) }
 }
-# What the last player of each monitor has said.
+# What the last player of each monitor has said, without the wallpaper's title.
 Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | ForEach-Object {
-    Get-Content -LiteralPath $_.FullName -Tail 100 | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
+    (Get-Content -LiteralPath $_.FullName -Tail 100) -replace 'title="(\\.|[^"\\])*"(, )?', '' | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
 }
 foreach ($f in @('kraken\driver.log', 'kraken\monsgeek.log')) {
     $src = Join-Path $root $f
