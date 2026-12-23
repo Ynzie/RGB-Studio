@@ -8,8 +8,8 @@ controllers, Corsair, ...), plus native drivers for an NZXT Kraken Elite V2
 Also: mouse settings saved on the mouse (Logitech HID++: DPI, polling, buttons,
 macros, G HUB-style actions) and keyboard settings saved on the keyboard
 (MonsGeek HE: actuation, Rapid Trigger, remaps, macros) on the Peripherals page.
-And moving wallpapers, from Steam's Workshop or your own files, on the Wallpapers
-page.
+And moving wallpapers on the Wallpapers page: find them in Steam's Workshop, or use
+your own files.
 
 Windows only. Built for one person's PC - it works on others, but expect rough
 edges with hardware it hasn't seen.
@@ -56,7 +56,7 @@ Start. It handles admin rights itself:
 
 ## Wallpapers
 
-The Wallpapers page lists what you have subscribed to in Steam's Workshop for
+**My wallpapers** lists what you have subscribed to in Steam's Workshop for
 Wallpaper Engine, in all your Steam libraries. Click one to put it on the
 desktop, behind the icons; with more than one monitor, choose first whether it is
 for all or for one of them. **Stop** takes it away again.
@@ -76,6 +76,25 @@ for all or for one of them. **Stop** takes it away again.
   starts. Both can be switched off.
 - They go on when you close the window to the tray, and end when you quit
   RGB Studio.
+
+**Browse Workshop** is where you find new ones. Scroll through what is popular, or
+search; a Workshop link or number works too.
+
+1. Click a wallpaper. Steam opens and shows it.
+2. Press **Subscribe** in Steam. RGB Studio can't do that for you, and never asks for
+   your Steam account.
+3. The picture says **Waiting for Steam**, and **Play** once Steam has downloaded all of
+   it. Click again to put it on the desktop. It is in My wallpapers from then on.
+
+- Closed Steam without subscribing? Just click the wallpaper again. After 15 minutes it
+  stops waiting by itself.
+- **Show adult content** is off at first. Even when it is on, Steam leaves some of it
+  out, as RGB Studio isn't signed in.
+- It shows at most 1000 wallpapers at a time. Search to find the others.
+- The list comes from Steam's public web page. If Steam changes that page, RGB Studio may
+  not be able to read it any more. Then it says so and offers **Open the Workshop in
+  Steam** instead, until an update of RGB Studio fixes it. My wallpapers and what plays
+  don't depend on it.
 
 If one says **Failed**, the reason is beside it; **Try again** starts it anew. If
 you sign in with one account and approve RGB Studio with another (an
@@ -222,8 +241,13 @@ SMBus access), so it is careful about what it starts:
 - OpenRGB's SDK server is for this PC only: a Windows Firewall rule blocks
   network access to OpenRGB.exe (localhost is unaffected).
 - The UI is a single local page, built into the exe, with a content security
-  policy; it can't navigate away or open windows, only talks to GIPHY, and can
-  only call the app's own commands.
+  policy; it can't navigate away or open windows, only talks to GIPHY, loads the
+  Workshop's pictures from Steam, and can only call the app's own commands.
+- Steam is asked for the Workshop's list only once you open Browse Workshop, by the app
+  itself, without an account. What is in that list is written by strangers, so it is
+  only ever shown as text and pictures.
+- Steam is opened as your normal user, never as admin, and only with an address that
+  RGB Studio makes itself from the wallpaper's number.
 - Mouse/keyboard "open app or website" actions only run targets you saved,
   and they start through Explorer as your normal user, not as admin.
 - Wallpapers are made by strangers, so their player runs as your normal user, never
