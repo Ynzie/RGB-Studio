@@ -19,14 +19,19 @@ const PROJECT_LIMIT: u64 = 4 << 20;
 /// A larger preview isn't shown.
 const PREVIEW_LIMIT: u64 = 16 << 20;
 const MAX_TITLE: usize = 200;
+/// So much of a video is looked at.
+const VIDEO_START: u64 = 64 << 10;
 
 const GONE: &str = "This one is gone, or its drive is.";
 const INCOMPLETE: &str = "A part of this one is missing.";
 const DOWNLOADING: &str = "A part of this one is missing. Steam may still be downloading it.";
 const UNREADABLE: &str = "This one is damaged: its project.json can't be read.";
+const UNOPENED: &str = "The file of this one can't be read.";
 const OUTSIDE: &str = "This one is damaged: its file isn't in its own folder.";
 pub(super) const UNSUPPORTED: &str = "RGB Studio can't play this kind of wallpaper.";
 const PROGRAM: &str = "This one is a program. RGB Studio doesn't run those.";
+const NO_VIDEO: &str =
+    "This one isn't a video, but a playlist or an archive. RGB Studio doesn't play those.";
 const NO_ENGINE: &str = "Needs Wallpaper Engine installed through Steam";
 const BASE_MISSING: &str = "The wallpaper this preset is based on isn't installed.";
 const BASE_IS_PRESET: &str = "This preset is based on another preset, which can't be played.";
@@ -172,6 +177,7 @@ fn look_at_file(found: &mut Wallpaper) -> Play {
     match found.kind {
         Kind::Application => Err(PROGRAM),
         Kind::Unknown => Err(UNSUPPORTED),
+        Kind::Video => video(found.path.clone()),
         _ => Ok(found.path.clone()),
     }
 }
@@ -227,7 +233,8 @@ fn judge(folder: &Path, project: &Map<String, Value>, engine: Option<&Path>) -> 
         },
         _ if !file.is_empty() && !can_be(kind, &file) => Err(UNSUPPORTED),
         Kind::Web | Kind::Live2d => file_in(folder, &file).map(|_| folder.to_path_buf()),
-        Kind::Video | Kind::Image => file_in(folder, &file),
+        Kind::Video => file_in(folder, &file).and_then(video),
+        Kind::Image => file_in(folder, &file),
     };
     (kind, play)
 }
@@ -381,6 +388,76 @@ fn file_in(folder: &Path, name: &str) -> Play {
     } else {
         Err(INCOMPLETE)
     }
+}
+
+/// The file, unless it only has a video's name. The player goes by what is in it,
+/// and a playlist isn't a video.
+fn video(path: PathBuf) -> Play {
+    let mut start = Vec::new();
+    let file = File::open(&path).map_err(|_| UNOPENED)?;
+    let read = file.take(VIDEO_START).read_to_end(&mut start);
+    read.map_err(|_| UNOPENED)?;
+    if is_playlist(&start) {
+        return Err(NO_VIDEO);
+    }
+    Ok(path)
+}
+
+/// Whether libmpv takes a file that starts like this for a list of others, or for
+/// an archive with files in it, whatever its name is. That of frame-rust 2.5.1
+/// knows all of these but `<asx`.
+fn is_playlist(start: &[u8]) -> bool {
+    const ARCHIVES: [&[u8]; 6] = [
+        b"PK",
+        b"Rar!",
+        b"7z\xbc\xaf",
+        b"\x1f\x8b",
+        b"\xfd7zXZ",
+        b"BZh",
+    ];
+    const UTF_16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"]; // no video is a text
+    const FIRST: [&str; 8] = [
+        "#extm3u",
+        "[playlist]",
+        "[reference]",
+        "[internetshortcut]",
+        "# mpv edl",
+        "mpv edl",
+        "ffconcat",
+        "<asx",
+    ];
+    /// Cue sheets begin with any of these.
+    const CUE: [&str; 14] = [
+        "file",
+        "track",
+        "index",
+        "title",
+        "catalog",
+        "cdtextfile",
+        "flags",
+        "isrc",
+        "performer",
+        "postgap",
+        "pregap",
+        "rem",
+        "songwriter",
+        "message",
+    ];
+    let begins = |with: &[&[u8]]| with.iter().any(|with| start.starts_with(with));
+    if begins(&ARCHIVES) || begins(&UTF_16) {
+        return true;
+    }
+    // Up to the first zero, which a video has soon.
+    let text = start.split(|&byte| byte == 0).next().unwrap_or_default();
+    let text = String::from_utf8_lossy(text).to_ascii_lowercase();
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    let network = |line: &[u8]| line.trim_ascii_start().starts_with(b"c=IN IP");
+    FIRST.iter().any(|first| text.starts_with(first))
+        || CUE.contains(&word)
+        || ["<mpd", "<compositionplaylist"].iter().any(|tag| text.contains(tag))
+        // A description of a stream may have anything before this line but a zero.
+        || start.first() != Some(&0) && start.split(|&byte| byte == b'\n').any(network)
 }
 
 fn read_project(folder: &Path) -> Result<Map<String, Value>, &'static str> {
@@ -1304,6 +1381,87 @@ mod tests {
                 check(&format!("My file.v2.{extension}"), kind, text);
             }
         }
+    }
+
+    /// The player's own libmpv took all of these for lists, but the last five.
+    #[test]
+    fn a_playlist_is_no_video() {
+        let d = Disk::new();
+        let long = format!("\u{1}\n{}\nc=IN IP4 127.0.0.1\n", "x".repeat(5000));
+        let utf16 = |text: &str| -> Vec<u8> {
+            let units = "\u{feff}".encode_utf16().chain(text.encode_utf16());
+            units.flat_map(u16::to_le_bytes).collect()
+        };
+        let lists: [&[u8]; 26] = [
+            b"#EXTM3U\nhttp://a/b\n",
+            b"\xef\xbb\xbf#EXTM3U\r\nhttp://a/b\r\n",
+            &utf16("#EXTM3U\nhttp://a/b\n"),
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n",
+            b"\n\n [PlayList] \nFile1=http://a/b\n",
+            b"[Reference]\nRef1=http://a/b\n",
+            b"[InternetShortcut]\nURL=http://a/b\n",
+            b"# mpv EDL v0\nhttp://a/b,0,10\n",
+            b"REM x\nFILE \"b.mp4\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+            b"\x0b\tfile \"b.mp4\" WAVE\n",
+            b"ffconcat version 1.0\nfile b.mp4\n",
+            b"<?xml version=\"1.0\"?>\n<MPD profiles=\"urn:mpeg:dash:profile:full:2011\">",
+            b"v=0\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nm=video 5004 RTP/AVP 96\r\n",
+            b"\x01\x02\0\nv=0\nc=IN IP4 127.0.0.1\nm=video 5004 RTP/AVP 96\n",
+            long.as_bytes(),
+            b"PK\x03\x04\x14\0\0\0",
+            b"7z\xbc\xaf\x27\x1c\0\x04",
+            b"\x1f\x8b\x08\0",
+            b"\xfd7zXZ\0\0",
+            b"BZh91AY&SY",
+            b"<CompositionPlaylist xmlns=\"x\"><ContentTitle>",
+            // It passed over these, or they weren't tried.
+            b"Rar!\x1a\x07\x01\0",
+            b"#extm3u\nhttp://a/b\n",
+            b"\xef\xbb\xbf \n<ASX version=\"3.0\">",
+            b"mpv EDL v0\nhttp://a/b,0,10\n",
+            &utf16("anything")[..6],
+        ];
+        for list in lists {
+            let text = String::from_utf8_lossy(list);
+            let text = text.chars().take(40).collect::<String>();
+            let own = d.put("own.mp4", "");
+            fs::write(&own, list).unwrap();
+            assert_eq!(trouble(&look_at(&own, None)), NO_VIDEO, "{text}");
+            let item = d.item("Steam", "1", VIDEO, &[]);
+            fs::write(item.join("rain.mp4"), list).unwrap();
+            let item = look_at(&item, None);
+            assert_eq!(
+                (item.kind, trouble(&item)),
+                (Kind::Video, NO_VIDEO),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_is_no_playlist() {
+        let d = Disk::new();
+        let videos: [&[u8]; 10] = [
+            b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41",
+            b"\0\0\0\x08wide\0\0\x01\0mdat\nc=IN IP4 of no matter",
+            b"\x1aE\xdf\xa3\x9fB\x86\x81\x01B\xf7\x81\x01B\xf2\x81\x04B\x82\x84webm\0<MPD",
+            b"RIFF\x0a\x01\x02\0AVI LIST",
+            b"0&\xb2u\x8ef\xcf\x11\xa6\xd9\0\xaa\0b\xcel",
+            b"OggS\0\x02\0\0",
+            b"GIF89a\x10\0\x10\0",
+            b"FLV\x01\x05\0\0\0\x09",
+            b"G@\0\x10\0\0",
+            b"",
+        ];
+        for video in videos {
+            let own = d.put("own.mp4", "");
+            fs::write(&own, video).unwrap();
+            let start = String::from_utf8_lossy(video);
+            assert_eq!(trouble(&look_at(&own, None)), "none", "{start}");
+        }
+        // The word at its start only looks like a cue sheet's.
+        let own = d.put("own.mp4", "FILEX \u{1}");
+        assert_eq!(trouble(&look_at(&own, None)), "none");
     }
 
     #[test]
