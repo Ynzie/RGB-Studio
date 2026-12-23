@@ -103,11 +103,16 @@ function Read-Shared($file) {
   try { $stream.CopyTo($bytes); , $bytes.ToArray() } finally { $stream.Close() }
 }
 
+# The files in the folder that aren't as they were built, or aren't there.
+function Get-Different($folder) {
+  @($newFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $folder $_)) -or (Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Files $_)).Hash })
+}
+
 # The new version is whole, alone, running and set up for its place.
 function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desktop = 'one', [switch]$OldFilesStay, $more = $null) {
   $exe = Join-Path $folder 'RGB Studio.exe'
   Check "exe is $version" ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -eq $version) (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-  $different = @($newFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $folder $_)) -or (Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Files $_)).Hash })
+  $different = @(Get-Different $folder)
   Check 'every file is there as it was built' ($different.Count -eq 0) $(if ($different) { $different -join ', ' } else { "$($newFiles.Count) files" })
   $others = @(Get-ChildItem -LiteralPath $folder -Recurse -File | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Where-Object { $newFiles -notcontains $_ -and $_ -ne 'uninstall.exe' })
   if ($OldFilesStay) { Note "$($others.Count) files of v1.1.1 stay, as its uninstaller was missing" }
@@ -141,6 +146,52 @@ function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desk
   Test-AppLog $logBefore $more
   if ($window) { Test-Colors 'it' $window }
   Save-Screenshot (Join-Path $Out "$case.png")
+}
+# ---- The wallpaper player in an update ----
+# What a running player holds.
+$heldFiles = 'resources\bin\frame-rust\frame-tools.exe', 'resources\bin\frame-rust\libmpv-2.dll'
+# RGB Studio's own players that show something.
+function Wait-OwnPlayer { Wait-For 90 { Get-Player | Where-Object { $_.Path -eq $player -and (Get-WallpaperWindow $_.Id) } } }
+function Test-Writable($file) { try { [IO.File]::Open($file, 'Open', 'ReadWrite', 'ReadWrite, Delete').Close(); $true } catch { $false } }
+# The setup is put over the same version here, so a file that it couldn't replace
+# would look like a new one. This makes the player's files those of an older
+# version, with something at their end and another time, and lets it play again.
+function Set-OldPlayer {
+  $exe = Join-Path $ownFolder 'RGB Studio.exe'
+  Stop-Process -Id (Get-MainApp $exe).ProcessId -Force
+  foreach ($file in $heldFiles | ForEach-Object { Join-Path $ownFolder $_ }) {
+    if (-not (Wait-For 20 { Test-Writable $file })) { throw "$file is still in use" }
+    $stream = [IO.File]::Open($file, 'Append')
+    $stream.Write([byte[]](1..16), 0, 16)
+    $stream.Close()
+    (Get-Item -LiteralPath $file).LastWriteTime = [datetime]'2020-01-01'
+  }
+  [void](Start-App $exe)
+  $plays = Wait-OwnPlayer
+  $old = @(Get-Different $ownFolder)
+  $free = @($heldFiles | Where-Object { Test-Writable (Join-Path $ownFolder $_) })
+  Check 'the player of an older version plays, and nothing can write to its files' `
+    (@($plays).Count -eq 1 -and "$($old | Sort-Object)" -eq "$heldFiles" -and $free.Count -eq 0) "process $($plays.Id), older: $($old -join ', '), can be written to: $(if ($free) { $free -join ', ' } else { 'none' })"
+  $plays
+}
+# So that the checks after an update mean something: with a player that the setup
+# doesn't close, they have to find the old files. This one has the very same files
+# under other names, so it isn't in RGB Studio's folder and goes on.
+function Test-HeldPlayer($video) {
+  $elsewhere = Join-Path $env:PUBLIC 'held player'
+  New-Item -ItemType Directory -Force -Path $elsewhere | Out-Null
+  foreach ($file in $heldFiles) { New-Item -ItemType HardLink -Path (Join-Path $elsewhere (Split-Path -Leaf $file)) -Value (Join-Path $ownFolder $file) | Out-Null }
+  $id = Start-WithoutAdmin "`"$elsewhere\frame-tools.exe`" run-video `"$video`" --no-tray --monitor \\.\DISPLAY1"
+  $shows = Wait-For 30 { Get-WallpaperWindow $id }
+  $lines = @(Read-Log 'install.log').Count
+  $code = Invoke-Setup $New '/S --force-run'
+  $said = @(Read-Log 'install.log' | Select-Object -Skip $lines)
+  $old = @(Get-Different $ownFolder)
+  Check 'a player that is not closed: its old files stay, and are found' ($shows -and (Get-Process -Id $id -ErrorAction SilentlyContinue) -and "$($old | Sort-Object)" -eq "$heldFiles") "process $id, older: $($old -join ', ')"
+  Check 'a player that is not closed: the installer says that it failed, and why' ($code -ne 0 -and $said -match "couldn't be copied: resources\\bin$" -and -not ($said -match ' installed, ')) "exit code $code, $($said -match 'player|frame-tools|copied' -join ' / ')"
+  Stop-Process -Id $id -Force
+  [void](Wait-For 20 { -not (Get-Process -Id $id -ErrorAction SilentlyContinue) })
+  Remove-Item -LiteralPath $elsewhere -Recurse -Force
 }
 function Test-Overlay {
   $settings = Read-Json 'settings.json'
@@ -282,37 +333,47 @@ $cases = [ordered]@{
     $other = Start-Process $other '-n 3000 127.0.0.1' -PassThru -WindowStyle Hidden
     Stop-Desktop
     [void](Start-Desktop)
-    $mine = { Get-Player | Where-Object { $_.Path -eq $player } }
     $lines = 'wallpaper player started on \S+: Video$'
 
-    $before = Update-ToNew
-    $first = Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }
+    [void](Update-ToNew)
+    $first = Wait-OwnPlayer
     Check 'the wallpaper plays' (@($first).Count -eq 1) "process $($first.Id)"
+    [void](Set-OldPlayer)
+    Test-HeldPlayer $video
+    $first = Wait-OwnPlayer
+    Check 'after an update that failed: the wallpaper plays' (@($first).Count -eq 1) "process $($first.Id)"
     $before = Update-ToNew
     Check 'after the update: the player of before is gone' (-not (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "process $($first.Id)"
-    $second = Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }
+    $second = Wait-OwnPlayer
     Check 'after the update: the wallpaper plays again' (@($second).Count -eq 1) "process $($second.Id)"
     Check 'the other program goes on' (Get-Process -Id $other.Id -ErrorAction SilentlyContinue) "process $($other.Id)"
     Check 'install.log: tells of it' ((Read-Log 'install.log') -match 'a frame-tools.exe of another program goes on') ((Read-Log 'install.log') -match 'frame-tools|player')
     Test-New $ownFolder 'HKCU' $true $before -more $lines
 
     # Players that nothing ends: not even RGB Studio knows them.
+    [void](Set-OldPlayer)
     $stray = { Start-WithoutAdmin "`"$player`" run-video `"$video`" --no-tray --monitor \\.\DISPLAY1" }
     $one = & $stray
     Check 'a player that was left runs' (Wait-For 30 { Get-WallpaperWindow $one }) "process $one"
-    $before = Update-ToNew
-    Check 'after the update: it is gone' (-not (Get-Process -Id $one -ErrorAction SilentlyContinue)) (((Read-Log 'install.log') -match 'player') -join ' / ')
-    Check 'after the update: the wallpaper plays again' (Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } }) "$(@(& $mine).Count) player(s)"
+    $lines = @(Read-Log 'install.log').Count
+    [void](Update-ToNew)
+    $said = @(Read-Log 'install.log' | Select-Object -Skip $lines)
+    Check 'after the update: it is gone' (-not (Get-Process -Id $one -ErrorAction SilentlyContinue)) "process $one"
+    Check 'install.log: tells that it was closed' ($said -match 'closed a wallpaper player that was left') ($said -match 'player|frame-tools' -join ' / ')
+    $different = @(Get-Different $ownFolder)
+    Check 'after the update: every file is there as it was built' ($different.Count -eq 0) $(if ($different) { $different -join ', ' } else { "$($newFiles.Count) files" })
+    $now = Wait-OwnPlayer
+    Check 'after the update: the wallpaper plays again' (@($now).Count -eq 1) "process $($now.Id)"
     $one = & $stray
-    [void](Wait-For 30 { Get-WallpaperWindow $one })
+    Check 'one that was left runs again' (Wait-For 30 { Get-WallpaperWindow $one }) "process $one"
     Test-Uninstall $ownFolder
-    Check 'uninstall: no player of RGB Studio is left' (-not (& $mine)) ((Get-Player | ForEach-Object Path) -join ', ')
+    Check 'uninstall: no player of RGB Studio is left' (-not (Get-Player | Where-Object { $_.Path -eq $player })) ((Get-Player | ForEach-Object Path) -join ', ')
     Check 'uninstall: its folder is gone' (-not (Test-Path $ownFolder)) $ownFolder
     Check 'uninstall: the other program goes on' (Get-Process -Id $other.Id -ErrorAction SilentlyContinue) "process $($other.Id)"
     Check 'uninstall: what the wallpapers have stored stays' (Test-Path (Join-Path $stored 'EBWebView\Local State')) $stored
 
     [void](Update-ToNew)
-    [void](Wait-For 90 { & $mine | Where-Object { Get-WallpaperWindow $_.Id } })
+    Check 'installed again: the wallpaper plays' (Wait-OwnPlayer)
     # As with the checkmark at "Delete the application data".
     [void](Invoke-Setup (Join-Path $ownFolder 'uninstall.exe') '/S /DELETEAPPDATA')
     Check 'uninstall with the app''s data: that is gone' (Wait-For 60 { -not (Test-Path (Split-Path -Parent $stored)) }) (Split-Path -Parent $stored)

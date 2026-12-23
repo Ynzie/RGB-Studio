@@ -51,7 +51,7 @@ $colors = @{
 # As Wallpaper Engine has a color in its files.
 function Get-Parts($color) { ($color.R, $color.G, $color.B | ForEach-Object { ($_ / 255).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }) -join ' ' }
 
-function New-Item2($where, $id, $project) {
+function New-WorkshopItem($where, $id, $project) {
   $folder = Join-Path $where "$workshop\$id"
   Write-Text (Join-Path $folder 'project.json') ($project | ConvertTo-Json -Depth 6)
   $folder
@@ -63,11 +63,11 @@ function New-Library {
   New-Item -Force 'HKCU:\Software\Valve\Steam' | Out-Null
   Set-ItemProperty 'HKCU:\Software\Valve\Steam' SteamPath $steam.Replace('\', '/').ToLower()
 
-  $folder = New-Item2 $steam '1001' @{ title = 'Smoke Video'; type = 'video'; file = 'clip one.avi'; preview = 'preview.jpg' }
+  $folder = New-WorkshopItem $steam '1001' @{ title = 'Smoke Video'; type = 'video'; file = 'clip one.avi'; preview = 'preview.jpg' }
   New-Video (Join-Path $folder 'clip one.avi') $colors.video
   New-Picture (Join-Path $folder 'preview.jpg') $colors.video 96 64
 
-  $folder = New-Item2 $library '1002' @{ title = 'Smoke Page'; type = 'web'; file = 'index.html'; preview = 'preview.png'
+  $folder = New-WorkshopItem $library '1002' @{ title = 'Smoke Page'; type = 'web'; file = 'index.html'; preview = 'preview.png'
     general = @{ properties = @{ shade = @{ type = 'color'; text = 'Shade'; order = 1; value = (Get-Parts $colors.web) } } } }
   New-Picture (Join-Path $folder 'preview.png') $colors.web 96 64
   Write-Text (Join-Path $folder 'index.html') @'
@@ -80,9 +80,9 @@ window.wallpaperPropertyListener = { applyUserProperties(changed) {
 </script>
 '@
   # In another library than what it is based on.
-  [void](New-Item2 $steam '1003' @{ title = 'Smoke Preset'; dependency = '1002'; preset = @{ shade = (Get-Parts $colors.preset) } })
+  [void](New-WorkshopItem $steam '1003' @{ title = 'Smoke Preset'; dependency = '1002'; preset = @{ shade = (Get-Parts $colors.preset) } })
 
-  $folder = New-Item2 $library '1004' @{ title = 'Smoke Scene'; type = 'scene'; file = 'scene.json' }
+  $folder = New-WorkshopItem $library '1004' @{ title = 'Smoke Scene'; type = 'scene'; file = 'scene.json' }
   Write-Text (Join-Path $folder 'scene.json') (@{
     general = @{ orthogonalprojection = @{ width = 640; height = 480 }; clearcolor = '0 0 0' }
     objects = @(@{ id = 1; name = 'All of it'; image = 'models/plain.json'; origin = '320 240 0'; size = '640 480'; color = (Get-Parts $colors.scene) })
@@ -90,19 +90,19 @@ window.wallpaperPropertyListener = { applyUserProperties(changed) {
   Write-Text (Join-Path $folder 'models\plain.json') '{"material":"materials/plain.json"}'
   Write-Text (Join-Path $folder 'materials\plain.json') '{"passes":[{"shader":"genericimage2","textures":[]}]}'
 
-  $folder = New-Item2 $library '1005' @{ title = 'Smoke Program'; type = 'application'; file = 'run.exe' }
+  $folder = New-WorkshopItem $library '1005' @{ title = 'Smoke Program'; type = 'application'; file = 'run.exe' }
   Copy-Item "$env:SystemRoot\System32\whoami.exe" (Join-Path $folder 'run.exe')
-  [void](New-Item2 $library '1006' @{ title = 'Smoke Half'; type = 'video'; file = 'clip.mp4' })
+  [void](New-WorkshopItem $library '1006' @{ title = 'Smoke Half'; type = 'video'; file = 'clip.mp4' })
   foreach ($one in @('1007', 'Smoke Goes'), @('1008', 'Smoke Vanishes')) {
-    $folder = New-Item2 $library $one[0] @{ title = $one[1]; type = 'video'; file = 'clip.avi' }
+    $folder = New-WorkshopItem $library $one[0] @{ title = $one[1]; type = 'video'; file = 'clip.avi' }
     New-Video (Join-Path $folder 'clip.avi') $colors.video
   }
-  $folder = New-Item2 $library '1009' @{ title = 'Smoke Torn'; type = 'web'; file = 'index.html' }
+  $folder = New-WorkshopItem $library '1009' @{ title = 'Smoke Torn'; type = 'web'; file = 'index.html' }
   $noise = New-Object byte[] 20000
   (New-Object Random 7).NextBytes($noise)
   [IO.File]::WriteAllBytes((Join-Path $folder 'index.html'), $noise)
 
-  $folder = New-Item2 $library '1010' @{ title = 'Smoke Wrong'; type = 'scene'; file = 'scene.json' }
+  $folder = New-WorkshopItem $library '1010' @{ title = 'Smoke Wrong'; type = 'scene'; file = 'scene.json' }
   Write-Text (Join-Path $folder 'scene.json') '{"objects": 5'
 
   New-Picture $pictureFile $colors.picture
@@ -177,12 +177,40 @@ function Test-Seen($what, $color, [int]$off = 12) {
   [void][Desktop]::Clear()
   $seen = Wait-For 40 { $part = Get-Share $color $off; if ($part -gt 60) { $part } }
   if (-not $seen) { $seen = Get-Share $color $off }
+  $script:lastSeen = $seen
   Copy-Item (Join-Path $Out 'wallpaper.png') (Join-Path $Out "$($what -replace '\W+', '-').png") -Force
   if ($window) {
     [Desktop]::Unhide($window)
     Start-Sleep 1
   }
   Check "${what}: can be seen" ($seen -gt 60) "$seen% of the screen in its color, the middle is $middle"
+}
+# After Test-Seen and the end of the player: whether the desktop is itself again.
+# The player only has it drawn anew when it ends by itself, which it never does
+# here, so its last picture could stay.
+function Test-NotSeen($what, $color, [int]$off = 12) {
+  $window = Get-VisibleWindow $app.ProcessId
+  [void][Desktop]::Clear()
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $gone = Wait-For 5 { (Get-Share $color $off) -lt 5 }
+  $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+  $now = Get-Share $color $off
+  Copy-Item (Join-Path $Out 'wallpaper.png') (Join-Path $Out "$($what -replace '\W+', '-').png") -Force
+  if ($window) {
+    [Desktop]::Unhide($window)
+    Start-Sleep 1
+  }
+  Check "${what}: its picture is gone from the desktop" $gone "$lastSeen% of the screen in its color before, $now% after $seconds s, the middle is $middle"
+}
+# Waits until the wallpaper is on the desktop and in sight. The tab says "Playing"
+# as soon as there is a process, and what a case then does to it would come too
+# early. Gives the player.
+function Wait-Shown($what, $title, $color, [int]$off = 12) {
+  $row = Wait-State $title 'on'
+  $now = Wait-For 30 { Get-Player | Where-Object { Get-WallpaperWindow $_.Id } }
+  Check "${what}: $title is on the desktop" ($row -and @($now).Count -eq 1) "process $($now.Id), $(Read-Rows)"
+  Test-Seen $what $color $off
+  $now
 }
 # The one player that runs now, with all that can be said about it.
 function Test-Player($what, [switch]$Again) {
@@ -285,6 +313,9 @@ $parts = [ordered]@{
     Check 'the tab says that it plays' (Wait-State 'Smoke Video' 'on') (Read-Rows)
     Check 'the one before it has ended' (-not (Get-Process -Id $before.Id -ErrorAction SilentlyContinue)) "process $($before.Id)"
     $script:last = Test-Player 'video'
+    # Without one the app takes the file for no video (has_window in wallpapers.rs).
+    $inside = Wait-For 10 { Get-WindowsOfClass $last.Id 'mpv' }
+    Check 'video: mpv has its window in the player''s' $inside $(if ($inside) { [Desktop]::Path(@($inside)[0]) -join ' < ' })
     Test-Seen 'video' $colors.video 60
     Show-PlayerLogs
     Show-Load 'the player, with a video' $last.Id
@@ -312,8 +343,7 @@ $parts = [ordered]@{
   }
   'settings' = {
     Select-Wallpaper 'Smoke Video'
-    [void](Wait-State 'Smoke Video' 'on')
-    $first = Get-Player
+    $first = Wait-Shown 'before the switch' 'Smoke Video' $colors.video 60
     $line = (Get-CimInstance Win32_Process -Filter "ProcessId = $($first.Id)").CommandLine
     Check 'a video is silent at first' ($line -match 'run-video' -and $line -notmatch '--unmute') $line
     Push-Tab 'label[for=wpMuted]'
@@ -321,9 +351,12 @@ $parts = [ordered]@{
     Check 'the switch gives it its sound' $line $line
     Push-Tab 'label[for=wpMuted]'
     [void](Wait-For 20 { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -notmatch '--unmute' } })
-    Check 'it still plays' (Wait-State 'Smoke Video' 'on') (Read-Rows)
+    [void](Wait-Shown 'after the switch' 'Smoke Video' $colors.video 60)
   }
   'Collect Diagnostics' = {
+    # The player has the title of a web page in its log, of a video it doesn't.
+    $pageLog = Join-Path $data 'wallpaper-page.log'
+    Write-Text $pageLog 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`index.html`, title="My \"own\" page", mode=x). Press Ctrl-C to stop.'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'diagnose.ps1') | ForEach-Object { Write-Host "    | $_" }
     $lines = @(Get-Content (Join-Path $root 'diagnostics\report.txt'))
     $from = [array]::IndexOf($lines, '==== Wallpapers ====')
@@ -333,16 +366,20 @@ $parts = [ordered]@{
     Check 'the report tells of the player and its rights' ($part -match '^running: frame-tools .* without admin rights$' -and $part -match '^player: ') (($part -match 'frame-tools') -join ' / ')
     Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
     Check 'of Windows'' settings' ($part -match '^User Account Control: on' -and $part -match '^Secondary Logon .*: \w+, start \w+') (($part -match 'Control|Secondary') -join ' / ')
-    Check 'and has the end of the player''s log' (Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt') ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
+    Check 'and has the end of the player''s log' (@(Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt').Count -eq 2) ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
+    $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-page.log.tail.txt'))
+    Check 'without the title of what was played' ($kept.Trim() -eq 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`index.html`, mode=x). Press Ctrl-C to stop.') $kept
+    Remove-Item $pageLog
   }
   'another resolution' = {
     $was = [Desktop]::Screen()
     # A smaller one, which that desktop has room for.
     $other = '1280x720'
-    if ($was -ne '1920x1080' -or [Desktop]::Screens() -notcontains $other) { Note "this screen only has $([Desktop]::Screens() -join ', ')"; return }
     $before = Get-Player
-    $code = [Desktop]::SetScreen($other)
-    if ($code -ne 0) { Note "Windows doesn't change it to $other ($code)"; return }
+    $can = $was -eq '1920x1080' -and [Desktop]::Screens() -contains $other
+    $code = if ($can) { [Desktop]::SetScreen($other) }
+    Check "the screen can be set to $other" ($can -and $code -eq 0) "it is $was, answer '$code', it has $([Desktop]::Screens() -join ', ')"
+    if (-not $can -or $code -ne 0) { return }
     foreach ($size in $other, $was) {
       if ($size -eq $was) { [void][Desktop]::SetScreen($was) }
       $right = Wait-For 30 { $window = Get-WallpaperWindow (Get-Player | Select-Object -First 1).Id; if ($window -and "$([Native]::RectOf($window))" -eq "0,0 $size" -and [Desktop]::Screen() -eq $size) { $window } }
@@ -352,7 +389,7 @@ $parts = [ordered]@{
     Check 'it is the same player all the time' ((Get-Player).Id -eq $before.Id) "process $($before.Id), now $((Get-Player).Id)"
   }
   'the page is unloaded' = {
-    $before = Get-Player
+    $before = Wait-Shown 'with the page' 'Smoke Video' $colors.video 60
     $window = Get-Window $app.ProcessId
     Push-InPage $page '#winClose'
     [void](Wait-For 10 { -not [Native]::IsWindowVisible($window) })
@@ -371,8 +408,7 @@ $parts = [ordered]@{
   'the player is killed' = {
     $title = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
     Select-Wallpaper 'llpaper'
-    [void](Wait-State $title 'on')
-    $first = Get-Player
+    $first = Wait-Shown 'before it is killed' $title $colors.picture
     [void](Wait-For 30 { @(Get-Family $first.Id).Count -ge 6 })
     $family = @(Get-Family $first.Id)
     Stop-Process -Id $first.Id -Force
@@ -402,14 +438,18 @@ $parts = [ordered]@{
   }
   'an item goes' = {
     Select-Wallpaper 'Smoke Goes'
-    [void](Wait-State 'Smoke Goes' 'on')
-    $before = Get-Player
+    $before = Wait-Shown 'before it is deleted' 'Smoke Goes' $colors.video 60
+    $starts = Get-Starts
     $folder = Join-Path $library "$workshop\1007"
     # As Steam does when the user unsubscribes.
     Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
-    Note "deleted while it plays: $(if (Test-Path -LiteralPath $folder) { 'left are ' + ((Get-ChildItem -LiteralPath $folder -Name) -join ', ') } else { 'all of it' })"
-    Start-Sleep 5
-    Check 'it isn''t started again and again' (@(Get-Player).Count -le 1) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
+    Check 'it can be deleted while it plays' (-not (Test-Path -LiteralPath $folder)) $(if (Test-Path -LiteralPath $folder) { 'left are ' + ((Get-ChildItem -LiteralPath $folder -Name) -join ', ') } else { 'nothing is left' })
+    # The video begins anew every three seconds, and the app looks after ten
+    # whether there is one.
+    Start-Sleep 15
+    Check 'deleted while it plays: the same player goes on' ((Get-Player).Id -eq $before.Id -and (Get-Starts) -eq $starts -and (Get-WallpaperWindow $before.Id) -and (Wait-State 'Smoke Goes' 'on' 1)) `
+      "process $($before.Id), now $((Get-Player).Id), $starts starts, now $(Get-Starts), $(Read-Rows)"
+    Test-Seen 'deleted while it plays' $colors.video 60
     Get-Player | Stop-Process -Force
     Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     $row = Wait-State '1007' 'failed' 30
@@ -440,7 +480,7 @@ $parts = [ordered]@{
     Select-Wallpaper 'Smoke Torn'
     [void](Wait-State 'Smoke Torn' 'on')
     Start-Sleep 12
-    Check 'a damaged page: its player stays' ((Wait-State 'Smoke Torn' 'on') -and @(Get-Player).Count -eq 1) (Read-Rows)
+    Check 'a damaged page: its player stays' ((Wait-State 'Smoke Torn' 'on') -and @(Get-Player | Where-Object { Get-WallpaperWindow $_.Id }).Count -eq 1) (Read-Rows)
     Show-PlayerLogs
   }
   'Wallpaper Engine runs' = {
@@ -455,24 +495,28 @@ $parts = [ordered]@{
     Check 'and not any more when it has ended' (Wait-For 10 { (Read-Tab).notes -notmatch 'wpEngineRuns' }) "shown: $((Read-Tab).notes)"
   }
   'Stop' = {
+    Select-Wallpaper 'Smoke Video'
+    [void](Wait-Shown 'a video before Stop' 'Smoke Video' $colors.video 60)
+    Push-Tab '#wpStop'
+    Check 'the player of a video is gone' (Wait-For 20 { -not (Get-Player) })
+    Test-NotSeen 'a video after Stop' $colors.video 60
+
     Select-Wallpaper 'Smoke Page'
-    [void](Wait-State 'Smoke Page' 'on')
-    $last = Get-Player
+    $last = Wait-Shown 'a page before Stop' 'Smoke Page' $colors.web
     [void](Wait-For 30 { @(Get-Family $last.Id).Count -ge 6 })
     $family = @(Get-Family $last.Id)
     Push-Tab '#wpStop'
     $left = @(Wait-Gone $family)
     Check 'nothing of the player is left' ($family.Count -gt 1 -and $left.Count -eq 0 -and -not (Get-Player)) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
     Check 'the tab says that nothing plays' (@((Read-Tab).rows).Count -eq 0) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
+    Test-NotSeen 'a page after Stop' $colors.web
     Start-Sleep 5
     Check 'and none comes back' (-not (Get-Player))
   }
   'Explorer starts anew' = {
-    Select-Wallpaper 'Smoke Video'
-    [void](Wait-State 'Smoke Video' 'on')
     foreach ($title in 'Smoke Video', 'Smoke Page') {
-      if ($title -ne 'Smoke Video') { Select-Wallpaper $title; [void](Wait-State $title 'on') }
-      $before = Get-Player
+      Select-Wallpaper $title
+      $before = if ($title -eq 'Smoke Video') { Wait-Shown 'old desktop with a video' $title $colors.video 60 } else { Wait-Shown 'old desktop with a page' $title $colors.web }
       Stop-Desktop
       $shell = Start-Desktop
       Check "${title}: there is a new desktop" ([Desktop]::Integrity($shell) -eq 8192) "process $shell"
@@ -512,13 +556,44 @@ $parts = [ordered]@{
     $left = @(Wait-Gone $family)
     Check 'and so is all that it had started' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
   }
+  # The same end as before an update (studio::quit). A program that is killed
+  # can't write to its log that it has ended the player.
+  'Quit in the tray' = {
+    Open-App
+    [void](Wait-Shown 'before Quit' 'Smoke Page' $colors.web)
+    Close-Page $page
+    $global:page = $null
+    $family = @(Get-Family $app.ProcessId)
+    $players = @($family | Where-Object { $_.Name -eq 'frame-tools.exe' })
+    $process = Get-Process -Id $app.ProcessId
+    [void]$process.Handle # or Windows forgets its exit code
+    $lines = @(Read-Log 'app.log').Count
+    [void][Desktop]::OpenTrayMenu($app.ProcessId)
+    $menu = Wait-For 10 { Get-WindowsOfClass $app.ProcessId '#32768' | Where-Object { [Native]::IsWindowVisible($_) } }
+    $texts = if ($menu) { Get-Texts @($menu)[0] }
+    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') ($texts -join ' | ')
+    $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
+    $at = [Windows.Automation.AutomationElement]::FromHandle(@($menu)[0]).FindFirst('Descendants', $named).Current.BoundingRectangle
+    [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $ended = $process.WaitForExit(15000)
+    $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+    # After ten seconds it would end without waiting for anything.
+    Check 'the app ends by itself, and in time' ($ended -and $process.ExitCode -eq 0 -and $seconds -lt 9) "after $seconds s, exit code $(if ($ended) { $process.ExitCode })"
+    $said = @(Read-Log 'app.log' | Select-Object -Skip $lines)
+    Check 'it has ended the player before' (@($said -match ' wallpaper player on \S+ ended \(').Count -eq 1) ($said -join ' / ')
+    $left = @(Wait-Gone $family)
+    Check 'nothing of both is left' ($players.Count -eq 1 -and $left.Count -eq 0 -and -not (Get-Player)) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
+    Test-NotSeen 'a page after Quit' $colors.web
+  }
   'without Show again' = {
     Open-App
-    Check 'the wallpaper of the last time is there' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    # So neither the kill nor Quit was taken for the user's Stop.
+    $before = Wait-Shown 'the wallpaper of the last time' 'Smoke Page' $colors.web
     Push-Tab 'label[for=wpStartup]'
     [void](Wait-For 10 { (Read-Json 'settings.json').wallpapers.atStartup -eq $false })
     Start-Sleep 2
-    Check 'switched off: it goes on' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    Check 'switched off: it goes on' ((Wait-State 'Smoke Page' 'on') -and (Get-Player).Id -eq $before.Id) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
     Close-Page $page
     Stop-Process -Id $app.ProcessId -Force
     [void](Wait-For 20 { -not (Get-Player) })
@@ -541,16 +616,15 @@ $parts = [ordered]@{
     Check 'the tab lets the user choose one' (@((Read-Tab).monitors).Count -eq 3) ((Read-Tab).monitors -join ' | ')
     Push-Tab '#wpMonitors button:nth-child(2)'
     Select-Wallpaper 'llpaper'
-    [void](Wait-State ([IO.Path]::GetFileNameWithoutExtension($pictureFile)) 'on')
-    $first = Get-Player
-    [void](Wait-For 30 { Get-WallpaperWindow $first.Id })
+    $first = Wait-Shown 'first wallpaper' ([IO.Path]::GetFileNameWithoutExtension($pictureFile)) $colors.picture
     Push-Tab '#wpMonitors button:nth-child(3)'
     Select-Wallpaper 'Smoke Page'
-    [void](Wait-State 'Smoke Page' 'on')
-    $second = Get-Player | Where-Object { $_.Id -ne $first.Id }
+    $second = Wait-For 30 { Get-Player | Where-Object { $_.Id -ne $first.Id -and (Get-WallpaperWindow $_.Id) } }
     Push-Tab '#wpMonitors button:nth-child(1)'
-    Check 'each has a player of its own' ($first -and $second -and (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "processes $($first.Id) and $($second.Id); $(Read-Rows)"
+    $both = Wait-For 20 { @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }
+    Check 'each has a player of its own' ($first -and $second -and $both -and (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "processes $($first.Id) and $($second.Id); $(Read-Rows)"
     if (-not $second) { return }
+    Test-Seen 'second wallpaper over the first' $colors.web
     # Their WebView2 has started its own programs by then.
     Start-Sleep 10
     $folders = foreach ($one in $first, $second) {
@@ -563,6 +637,7 @@ $parts = [ordered]@{
     Stop-Process -Id $first.Id -Force
     $next = Wait-For 30 { Get-Player | Where-Object { $_.Id -notin $first.Id, $second.Id } }
     $over = Wait-For 30 { Get-WallpaperWindow $next.Id }
+    Check 'the first is killed: it is on the desktop again' $over "process $($first.Id), then $($next.Id)"
     Start-Sleep 5
     $left = @($browser | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
     Check 'the first is killed: the second still runs' (Get-Process -Id $second.Id -ErrorAction SilentlyContinue) "process $($second.Id), the first is $($next.Id) now"
@@ -571,15 +646,17 @@ $parts = [ordered]@{
     # The first one has been put in front of it again.
     if ($over) { [Desktop]::Hide($over) }
     Test-Seen 'second wallpaper' $colors.web
+    if ($over) { [Desktop]::Unhide($over) }
 
     Remove-Item $secondMonitor
     [Desktop]::TellOfMonitors()
     Check 'the second monitor is unplugged: its player ends' (Wait-For 20 { -not (Get-Process -Id $second.Id -ErrorAction SilentlyContinue) }) "left: $((Get-Player).Id)"
     Start-Sleep 3
-    Check 'and the first goes on' ((Get-Player).Id -eq $next.Id) (Read-Rows)
+    Check 'and the first goes on' ((Get-Player).Id -eq $next.Id -and (Get-WallpaperWindow $next.Id)) (Read-Rows)
+    Test-Seen 'without the second monitor' $colors.picture
     Write-Text $secondMonitor '\\.\Display1'
     [Desktop]::TellOfMonitors()
-    Check 'it is back, with another device name: so is its wallpaper' (Wait-For 30 { @(Get-Player).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
+    Check 'it is back, with another device name: so is its wallpaper' (Wait-For 30 { @(Get-Player | Where-Object { Get-WallpaperWindow $_.Id }).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
     Push-Tab '#wpStop'
     Check 'Stop all ends both' (Wait-For 20 { -not (Get-Player) }) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
     $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })

@@ -113,6 +113,12 @@ public static class Desktop {
   }
   // As Windows tells all programs when a monitor comes or goes.
   public static void TellOfMonitors() { PostMessage((IntPtr)0xFFFF, 0x7E, (IntPtr)32, IntPtr.Zero); } // WM_DISPLAYCHANGE
+  // As the taskbar tells a program that its icon was clicked with the right
+  // button. The message is the one of the crate tray-icon.
+  public static bool OpenTrayMenu(int pid) {
+    foreach (IntPtr window in WindowsOf(pid)) if (Name(window) == "tray_icon_app") return PostMessage(window, 6002, IntPtr.Zero, (IntPtr)0x205); // WM_RBUTTONUP
+    return false;
+  }
   // The lasting id of the first monitor, as app\src\monitors.rs has it.
   public static string MonitorId() {
     var screen = new Device(); screen.Size = Marshal.SizeOf(screen);
@@ -201,6 +207,8 @@ function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
 function Get-WallpaperWindow([int]$id) {
   [Desktop]::WindowsOf($id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
 }
+# Those of a class, wherever they are in it.
+function Get-WindowsOfClass([int]$id, $class) { [Desktop]::WindowsOf($id) | Where-Object { [Desktop]::Path($_)[0] -eq $class } }
 # Waits until nothing of a family runs any more, its console hosts included.
 # Gives the names of those that stayed.
 function Wait-Gone($family) {
