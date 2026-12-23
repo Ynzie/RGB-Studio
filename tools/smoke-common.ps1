@@ -287,7 +287,10 @@ function Get-Colors($window) {
   $rect = [Native]::RectOf($window)
   $screen = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
   $left = [math]::Max($rect.Left, 0); $top = [math]::Max($rect.Top, 0)
-  $width = [math]::Min($rect.Right, $screen.Right) - $left; $height = [math]::Min($rect.Bottom, $screen.Bottom) - $top
+  Get-AreaColors $left $top ([math]::Min($rect.Right, $screen.Right) - $left) ([math]::Min($rect.Bottom, $screen.Bottom) - $top)
+}
+# The same for a part of the screen.
+function Get-AreaColors([int]$left, [int]$top, [int]$width, [int]$height) {
   $picture = New-Object Drawing.Bitmap $width, $height
   $canvas = [Drawing.Graphics]::FromImage($picture)
   $canvas.CopyFromScreen($left, $top, 0, 0, $picture.Size)

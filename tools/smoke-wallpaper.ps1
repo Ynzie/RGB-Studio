@@ -10,8 +10,9 @@
 # has a debugging port, unloads the page after 20 seconds instead of 10 minutes,
 # and can have a second monitor on a machine with one.
 #
-# Steam and all wallpapers are made up here. The scene is one plain layer, which
-# needs nothing of Wallpaper Engine; real scenes can't be tried here.
+# Steam and all wallpapers are made up here, but for the list in Browse Workshop,
+# which is Steam's own. The scene is one plain layer, which needs nothing of
+# Wallpaper Engine; real scenes can't be tried here.
 param(
   [Parameter(Mandatory)][string]$New,
   [Parameter(Mandatory)][string]$Smoke,
@@ -29,6 +30,7 @@ $browsers = Join-Path $env:LOCALAPPDATA 'rgb-studio'
 $secondMonitor = Join-Path $env:PUBLIC 'second monitor'
 $global:page = $null
 $script:app = $null
+$script:list = $null # Steam's answer, if it gives this machine one
 
 # ---- What there is to play ----
 # Steam's own folder, and a library elsewhere with a space and letters beyond
@@ -49,6 +51,7 @@ $colors = @{
   web     = [Drawing.Color]::FromArgb(30, 90, 220)
   preset  = [Drawing.Color]::FromArgb(240, 140, 20)
   scene   = [Drawing.Color]::FromArgb(130, 60, 200)
+  steam   = [Drawing.Color]::FromArgb(200, 40, 40)
 }
 # As Wallpaper Engine has a color in its files.
 function Get-Parts($color) { ($color.R, $color.G, $color.B | ForEach-Object { ($_ / 255).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }) -join ' ' }
@@ -143,7 +146,7 @@ function Read-Tab {
 function Read-Rows { @((Read-Tab).rows | ForEach-Object { "$($_.title): $($_.said)" }) -join ' / ' }
 function Get-Cards {
   $cards = Invoke-Page $page @'
-[...document.querySelectorAll('.wp-card')].map((c) => ({ title: c.querySelector('.wp-title').textContent, kind: c.querySelector('.wp-kind').textContent,
+[...document.querySelectorAll('#wpGrid .wp-card')].map((c) => ({ title: c.querySelector('.wp-title').textContent, kind: c.querySelector('.wp-kind').textContent,
   why: (c.querySelector('.wp-why') || {}).textContent || '', can: c.querySelector('.wp-play').getAttribute('aria-disabled') !== 'true',
   picture: (c.querySelector('img') || {}).naturalWidth || 0 }))
 '@ | ConvertFrom-Json
@@ -184,6 +187,185 @@ function Watch-Tab {
 function Update-Library {
   Push-Tab '#wpRescan'
   [void](Wait-For 20 { (Invoke-Page $page "document.querySelector('#wpRescan').disabled") -eq 'false' })
+}
+
+# ---- Browse Workshop ----
+# Its list is Steam's own. There is no Steam here to open an item in, though: this
+# makes one that only writes down how it was started.
+$steamExe = Join-Path $steam 'steam.exe'
+$steamStarts = Join-Path $steam 'starts.txt'
+function New-Steam {
+  Add-Type -OutputAssembly $steamExe -OutputType WindowsApplication -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Principal;
+using System.Text.RegularExpressions;
+
+public static class MadeUpSteam {
+  public static void Main(string[] args) {
+    var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "whoami.exe"), "/groups");
+    start.UseShellExecute = false; start.RedirectStandardOutput = true; start.CreateNoWindow = true;
+    string groups;
+    using (var whoami = Process.Start(start)) groups = whoami.StandardOutput.ReadToEnd();
+    bool admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    string level = Regex.Match(groups, @"S-1-16-(\d+)").Groups[1].Value;
+    File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "starts.txt"),
+      string.Join(" ", args) + ", integrity level " + level + ", admin " + admin + "\r\n");
+  }
+}
+'@
+}
+function Get-SteamStarts { @(if (Test-Path $steamStarts) { Get-Content $steamStarts }) }
+# What Steam keeps about these items: `installed` are finished, the others only
+# subscribed to.
+function Write-SteamItems($ids, [switch]$Installed) {
+  $each = { param($more) ($ids | ForEach-Object { "`t`t`"$_`"`r`n`t`t{`r`n`t`t`t`"manifest`"`t`t`"1`"$more`r`n`t`t}`r`n" }) -join '' }
+  $lines = "`"AppWorkshop`"`r`n{`r`n`t`"appid`"`t`t`"431960`"`r`n`t`"WorkshopItemsInstalled`"`r`n`t{`r`n$(if ($Installed) { & $each "`r`n`t`t`t`"size`"`t`t`"500`"" })`t}`r`n" +
+    "`t`"WorkshopItemDetails`"`r`n`t{`r`n$(& $each '')`t}`r`n}`r`n"
+  Write-Text (Join-Path $steam 'steamapps\workshop\appworkshop_431960.acf') $lines
+}
+
+function Show-View($view) { Push-Tab "#wpView button[data-v=$view]" }
+# Has the page keep what the app answers, from now on.
+function Watch-Answers {
+  [void](Invoke-Page $page @'
+(() => { const all = rgb.wallpapers, browse = all.browse;
+  window.smokeAnswers = [];
+  all.browse = async (query) => {
+    const start = performance.now(), r = await browse(query);
+    window.smokeAnswers.push({ search: query.search, page: query.page, ok: r.ok, error: r.error || '', unreadable: !!r.unreadable, items: (r.items || []).length, pages: r.pages, count: r.count, ms: Math.round(performance.now() - start) });
+    return r;
+  };
+})()
+'@)
+}
+# What the view shows. A picture counts as drawn once it is loaded and decoded.
+function Read-Browse {
+  Invoke-Page $page @'
+(() => { const grid = document.querySelector('#wbGrid'), box = grid.getBoundingClientRect(), cards = [...grid.querySelectorAll('.wp-card')];
+  const drawn = (c) => { const i = c.querySelector('img'); return !!i && i.complete && i.naturalWidth > 0; };
+  const inView = cards.filter((c) => { const r = c.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; });
+  return { hidden: document.hidden, focus: document.hasFocus(), ids: cards.map((c) => c.dataset.id), inView: inView.length, drawn: inView.filter(drawn).length,
+    loading: inView.filter((c) => { const i = c.querySelector('img'); return i && !i.complete; }).length,
+    pictures: grid.querySelectorAll('img').length, last: cards.indexOf(inView[inView.length - 1]) + 1,
+    foot: document.querySelector('#wbFoot').textContent, error: !!document.querySelector('#wbFoot .err'),
+    buttons: [...document.querySelectorAll('#wbFoot button')].map((b) => b.textContent), answers: window.smokeAnswers };
+})()
+'@ | ConvertFrom-Json
+}
+# Waits for the answer to what was asked for after so many others. If Steam doesn't
+# answer, it is asked once more, with the page's own button. That Steam refuses or is
+# slow here says nothing about the app: then this only warns, and gives nothing. An
+# answer that can't be read is a failure.
+function Wait-Answer($what, [int]$after) {
+  foreach ($try in 1, 2) {
+    $answer = Wait-For 90 { $all = @((Read-Browse).answers); if ($all.Count -gt $after) { $all[-1] } }
+    if (-not $answer -or $answer.ok -or $answer.unreadable) { break }
+    Note "${what}: no list after $($answer.ms) ms: $($answer.error)"
+    $now = Read-Browse
+    Check "${what}: the page says why there is none, with two ways on" ($now.error -and $now.foot.StartsWith($answer.error) -and ($now.buttons -join ', ') -eq 'Try again, Open the Workshop in Steam') $now.foot
+    if ($try -eq 1) {
+      Start-Sleep 30
+      $after = @((Read-Browse).answers).Count
+      Push-Tab '#wbFoot button'
+    }
+  }
+  if ($answer -and -not $answer.ok -and -not $answer.unreadable) {
+    Write-Host "::warning title=Steam::Steam gave this machine no list, so a part of Browse Workshop wasn't tried ($what): $($answer.error)"
+    return
+  }
+  Check "${what}: Steam's answer can be read" ($answer.ok -and $answer.items -gt 0) "$($answer.items) items, page $($answer.page) of $($answer.pages), $($answer.count) in all, after $($answer.ms) ms $($answer.error)"
+  if ($answer.ok) { $answer }
+}
+# In place of Steam's list, so that the rest can be tried without it.
+function Use-MadeUpList {
+  [void](Invoke-Page $page @'
+(() => { const items = [1, 2, 3].map((n) => ({ id: String(3000000000 + n), title: 'Made up ' + n, picture: null, kind: 'web', subscribers: n, size: 1048576, path: null }));
+  rgb.wallpapers.browse = async () => ({ ok: true, items, page: 1, pages: 1, count: 3 });
+})()
+'@)
+  Push-Tab '#wbFoot button'
+  Check 'a made-up list is shown in its place' (Wait-For 10 { @((Read-Browse).ids).Count -eq 3 }) (Read-Browse).foot
+}
+# The pictures in view, on the screen: how many of them have more colors than an
+# empty place, which is almost of one color.
+function Measure-Pictures {
+  $rect = [Native]::RectOf((Get-Window $app.ProcessId))
+  $places = Invoke-Page $page @'
+(() => { const box = document.querySelector('#wbGrid').getBoundingClientRect(), d = devicePixelRatio;
+  return [...document.querySelectorAll('#wbGrid .wp-pic')].map((p) => p.getBoundingClientRect()).filter((r) => r.top >= box.top && r.bottom <= box.bottom)
+    .map((r) => [r.left * d + 4, r.top * d + 4, r.width * d - 8, r.height * d - 8].map(Math.round));
+})()
+'@ | ConvertFrom-Json
+  $counts = @($places | ForEach-Object { (Get-AreaColors ($rect.Left + $_[0]) ($rect.Top + $_[1]) $_[2] $_[3]).Count })
+  [pscustomobject]@{ Full = @($counts | Where-Object { $_ -gt 100 }).Count; All = $counts.Count; Text = "colors of each: $($counts -join ', ')" }
+}
+# Waits until the pictures in view are there, or failed. Gives what the view shows.
+function Wait-Pictures([int]$seconds = 60) {
+  Start-Sleep -Milliseconds 500
+  [void](Wait-For $seconds { $now = Read-Browse; $now.pictures -and -not $now.loading })
+  Read-Browse
+}
+# Some items have no picture, and one or the other may not load.
+function Test-Pictures($what) {
+  $enough = { param($now) $now.inView -gt 0 -and $now.drawn -ge 0.75 * $now.inView }
+  $now = Wait-Pictures
+  if ($now.drawn -eq 0) {
+    $address = Invoke-Page $page "rgb.wallpapers.browse({ search: '', sort: 'trend', kind: null, adult: false, page: 1 }).then((r) => r.items.find((x) => x.picture).picture)" | ConvertFrom-Json
+    try { [void](Invoke-WebRequest $address -UseBasicParsing -TimeoutSec 30) }
+    catch { Write-Host "::warning title=Steam::Steam gave this machine no pictures, so they weren't tried: $($_.Exception.Message)"; return }
+  }
+  Check "${what}: the pictures are drawn" (& $enough $now) "$($now.drawn) of $($now.inView) in view, $($now.pictures) loaded in all"
+  Start-Sleep 1
+  $seen = Measure-Pictures
+  Check "${what}: and can be seen on the screen" ($seen.All -gt 0 -and $seen.Full -ge 0.75 * $seen.All) "$($seen.Full) of $($seen.All), $($seen.Text)"
+}
+# What the page's own WebView2 takes, by what its processes are for.
+function Show-Browser($when) {
+  $all = @(Get-WebViews $app.ProcessId)
+  $kinds = $all | Group-Object { if ($_.CommandLine -match '--type=([\w-]+)') { $Matches[1] } else { 'browser' } } | ForEach-Object { "$($_.Name) $((Get-Memory $_.Group).Private)" }
+  $memory = Get-Memory $all
+  Write-Host ('  memory: {0}: WebView2 x{1}: {2} MB private ({3}), {4} MB working set' -f $when, $memory.Count, $memory.Private, ($kinds -join ', '), $memory.Working)
+}
+function Get-Badge($id) {
+  Invoke-Page $page "(() => { const text = (s) => (document.querySelector('#wbGrid .wp-card[data-id=`"$id`"] ' + s) || {}).textContent || ''; return { badge: text('.wp-badge'), why: text('.wp-why') } })()" | ConvertFrom-Json
+}
+function Push-Card($id) {
+  $card = "#wbGrid .wp-card[data-id=`"$id`"] .wp-play"
+  # It takes no click for a moment after the last one.
+  if (-not (Wait-For 10 { (Invoke-Page $page "document.querySelector('$card').getAttribute('aria-disabled')") -eq 'null' })) { throw "the card of $id is off" }
+  Push-Tab $card
+}
+# Clicks the desktop beside the window with the real mouse, and then its title bar.
+# Gives what the page has heard of that.
+function Switch-Away {
+  [void](Invoke-Page $page "(() => { const heard = window.smokeFocus; if (heard) { heard.length = 0; return } window.smokeFocus = []; for (const what of ['blur', 'focus']) window.addEventListener(what, () => window.smokeFocus.push(what)) })()")
+  $heard = { (Invoke-Page $page 'window.smokeFocus' | ConvertFrom-Json | ForEach-Object { $_ }) -join ', ' }
+  $rect = [Native]::RectOf((Get-Window $app.ProcessId))
+  [Native]::Click($rect.Left - 60, $rect.Top + 400)
+  [void](Wait-For 5 { (& $heard) -match 'blur' })
+  [Native]::Click($rect.Left + 420, $rect.Top + 18)
+  [void](Wait-For 5 { (& $heard) -match 'focus' })
+  Start-Sleep 1
+  & $heard
+}
+# One that was opened in Steam from here, and one that was subscribed to in Steam
+# itself, are not finished: whatever the user does, neither says "Play".
+function Test-NotYet($what, $opened, $other) {
+  $right = { (Get-Badge $opened).badge -eq 'Waiting for Steam' -and (Get-Badge $other).badge -eq '' }
+  $say = { "'$((Get-Badge $opened).badge)' and '$((Get-Badge $other).badge)'" }
+  # The app looks every three seconds.
+  Start-Sleep 8
+  Check "${what}: neither says Play" (& $right) (& $say)
+  $heard = Switch-Away
+  Check "${what}: nor after the user was away" ($heard -match '^blur.*focus$' -and (& $right)) "$(& $say), the page heard: $heard"
+  Show-View 'mine'
+  Update-Library
+  $mine = @(Get-Cards | Where-Object { $_.title -like 'From Steam *' -and $_.can })
+  Show-View 'browse'
+  Start-Sleep 1
+  Check "${what}: nor after a new look, which finds both" ($mine.Count -eq 2 -and (& $right)) "$(& $say), in My wallpapers: $($mine.title -join ', ')"
 }
 
 # ---- The icon in the tray ----
@@ -805,8 +987,145 @@ $parts = [ordered]@{
     Close-Page $page
     Stop-Process -Id $app.ProcessId -Force
   }
+  'Browse Workshop' = {
+    [void](Wait-For 10 { -not (Get-App) })
+    Open-App
+    Show-Browser 'My wallpapers'
+    Watch-Answers
+    Show-View 'browse'
+    $script:list = Wait-Answer 'the first page' 0
+    if (-not $list) { Use-MadeUpList; return }
+    $now = Read-Browse
+    Check 'at least 20 wallpapers are shown' (@($now.ids).Count -ge 20) "$(@($now.ids).Count), the first are $($now.ids[0..2] -join ', ')"
+    Test-Pictures 'the first page'
+    Save-Screenshot (Join-Path $Out 'browse.png')
+    # So that the look at the screen means something.
+    [void](Invoke-Page $page "document.querySelectorAll('#wbGrid img').forEach((i) => { i.style.visibility = 'hidden' })")
+    Start-Sleep 1
+    $seen = Measure-Pictures
+    [void](Invoke-Page $page "document.querySelectorAll('#wbGrid img').forEach((i) => { i.style.visibility = '' })")
+    Check 'without its picture a place would be found empty' ($seen.All -gt 0 -and $seen.Full -eq 0) $seen.Text
+    Show-Browser 'Browse Workshop, first page'
+  }
+  'searching and scrolling' = {
+    if (-not $list) { Note 'not without a list from Steam'; return }
+    $first = Read-Browse
+    $type = { param($text) [void](Invoke-Page $page "(() => { const s = document.querySelector('#wbSearch'); s.value = '$text'; s.dispatchEvent(new Event('input', { bubbles: true })); })()") }
+    $asked = @($first.answers).Count
+    & $type 'rain'
+    if (Wait-Answer 'a search' $asked) {
+      $now = Wait-For 10 { $one = Read-Browse; if (@($one.ids).Count) { $one } }
+      $same = @($now.ids | Where-Object { $first.ids -contains $_ })
+      Check 'a search brings another list' ($now.answers[-1].search -eq 'rain' -and @($now.ids).Count -gt 0 -and $same.Count -lt 0.5 * @($now.ids).Count) "$(@($now.ids).Count) wallpapers, $($same.Count) of them were in the first list"
+    }
+    $asked = @((Read-Browse).answers).Count
+    & $type ''
+    if (-not (Wait-Answer 'back to the first list' $asked)) { return }
+    [void](Wait-For 10 { @((Read-Browse).ids).Count -ge 20 })
+
+    # A view at a time, each until its pictures are there.
+    $most = 0; $widest = 0; $steps = 0; $undrawn = 0
+    while ($steps -lt 40) {
+      $now = Wait-Pictures 20
+      $undrawn += $now.inView - $now.drawn
+      $most = [math]::Max($most, $now.pictures); $widest = [math]::Max($widest, $now.inView)
+      if ($now.error -or $now.last -ge 100) { break }
+      [void](Invoke-Page $page "(() => { const grid = document.querySelector('#wbGrid'); grid.scrollTop += grid.clientHeight })()")
+      $steps++
+    }
+    $pages = @($now.answers | Select-Object -Skip $asked)
+    if ($now.error) {
+      Check 'scrolling: Steam''s answers can be read' (-not $pages[-1].unreadable) $pages[-1].error
+      Write-Host "::warning title=Steam::Steam stopped answering at page $($pages[-1].page), so scrolling was only tried up to there: $($pages[-1].error)"
+    } else { Check 'scrolling brings at least 100 wallpapers' (@($now.ids).Count -ge 100 -and $now.last -ge 100) "$(@($now.ids).Count) after $steps views, the last one seen is number $($now.last), $undrawn places without a picture" }
+    Check 'each page is asked for once, and in order' ($pages.Count -gt 1 -and ($pages.page -join ' ') -eq ((1..$pages.Count) -join ' ')) "pages $($pages.page -join ', '), after $($pages.ms -join ', ') ms, with $($pages.items -join ', ') items"
+    Check 'no wallpaper is there twice' (@($now.ids | Sort-Object -Unique).Count -eq @($now.ids).Count) "$(@($now.ids).Count) wallpapers"
+    Check 'only the pictures near the view are kept' ($most -gt 0 -and $most -le 3 * $widest) "at most $most at once, up to $widest in view"
+    Show-Browser "Browse Workshop, $(@($now.ids).Count) wallpapers scrolled through, $($now.pictures) pictures"
+    Save-Screenshot (Join-Path $Out 'browse-scrolled.png')
+  }
+  'Browse Workshop in the tray' = {
+    $window = Get-Window $app.ProcessId
+    # The page goes after 20 seconds otherwise.
+    [void](Invoke-Page $page 'rgb.win.keepPage(true)')
+    foreach ($button in 'winClose', 'winMin') {
+      $before = if ($list) { Wait-Pictures } else { Read-Browse }
+      Check "${button}: before, the page is in view" (-not $before.hidden -and $before.focus) "$($before.pictures) pictures, hidden $($before.hidden), focus $($before.focus)"
+      Push-InPage $page "#$button"
+      [void](Wait-For 10 { -not [Native]::IsWindowVisible($window) })
+      [void](Wait-For 10 { $one = Read-Browse; $one.hidden -and $one.pictures -eq 0 })
+      $now = Read-Browse
+      Check "${button}: the page knows that it can't be seen" ($now.hidden -and -not [Native]::IsWindowVisible($window)) "window visible $([Native]::IsWindowVisible($window)), document.hidden $($now.hidden)"
+      if ($list) { Check "${button}: it has given its pictures back" ($before.pictures -gt 0 -and $now.pictures -eq 0) "$($before.pictures) before, $($now.pictures) now" }
+      if ($button -eq 'winClose') {
+        foreach ($seconds in 5, 25) { Start-Sleep $seconds; Show-Browser "in the tray, $seconds s more" }
+        Check "${button}: nothing is asked meanwhile" (@((Read-Browse).answers).Count -eq @($before.answers).Count) "$(@($before.answers).Count) answers before, $(@((Read-Browse).answers).Count) now"
+      }
+      [void](Start-App $exe)
+      [void](Wait-For 20 { [Native]::IsWindowVisible($window) })
+      $back = Wait-For 10 { $one = Read-Browse; if (-not $one.hidden -and $one.focus) { $one } }
+      Check "${button}: the window is back, and the keyboard goes to the page" $back "document.hidden $((Read-Browse).hidden), focus $((Read-Browse).focus)"
+      Check "${button}: with the same wallpapers in view" ((Read-Browse).last -eq $before.last -and @((Read-Browse).ids).Count -eq @($before.ids).Count) "number $($before.last) was the last in view, now $((Read-Browse).last)"
+      if ($list) { Test-Pictures "$button, back" }
+      Test-Colors "$button, back" $window
+    }
+    Show-Browser 'back in view'
+    [void](Invoke-Page $page 'rgb.win.keepPage(false)')
+  }
+  # As Steam would do it, one step after the other. What it "downloads" is made up.
+  'a wallpaper from Steam' = {
+    [void](Invoke-Page $page "document.querySelector('#wbGrid').scrollTop = 0")
+    $id, $other = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq '' } | Select-Object -First 2)
+    if (-not $other) { throw 'no two wallpapers to try' }
+    Push-Card $id
+    [void](Wait-For 20 { (Get-Badge $id).why })
+    $now = Get-Badge $id
+    Check 'without Steam the wallpaper says so' ($now.why -eq "Steam isn't installed on this PC." -and $now.badge -eq '') "$($now.why) $($now.badge)"
+
+    New-Steam
+    Start-Process $steamExe '-- steam://try' -Wait
+    Check 'the made-up Steam can tell admin rights' ((Get-SteamStarts) -join '|' -eq '-- steam://try, integrity level 12288, admin True') (Get-SteamStarts)
+    Remove-Item $steamStarts -ErrorAction SilentlyContinue
+    Push-Card $id
+    [void](Wait-For 30 { Get-SteamStarts })
+    Check 'a click opens it in Steam, with the right address and not as admin' ((Get-SteamStarts) -join '|' -eq "-- steam://url/CommunityFilePage/$id, integrity level 8192, admin False") (Get-SteamStarts)
+    Check 'it says that it waits for Steam' (Wait-For 5 { (Get-Badge $id).badge -eq 'Waiting for Steam' }) (Get-Badge $id).badge
+
+    # All that it takes to play them is there from the start, but Steam says that it
+    # isn't done.
+    foreach ($one in $id, $other) {
+      $folder = New-WorkshopItem $steam $one @{ title = "From Steam $one"; type = 'web'; file = 'index.html' }
+      Write-Text (Join-Path $folder 'index.html') "<!doctype html><title>Smoke</title><body style=`"margin:0;background:rgb($($colors.steam.R),$($colors.steam.G),$($colors.steam.B))`">"
+    }
+    Write-SteamItems $id, $other
+    Test-NotYet 'subscribed to, not finished' $id $other
+    $downloads = Join-Path $steam 'steamapps\workshop\downloads\431960'
+    foreach ($one in $id, $other) { Write-Text (Join-Path $downloads "$one\music.mp3") 'half' }
+    Write-SteamItems $id, $other -Installed
+    Test-NotYet 'a part still in downloads' $id $other
+
+    foreach ($one in $id, $other) { Remove-Item -LiteralPath (Join-Path $downloads $one) -Recurse -Force }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Check 'finished: it says Play, without a click' (Wait-For 20 { (Get-Badge $id).badge -eq 'Play' }) "'$((Get-Badge $id).badge)' after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+    Show-View 'mine'
+    Update-Library
+    Show-View 'browse'
+    Check 'and so does the other one, after a new look' (Wait-For 10 { (Get-Badge $other).badge -eq 'Play' }) (Get-Badge $other).badge
+    Push-Card $id
+    [void](Wait-Shown 'from Steam' "From Steam $id" $colors.steam)
+    [void](Test-Player 'from Steam')
+    Check 'its place in Browse Workshop says that it plays' (Wait-For 10 { (Get-Badge $id).badge -eq 'Playing' }) (Get-Badge $id).badge
+    Check 'Steam was opened only once for all that' ((Get-SteamStarts).Count -eq 1) (Get-SteamStarts)
+    Push-Tab '#wpStop'
+    [void](Wait-For 20 { -not (Get-Player) })
+    # A picture that Steam doesn't have any more is no error of ours.
+    $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' -and $_ -notmatch '^error: Failed to load resource: .* https://(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)/' })
+    Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+  }
   # GitHub answers the runners' shared addresses with 403 now and then.
-  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$' }
+  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|workshop: (?!can''t read |none of |Steam''s )' }
 }
 # The parts of a player's WebView2 that show the page: the browser and those that
 # draw. Others come and go.
