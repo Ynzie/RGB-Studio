@@ -102,6 +102,34 @@ const LAYOUT = { elements: [
   { type: 'text', text: 'LIQUID', x: 320, y: 440, size: 48, color: '#7c5cff' },
 ] };
 
+const WORKSHOP = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\';
+// An item of the Steam Workshop. Its folder's name is its Workshop id.
+const workshop = (id, title, kind, more = {}) => (
+  { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, trouble: null, ...more });
+const ownFile = (path, title, kind, more = {}) => ({ path, title, kind, preview: null, workshop: false, trouble: null, ...more });
+const monitor = (n, name, primary = false) => ({ id: `\\\\?\\DISPLAY#DEL40F${n}#5&1&0&UID25${n}#{e6f07b5f}`, name, primary });
+
+function wallpapers() {
+  const own = 'C:\\Videos\\Holiday & sea.mp4';
+  return {
+    engine: true, engineRunning: false, installed: true,
+    // In the order the app has them: by title.
+    items: [
+      workshop('1004', 'Chess Game', 'application', { trouble: "This one is a program. RGB Studio doesn't run those." }),
+      workshop('1001', 'Forest Rain', 'scene'),
+      ownFile(own, 'Holiday & sea', 'video'),
+      workshop('1005', 'Lost Harbor', 'scene', { trouble: 'A part of this one is missing. Steam may still be downloading it.' }),
+      workshop('1002', 'Neon Street', 'video'),
+      workshop('1003', 'Star Clock', 'web', { preview: null }),
+    ],
+    monitors: [monitor(1, 'DELL U2720Q', true)],
+    choice: { own: [own], monitors: {}, fps: 30, volume: 50, muted: true, pause: true, atStartup: true },
+    status: { monitors: {} },
+    found: null,  // the items the next scan finds, if they are others
+    chosen: [],   // the files picked in the next dialog
+  };
+}
+
 // Everything new for each page. `change` alters it before the page sees it.
 function appData(change = () => {}) {
   const devices = [
@@ -128,7 +156,7 @@ function appData(change = () => {}) {
     lcd: { on: false, media: { type: 'gif', path: GIF }, showMedia: true, intervalMs: 3000 },
     layout: structuredClone(LAYOUT), brightness: 65, orientation: 90,
     profiles: { Night: {}, Gaming: {} },
-    mice: [mouse()], keyboard: keyboard(), picks: PICTURE,
+    mice: [mouse()], keyboard: keyboard(), picks: PICTURE, wallpapers: wallpapers(),
   };
   change(data);
   return { ...data, effects: effects.listEffects(), commands: commands(), permissions: PERMISSIONS };
@@ -232,6 +260,75 @@ function fakeTauri(d) {
     },
   };
 
+  // ---- Wallpapers, as app/src/wallpapers.rs does it ----
+  const w = d.wallpapers;
+  const no = (error) => ({ ok: false, error });
+  const fine = { ok: true };
+  const idOf = (path) => (path.match(/\\431960\\([^\\]+)$/) || [])[1];
+  const same = (a, b) => a === b || (!!idOf(a) && idOf(a) === idOf(b));
+  const there = (id) => w.monitors.some((m) => m.id === id);
+  const told = () => app.emit('wallpapers-status', w.status);
+  const applied = (again = []) => { // a failed one is only tried again when it was picked again
+    const now = {};
+    for (const [id, path] of Object.entries(w.choice.monitors)) {
+      const was = w.status.monitors[id];
+      if (there(id)) now[id] = was && was.path === path && !(was.state === 'failed' && again.includes(id)) ? was : { path, state: 'waiting', error: null };
+    }
+    if (JSON.stringify(now) === JSON.stringify(w.status.monitors)) return;
+    w.status.monitors = now;
+    told();
+  };
+  // What becomes of the players: each stays "waiting" until this.
+  app.players = (state, error = null, id = null) => {
+    for (const [monitor, one] of Object.entries(w.status.monitors)) if (!id || id === monitor) Object.assign(one, { state, error });
+    told();
+  };
+  app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };
+  const overview = () => { const { found, chosen, ...all } = w; return { ok: true, ...all }; };
+  const SETTINGS = { fps: (v) => [15, 30, 60].includes(v), volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
+    muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
+  Object.assign(answers, {
+    wallpapers_get: overview,
+    wallpapers_scan: () => { if (w.found) { w.items = w.found; w.found = null; } return overview(); },
+    wallpapers_set: ({ partial }) => {
+      const bad = Object.entries(partial).find(([key, v]) => !SETTINGS[key] || !SETTINGS[key](v));
+      if (bad) return no(`${bad[0]} can't be ${JSON.stringify(bad[1])}.`);
+      Object.assign(w.choice, partial);
+      return fine;
+    },
+    wallpapers_pick: ({ monitorId, path }) => {
+      if (monitorId != null && !there(monitorId)) return no("This monitor isn't connected any more.");
+      const meant = monitorId != null ? [monitorId] : w.monitors.map((m) => m.id);
+      if (path == null) {
+        if (monitorId == null) w.choice.monitors = {}; else delete w.choice.monitors[monitorId];
+      } else {
+        if (!meant.length) return no('No monitor is connected.');
+        const item = w.items.find((x) => same(x.path, path));
+        if (!item) return no("This wallpaper isn't in the list any more. Try Rescan.");
+        if (item.trouble) return no(item.trouble);
+        for (const id of meant) w.choice.monitors[id] = item.path;
+      }
+      applied(path == null ? [] : meant);
+      return fine;
+    },
+    wallpapers_add: () => {
+      for (const path of w.chosen) {
+        w.items.push({ path, title: path.replace(/^.*\\|\.\w+$/g, ''), kind: 'video', preview: null, workshop: false, trouble: null });
+        w.choice.own.push(path);
+      }
+      w.chosen = [];
+      return fine;
+    },
+    wallpapers_remove: ({ path }) => {
+      if (!w.choice.own.includes(path)) return no("This one isn't among the files you added.");
+      w.choice.own = w.choice.own.filter((own) => own !== path);
+      w.items = w.items.filter((x) => x.path !== path);
+      for (const [id, picked] of Object.entries(w.choice.monitors)) if (picked === path) delete w.choice.monitors[id];
+      applied();
+      return fine;
+    },
+  });
+
   // What Tauri itself refuses: unknown or forbidden commands, and arguments
   // that are missing or of the wrong type.
   const PLUGINS = { 'plugin:window|start_dragging': 'core:window:allow-start-dragging',
@@ -288,4 +385,4 @@ async function outside(target) {
   });
 }
 
-module.exports = { serve, appData, fakeTauri, outside, GIF, PICTURE, LAYOUT, SQUARE };
+module.exports = { serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };
