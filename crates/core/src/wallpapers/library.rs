@@ -5,7 +5,7 @@
 //! and what can't be played says why.
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -21,7 +21,8 @@ const PREVIEW_LIMIT: u64 = 16 << 20;
 const MAX_TITLE: usize = 200;
 
 const GONE: &str = "This one is gone, or its drive is.";
-const INCOMPLETE: &str = "A part of this one is missing. Steam may still be downloading it.";
+const INCOMPLETE: &str = "A part of this one is missing.";
+const DOWNLOADING: &str = "A part of this one is missing. Steam may still be downloading it.";
 const UNREADABLE: &str = "This one is damaged: its project.json can't be read.";
 const OUTSIDE: &str = "This one is damaged: its file isn't in its own folder.";
 const UNSUPPORTED: &str = "RGB Studio can't play this kind of wallpaper.";
@@ -81,12 +82,31 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
 
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(identity(path)));
-    let mut items: Vec<Wallpaper> = paths
-        .iter()
-        .map(|path| look_at(path, engine.as_deref()))
-        .collect();
+    let looked_at = paths.iter().map(|path| look_at(path, engine.as_deref()));
+    let mut items = without_copies(looked_at);
     items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.path.clone()));
     Library { engine, items }
+}
+
+/// Moving an item to another library may leave a part of it behind. Only one
+/// of the two is kept: the first that can be played, or else the first.
+fn without_copies(all: impl Iterator<Item = Wallpaper>) -> Vec<Wallpaper> {
+    let mut kept: Vec<Wallpaper> = Vec::new();
+    let mut places: HashMap<OsString, usize> = HashMap::new();
+    for item in all {
+        let id = item.path.file_name().filter(|_| item.workshop);
+        if let Some(id) = id {
+            if let Some(&place) = places.get(id) {
+                if kept[place].trouble.is_some() && item.trouble.is_none() {
+                    kept[place] = item;
+                }
+                continue;
+            }
+            places.insert(id.to_os_string(), kept.len());
+        }
+        kept.push(item);
+    }
+    kept
 }
 
 /// What the player is given, or why it can't play this one.
@@ -121,8 +141,7 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
 
 fn look_at_file(found: &mut Wallpaper) -> Play {
     let file = fs::metadata(&found.path).map_err(|_| GONE)?;
-    let gif = extension(&found.path) == "gif";
-    if (found.kind == Kind::Image || gif) && file.len() <= PREVIEW_LIMIT {
+    if is_picture(&found.path) && file.len() <= PREVIEW_LIMIT {
         found.preview = Some(found.path.clone());
     }
     match found.kind {
@@ -141,26 +160,33 @@ fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Play {
         }
         found.preview = file_in(&found.path, &text(project, "preview"))
             .ok()
-            .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
+            .filter(|p| is_picture(p) && fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
     }
 
+    let mut folder = found.path.clone();
     let (kind, play) = match &project {
         Ok(project) if is_preset(project) => {
             match base_of(&found.path, &text(project, "dependency"), engine) {
                 None => (Kind::Unknown, Err(BASE_MISSING)),
-                Some(base) => match read_project(&base) {
-                    // One level only, so that no chain leads in a circle.
-                    Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
-                    Ok(project) => judge(&base, &project, engine),
-                    Err(trouble) => (Kind::Unknown, Err(trouble)),
-                },
+                Some(base) => {
+                    folder = base;
+                    match read_project(&folder) {
+                        // One level only, so that no chain leads in a circle.
+                        Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
+                        Ok(project) => judge(&folder, &project, engine),
+                        Err(trouble) => (Kind::Unknown, Err(trouble)),
+                    }
+                }
             }
         }
-        Ok(project) => judge(&found.path, project, engine),
+        Ok(project) => judge(&folder, project, engine),
         Err(trouble) => (Kind::Unknown, Err(*trouble)),
     };
     found.kind = kind;
-    play
+    play.map_err(|trouble| match trouble {
+        INCOMPLETE if in_workshop(&folder) => DOWNLOADING,
+        _ => trouble,
+    })
 }
 
 /// What the item in `folder` is, and what of it to play. Not for presets.
@@ -174,30 +200,48 @@ fn judge(folder: &Path, project: &Map<String, Value>, engine: Option<&Path>) -> 
             Ok(_) if !engine.is_some_and(Path::is_dir) => Err(NO_ENGINE),
             scene => scene.map(|_| folder.to_path_buf()),
         },
+        _ if !file.is_empty() && !can_be(kind, &file) => Err(UNSUPPORTED),
         Kind::Web | Kind::Live2d => file_in(folder, &file).map(|_| folder.to_path_buf()),
-        // For a stream.json the player would run a downloader.
-        Kind::Video if extension(Path::new(&file)) == "json" => Err(UNSUPPORTED),
         Kind::Video | Kind::Image => file_in(folder, &file),
     };
     (kind, play)
 }
 
-/// A project.json's own word for what it is, or else what its file is.
+/// A project.json's own word for what it is, or else what its file is. With a
+/// program as its file it is one, whatever it says.
 fn kind_of_item(project: &Map<String, Value>) -> Kind {
+    let by_file = kind_of_items_file(&text(project, "file"));
+    if by_file == Kind::Application {
+        return by_file;
+    }
     match text(project, "type").to_lowercase().as_str() {
         "scene" => Kind::Scene,
         "video" => Kind::Video,
         "web" => Kind::Web,
         "live2d" => Kind::Live2d,
         "application" => Kind::Application,
-        "" => {
-            let file = text(project, "file");
-            match (kind_of_file(&file), extension(Path::new(&file)).as_str()) {
-                (Kind::Unknown, "json" | "pkg") => Kind::Scene,
-                (kind, _) => kind,
-            }
-        }
+        "" => by_file,
         _ => Kind::Unknown,
+    }
+}
+
+/// Whether the file fits what the item says it is. The player takes any file,
+/// and for a stream.json as a video it would run a downloader.
+fn can_be(kind: Kind, file: &str) -> bool {
+    match kind {
+        Kind::Video => matches!(kind_of_items_file(file), Kind::Video | Kind::Image),
+        // The name of a model is up to its maker.
+        Kind::Live2d => extension(Path::new(file)) == "json",
+        _ => kind_of_items_file(file) == kind,
+    }
+}
+
+/// Items have a few more kinds of files than the user can add.
+fn kind_of_items_file(name: &str) -> Kind {
+    match extension(Path::new(name)).as_str() {
+        "m4v" | "wmv" | "ogv" => Kind::Video,
+        "json" | "pkg" if kind_of_file(name) == Kind::Unknown => Kind::Scene,
+        _ => kind_of_file(name),
     }
 }
 
@@ -212,6 +256,11 @@ fn kind_of_file(name: &str) -> Kind {
         "exe" => Kind::Application,
         _ => Kind::Unknown,
     }
+}
+
+/// Whether the page can show it as a preview.
+fn is_picture(path: &Path) -> bool {
+    kind_of_file(&path.to_string_lossy()) == Kind::Image || extension(path) == "gif"
 }
 
 fn title_of_file(name: &str) -> &str {
@@ -249,15 +298,23 @@ fn base_of(preset: &Path, id: &str, engine: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     let beside = preset.parent().map(|folder| folder.join(id));
-    if let Some(base) = beside.filter(|base| base.is_dir()) {
-        return Some(base);
-    }
     // <library>/steamapps/common/wallpaper_engine/assets
-    let library = engine?.ancestors().nth(4)?;
-    libraries(&[library.to_path_buf()])
-        .iter()
-        .map(|library| workshop_of(library).join(id))
-        .find(|base| base.is_dir())
+    let library = engine.and_then(|assets| assets.ancestors().nth(4));
+    let elsewhere = library
+        .into_iter()
+        .flat_map(|library| libraries(&[library.to_path_buf()]))
+        .map(|library| workshop_of(&library).join(id));
+    // An empty folder may be left of an item that is in another library now.
+    let mut empty = None;
+    for base in beside.into_iter().chain(elsewhere) {
+        if base.join("project.json").is_file() {
+            return Some(base);
+        }
+        if empty.is_none() && base.is_dir() {
+            empty = Some(base);
+        }
+    }
+    empty
 }
 
 /// A scene's file is often only in a package, of the same name or scene.pkg.
@@ -848,11 +905,125 @@ mod tests {
     }
 
     #[test]
-    fn a_video_can_not_be_a_list_of_streams() {
+    fn a_stated_type_takes_only_files_of_its_kind() {
         let d = Disk::new();
-        let project = r#"{"type": "video", "file": "Stream.json"}"#;
-        let item = look_at(&d.item("Steam", "1", project, &["Stream.json"]), None);
-        assert_eq!((item.kind, trouble(&item)), (Kind::Video, UNSUPPORTED));
+        let check = |kind: &str, file: &str, expected: (Kind, &str)| {
+            let project = format!(r#"{{"type": "{kind}", "file": "{file}"}}"#);
+            d.item("Steam", "1", &project, &[file]);
+            let preset = d.item("Steam", "2", r#"{"dependency": "1"}"#, &[]);
+            for path in [preset.with_file_name("1"), preset] {
+                let item = look_at(&path, None);
+                assert_eq!((item.kind, trouble(&item)), expected, "{project} {path:?}");
+            }
+        };
+        for kind in ["video", "web", "live2d", "scene"] {
+            check(kind, "setup.exe", (Kind::Application, PROGRAM));
+            check(kind, "bin/Setup.EXE", (Kind::Application, PROGRAM));
+        }
+        for file in "mp4 mkv webm mov avi gif m4v WMV ogv png jpg jpeg webp bmp".split(' ') {
+            check("video", &format!("a.{file}"), (Kind::Video, "none"));
+        }
+        // For a stream.json the player would run a downloader.
+        for file in [
+            "Stream.json",
+            "run.bat",
+            "list.m3u8",
+            "a.html",
+            "a.scr",
+            "mp4",
+        ] {
+            check("video", file, (Kind::Video, UNSUPPORTED));
+        }
+        for file in ["a.html", "a.HTM"] {
+            check("web", file, (Kind::Web, "none"));
+        }
+        for file in ["a.mp4", "a.js", "run.bat", "html"] {
+            check("web", file, (Kind::Web, UNSUPPORTED));
+        }
+        for file in ["a.model3.json", "model.JSON"] {
+            check("live2d", file, (Kind::Live2d, "none"));
+        }
+        for file in ["a.moc3", "a.mp4", "run.bat", "json"] {
+            check("live2d", file, (Kind::Live2d, UNSUPPORTED));
+        }
+    }
+
+    #[test]
+    fn the_same_item_in_two_libraries_appears_once() {
+        let d = Disk::new();
+        let good = |library: &str, id: &str, title: &str| {
+            let project = format!(r#"{{"title": "{title}", "type": "video", "file": "a.mp4"}}"#);
+            d.item(library, id, &project, &["a.mp4"])
+        };
+        // A leftover first, a leftover second, two good ones, two leftovers.
+        let half = r#"{"title": "half", "type": "video", "file": "a.mp4"}"#;
+        d.item("One", "1", half, &[]);
+        let first = good("Two", "1", "a");
+        let second = good("One", "2", "b");
+        d.item("Two", "2", half, &[]);
+        let third = good("One", "3", "c");
+        good("Two", "3", "not this");
+        let fourth = d.item("One", "4", &half.replace("half", "d"), &[]);
+        d.item("Two", "4", half, &[]);
+        // Not an item of the Workshop, though it has the number of one.
+        d.engine("One");
+        let mine = d.at("One/steamapps/common/wallpaper_engine/projects/myprojects/1");
+        fs::create_dir_all(&mine).unwrap();
+        let other = d.put("own/2/project.json", VIDEO);
+        let other = other.parent().unwrap().to_path_buf();
+        // These are items, one of them of a library that isn't known.
+        let own = [
+            other.clone(),
+            d.at("Two/steamapps/workshop/content/431960/2"),
+            d.at("Three/steamapps/workshop/content/431960/3"),
+        ];
+
+        let found = scan(&[d.at("One"), d.at("Two")], &own);
+        let paths: Vec<_> = found.items.iter().map(|i| i.path.clone()).collect();
+        assert_eq!(paths, [mine, first, second, third, fourth, other]);
+        // The good copy may also be the user's.
+        let own = [good("Three", "4", "d")];
+        let found = scan(&[d.at("One"), d.at("Two")], &own);
+        assert_eq!(found.items.last().unwrap().path, own[0]);
+        assert_eq!(found.items.last().unwrap().trouble, None);
+    }
+
+    #[test]
+    fn a_leftover_folder_does_not_hide_the_base() {
+        let d = Disk::new();
+        d.list("One/steamapps/libraryfolders.vdf", &["One", "Two", "Three"]);
+        let engine = d.engine("One");
+        let id = "steamapps/workshop/content/431960/1";
+        fs::create_dir_all(d.at(&format!("One/{id}"))).unwrap();
+        fs::create_dir_all(d.at(&format!("Two/{id}"))).unwrap();
+        let preset = d.item("One", "2", r#"{"dependency": "1"}"#, &[]);
+        assert_eq!(trouble(&look_at(&preset, Some(&engine))), DOWNLOADING);
+        let base = d.item("Three", "1", VIDEO, &["rain.mp4"]);
+        let item = look_at(&preset, Some(&engine));
+        assert_eq!(item.play, Some(base.join("rain.mp4")));
+    }
+
+    #[test]
+    fn a_preview_is_a_picture() {
+        let d = Disk::new();
+        for (file, shown) in [
+            ("a.png", true),
+            ("a.JPG", true),
+            ("a.jpeg", true),
+            ("a.gif", true),
+            ("a.webp", true),
+            ("a.bmp", true),
+            ("a.svg", false),
+            ("a.html", false),
+            ("a.exe", false),
+            ("a.mp4", false),
+            ("png", false),
+        ] {
+            let project = format!(r#"{{"file": "v.mp4", "preview": "{file}"}}"#);
+            let path = d.item("Steam", "1", &project, &["v.mp4", file]);
+            let preview = look_at(&path, None).preview;
+            assert_eq!(preview, shown.then(|| path.join(file)), "{file}");
+        }
     }
 
     #[test]
@@ -916,7 +1087,7 @@ mod tests {
         let engine = d.engine("Steam");
         let check = |path: &Path| {
             let item = look_at(path, Some(&engine));
-            assert_eq!(trouble(&item), INCOMPLETE, "{path:?}");
+            assert_eq!(trouble(&item), DOWNLOADING, "{path:?}");
         };
         check(&d.item("Steam", "1", VIDEO, &[]));
         check(&d.item("Steam", "2", SCENE, &["preview.jpg"]));
@@ -930,7 +1101,13 @@ mod tests {
         check(&bare);
         assert_eq!(d.scan(&["Steam"]).items.len(), 6);
         assert_eq!(look_at(&bare, None).title, "6");
-        // So does what is based on one.
+        // Steam has no part in the user's own folders.
+        let own = d.put("own/project.json", VIDEO);
+        let item = look_at(own.parent().unwrap(), None);
+        assert_eq!(trouble(&item), INCOMPLETE);
+        // For a preset it is about the base's folder.
+        d.put("own/project.json", r#"{"dependency": "1"}"#);
+        check(own.parent().unwrap());
         check(&d.item(
             "Steam",
             "7",
@@ -1006,7 +1183,7 @@ mod tests {
         for item in &found.items[..6] {
             assert_eq!(trouble(item), UNREADABLE, "{}", item.title);
         }
-        assert_eq!(trouble(&found.items[6]), INCOMPLETE);
+        assert_eq!(trouble(&found.items[6]), DOWNLOADING);
         assert_eq!(found.items[7].trouble, None);
     }
 
@@ -1037,6 +1214,17 @@ mod tests {
         assert_eq!(look_at(&path, None).preview, Some(path.clone()));
         file.set_len(PREVIEW_LIMIT + 1).unwrap();
         let item = look_at(&path, None);
+        assert_eq!((item.preview.as_ref(), trouble(&item)), (None, "none"));
+
+        // Also that of an item.
+        let project = r#"{"file": "v.mp4", "preview": "p.gif"}"#;
+        let item = d.item("Steam", "1", project, &["v.mp4", "p.gif"]);
+        let preview = item.join("p.gif");
+        let file = File::options().write(true).open(&preview).unwrap();
+        file.set_len(PREVIEW_LIMIT).unwrap();
+        assert_eq!(look_at(&item, None).preview, Some(preview));
+        file.set_len(PREVIEW_LIMIT + 1).unwrap();
+        let item = look_at(&item, None);
         assert_eq!((item.preview.as_ref(), trouble(&item)), (None, "none"));
     }
 
