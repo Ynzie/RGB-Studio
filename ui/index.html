@@ -3776,6 +3776,7 @@ document.querySelectorAll('#wpFps button').forEach((b) => { b.onclick = () => wp
 // picture is loaded while it is out of sight.
 const WB_MOST = 1000;              // cards
 const WB_TYPING = 400;             // ms after the last letter
+const WB_CLICKED = 1000;           // ms that a card stays off after Steam was opened
 const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them
 const WB_PICTURES = /^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//;
 const WB_REPLACED = 'Something else was searched for since.'; // the app dropped a question for a newer one
@@ -3789,6 +3790,7 @@ let wbStop = null;                 // why no more is asked for by itself: { text
 let wbPage = 0, wbEmpty = 0;       // the last page that is here, and how many had nothing new since one had
 const wbCards = new Map();         // id -> { item, el, play, pic, near, img, trouble }, in Steam's order
 const wbWaiting = new Set();       // ids that were opened in Steam and may arrive
+const wbClicked = new Set();       // ids whose click isn't over yet, so another one doesn't count
 const wbArrived = new Map();       // id -> path, since the last question: its answer may not know yet
 
 const wbShown = () => wbBrowsing && wpOpen() && !document.hidden;
@@ -3913,19 +3915,22 @@ function wbCard(item) {
   return card;
 }
 
-// Plays what is there already. The others are opened in Steam, once: a double
-// click is two.
+// Plays what is there already. The others are opened in Steam, also again while
+// they are waited for: the user may have closed Steam. But a double click is one.
 async function wbClick(card) {
   const { id, path } = card.item;
   if (path) return wpPick(wpAt(), path, wbTitle(card.item));
-  if (wbWaiting.has(id)) return;
+  if (wbClicked.has(id)) return;
+  const waited = wbWaiting.has(id);
+  wbClicked.add(id);
   wbWaiting.add(id);
   card.trouble = null;
   wpSay('');
   wbMark();
   const r = await window.rgb.wallpapers.openInSteam(id);
+  setTimeout(() => { wbClicked.delete(id); wbMark(); }, WB_CLICKED);
   if (r.ok) return;
-  wbWaiting.delete(id);
+  if (!waited) wbWaiting.delete(id); // else the app still waits, since the time before
   (wbCards.get(id) || card).trouble = r.error;
   wbMark();
 }
@@ -3952,15 +3957,16 @@ function wbMark(rows = wpLibrary ? wpRows() : []) {
   const stateOf = wpStatesOf(rows);
   for (const card of wbCards.values()) {
     const { item, el, play } = card, trouble = item.path ? null : card.trouble;
-    const state = item.path && stateOf(item.path), waits = !item.path && wbWaiting.has(item.id);
+    const state = item.path && stateOf(item.path), waits = !item.path && wbWaiting.has(item.id), off = !item.path && wbClicked.has(item.id);
     const [badge, text] = state ? [state, WP_STATES[state]] : waits ? ['waiting', 'Waiting for Steam'] : item.path ? ['there', 'Play'] : [];
-    const made = JSON.stringify([badge, text, trouble]);
+    const made = JSON.stringify([badge, text, trouble, off]);
     if (card.made === made) continue;
     card.made = made;
     el.classList.toggle('on', !!state);
     wpBadge(el, badge, text);
     // Not `disabled`, or the keyboard would lose its place.
-    if (waits) play.setAttribute('aria-disabled', 'true'); else play.removeAttribute('aria-disabled');
+    if (off) play.setAttribute('aria-disabled', 'true'); else play.removeAttribute('aria-disabled');
+    if (waits) play.title = 'Click to open it in Steam again.'; else play.removeAttribute('title');
     const why = el.querySelector('.wp-why');
     if (why) why.remove();
     if (trouble) play.lastChild.append(wpEl('span', 'wp-why', trouble));

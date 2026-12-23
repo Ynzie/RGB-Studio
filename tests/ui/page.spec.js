@@ -2188,8 +2188,6 @@ describe('wallpapers', () => {
       assert.equal(await one.getAttribute('aria-disabled'), 'true');
       await page.evaluate(() => app.release('workshop_open'));
       await settled(page);
-      await one.dblclick({ force: true }); // Steam is open now, and it waits
-      await settled(page);
       assert.deepEqual(await opened(page), ['5005']);
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
       // It is waited for under another search as well.
@@ -2225,6 +2223,43 @@ describe('wallpapers', () => {
       await one.click();
       await until(page, () => $('#wpMsg').textContent === 'Could not play Item 1005: This one is gone, or its drive is.');
       assert.ok(await page.isVisible('#wpMsg'));
+    });
+
+    test('one that waits can be opened again, but not by a double click', async (t) => {
+      const page = await browse(t);
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      const off = () => one.getAttribute('aria-disabled');
+      const times = async () => (await opened(page)).length;
+      await stopClock(page);
+      await page.evaluate(() => app.hold('workshop_open'));
+      await one.dblclick();
+      await page.clock.fastForward(5000); // as long as there is no answer
+      await one.click({ force: true });
+      assert.equal(await off(), 'true');
+      await page.evaluate(() => app.release('workshop_open'));
+      await one.click({ force: true });
+      await page.clock.runFor(999);
+      await one.click({ force: true }); // the second half of a slow double click
+      assert.equal(await off(), 'true');
+      assert.equal(await times(), 1);
+      await page.clock.runFor(1);
+      // The user has closed Steam without subscribing, and clicks again.
+      assert.equal(await off(), null);
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      assert.equal(await one.getAttribute('title'), 'Click to open it in Steam again.');
+      await one.dblclick();
+      assert.deepEqual(await opened(page), ['5005', '5005']);
+      await page.clock.runFor(1000);
+      // This time Steam doesn't open. The app still waits since the first time.
+      await page.evaluate(() => { app.data.steam.noSteam = "Steam didn't open."; });
+      await one.click();
+      await until(page, () => document.querySelector('#wbGrid .wp-why'));
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await page.evaluate(() => app.arrived('5005'));
+      await badgeIs(page, 'Item 1005', 'Play');
+      assert.equal(await off(), null);
+      assert.equal(await one.getAttribute('title'), null);
+      assert.equal(await times(), 3);
     });
 
     test('one that is not waited for any more can be clicked again', async (t) => {
