@@ -169,6 +169,30 @@ function Update-Library {
   [void](Wait-For 20 { (Invoke-Page $page "document.querySelector('#wpRescan').disabled") -eq 'false' })
 }
 
+# ---- The icon in the tray ----
+# Clicks it, and gives the menu. The app itself asks the taskbar for the icon's
+# place first, and opens none if it has none.
+function Get-IconMenu { Get-WindowsOfClass $app.ProcessId '#32768' | Where-Object { [Native]::IsWindowVisible($_) } | Select-Object -First 1 }
+function Open-IconMenu {
+  $icon = [Desktop]::TrayWindow($app.ProcessId)
+  $click = { [void][Desktop]::OpenTrayMenu($icon); Wait-For 1 { Get-IconMenu } }
+  $menu = Wait-For 4 $click
+  if (-not $menu) {
+    Show-Icon $icon
+    $menu = Wait-For 10 $click
+  }
+  $menu
+}
+function Test-Icon($what) {
+  $menu = Open-IconMenu
+  $texts = if ($menu) { Get-Texts $menu }
+  $icon = [Desktop]::TrayWindow($app.ProcessId)
+  $state = Get-IconState $icon
+  [Desktop]::CloseTrayMenu($icon)
+  $closed = Wait-For 5 { -not (Get-IconMenu) }
+  Check $what ($texts -contains 'Quit RGB Studio' -and $closed) "$($texts -join ' | '); $state"
+}
+
 # ---- What is on the screen ----
 # Hides what is in front of the desktop, the app too, looks for the color, and
 # brings the app back.
@@ -266,7 +290,7 @@ $parts = [ordered]@{
   }
   'the library' = {
     Open-App
-    Check 'its icon is in the tray' (Wait-For 20 { [Desktop]::HasIcon([Desktop]::TrayWindow($app.ProcessId)) }) (Get-IconState ([Desktop]::TrayWindow($app.ProcessId)))
+    Test-Icon 'its icon in the tray has a menu'
     Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
     $cards = @(Wait-For 20 { $all = @(Get-Cards); if ($all.Count -and -not ($all | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and -not $_.picture })) { $all } })
     Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 12) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
@@ -524,8 +548,7 @@ $parts = [ordered]@{
       Stop-Desktop
       $shell = Start-Desktop
       Check "${title}: there is a new desktop" ([Desktop]::Integrity($shell) -eq 8192) "process $shell"
-      $icon = [Desktop]::TrayWindow($app.ProcessId)
-      Check "${title}: the app's icon is in the new tray" (Wait-For 20 { [Desktop]::HasIcon($icon) }) (Get-IconState $icon)
+      Test-Icon "${title}: the app's icon is in the new tray, with its menu"
       Start-Sleep 5
       $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
       Check "${title}: it is on the new desktop" ($now -and $now.Id -ne $before.Id) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
@@ -547,9 +570,10 @@ $parts = [ordered]@{
     Start-Sleep 5
     Check 'no player is started' (-not (Get-Player) -and (Get-Starts) -eq $starts) "$starts starts so far"
     $icon = [Desktop]::TrayWindow($app.ProcessId)
-    Check 'no tray has the app''s icon' ($icon -ne [IntPtr]::Zero -and -not [Desktop]::HasIcon($icon)) (Get-IconState $icon)
+    $asked = [Desktop]::OpenTrayMenu($icon)
+    Check 'without a tray there is no icon, and no menu' ($asked -and -not (Wait-For 3 { Get-IconMenu }) -and -not [Desktop]::HasIcon($icon)) (Get-IconState $icon)
     [void](Start-Desktop)
-    Check 'once there is a tray, the icon is in it' (Wait-For 20 { [Desktop]::HasIcon($icon) }) (Get-IconState $icon)
+    Test-Icon 'once there is a tray, the icon is in it, with its menu'
     $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
     Check 'once it is there, the wallpaper of the last time is shown again' $now "process $($now.Id)"
     [void](Test-Player 'shown again')
@@ -577,20 +601,15 @@ $parts = [ordered]@{
     $process = Get-Process -Id $app.ProcessId
     [void]$process.Handle # or Windows forgets its exit code
     $lines = @(Read-Log 'app.log').Count
-    $icon = [Desktop]::TrayWindow($app.ProcessId)
-    Note "the icon: $(Get-IconState $icon)"
-    $shown = Show-Icon $icon
-    Check 'the icon is in the tray' $shown (Get-IconState $icon)
-    [void][Desktop]::OpenTrayMenu($icon)
-    $menu = Wait-For 10 { Get-WindowsOfClass $app.ProcessId '#32768' | Where-Object { [Native]::IsWindowVisible($_) } }
-    $texts = if ($menu) { Get-Texts @($menu)[0] }
-    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') "$($texts -join ' | '); $([Desktop]::TrayWindows() -join ' | ')"
+    $menu = Open-IconMenu
+    $texts = if ($menu) { Get-Texts $menu }
+    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') "$($texts -join ' | '); $(Get-IconState ([Desktop]::TrayWindow($app.ProcessId))); $([Desktop]::TrayWindows() -join ' | ')"
     if ($texts -notcontains 'Quit RGB Studio') {
       Save-Screenshot (Join-Path $Out 'failed-tray.png')
       return
     }
     $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
-    $at = [Windows.Automation.AutomationElement]::FromHandle(@($menu)[0]).FindFirst('Descendants', $named).Current.BoundingRectangle
+    $at = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
     [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $ended = $process.WaitForExit(15000)

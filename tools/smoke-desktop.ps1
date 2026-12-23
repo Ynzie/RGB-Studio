@@ -115,7 +115,8 @@ public static class Desktop {
   public static void TellOfMonitors() { PostMessage((IntPtr)0xFFFF, 0x7E, (IntPtr)32, IntPtr.Zero); } // WM_DISPLAYCHANGE
 
   // The window to which the taskbar tells what happens to the app's icon, and the
-  // icon's number and message: as the crate tray-icon has them.
+  // message: as the crate tray-icon has them. The icon's number there is one of
+  // the first few.
   public static IntPtr TrayWindow(int pid) {
     foreach (IntPtr window in WindowsOf(pid)) if (Name(window) == "tray_icon_app") return window;
     return IntPtr.Zero;
@@ -123,6 +124,7 @@ public static class Desktop {
   // As a click on the icon with the right button. The app opens no menu as long as
   // the taskbar can't say where the icon is.
   public static bool OpenTrayMenu(IntPtr window) { return PostMessage(window, 6002, IntPtr.Zero, (IntPtr)0x205); } // WM_RBUTTONUP
+  public static void CloseTrayMenu(IntPtr window) { PostMessage(window, 0x1F, IntPtr.Zero, IntPtr.Zero); } // WM_CANCELMODE
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Icon {
     public int Size; public IntPtr Window; public int Id, Fields, Message; public IntPtr Picture;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip; public int State, StateMask;
@@ -135,14 +137,19 @@ public static class Desktop {
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Box box);
   // Whether the taskbar has the icon: it is asked to change nothing of it.
   public static bool HasIcon(IntPtr window) {
-    var icon = new Icon(); icon.Size = Marshal.SizeOf(icon); icon.Window = window; icon.Id = 1;
-    return Shell_NotifyIcon(1, ref icon); // NIM_MODIFY
+    var icon = new Icon(); icon.Size = Marshal.SizeOf(icon); icon.Window = window;
+    for (icon.Id = 1; icon.Id < 9; icon.Id++) if (Shell_NotifyIcon(1, ref icon)) return true; // NIM_MODIFY
+    return false;
   }
   // Where it is, or the error.
   public static string IconPlace(IntPtr window) {
-    var icon = new IconName(); icon.Size = Marshal.SizeOf(icon); icon.Window = window; icon.Id = 1;
-    Box box; int error = Shell_NotifyIconGetRect(ref icon, out box);
-    return error == 0 ? Text(box) : "error 0x" + error.ToString("x8");
+    var icon = new IconName(); icon.Size = Marshal.SizeOf(icon); icon.Window = window;
+    int error = 0;
+    for (icon.Id = 1; icon.Id < 9; icon.Id++) {
+      Box box; error = Shell_NotifyIconGetRect(ref icon, out box);
+      if (error == 0) return Text(box);
+    }
+    return "error 0x" + error.ToString("x8");
   }
   static string Text(Box box) { return box.Left + "," + box.Top + " " + (box.Right - box.Left) + "x" + (box.Bottom - box.Top); }
   // The taskbar, what it hides its icons in, and open menus.
@@ -249,10 +256,16 @@ function Get-WallpaperWindow([int]$id) {
 # What there is of the app's icon in the tray.
 function Get-IconState($window) { "window $window, the taskbar has it: $([Desktop]::HasIcon($window)), place: $([Desktop]::IconPlace($window))" }
 # Windows hides a new icon behind the arrow next to the clock, and knows no place
-# for it until that is open.
+# for it until that is open. Once it is always shown, that also counts for the next
+# Explorer.
 function Show-Icon($window) {
   $placed = { [Desktop]::IconPlace($window) -notmatch '^error' }
-  if (& $placed) { return $true }
+  if (& $placed) { return }
+  # As the switch in the settings of Windows does it.
+  foreach ($one in Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue) {
+    if ($one.GetValue('ExecutablePath') -like '*\RGB Studio.exe') { Set-ItemProperty -LiteralPath $one.PSPath IsPromoted 1; Note "$($one.PSChildName) is always shown now" }
+  }
+  if (Wait-For 3 $placed) { return }
   $bar = [Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'Shell_TrayWnd'))
   $buttons = @(if ($bar) { $bar.FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::Button))) })
   Note "buttons of the taskbar: $(($buttons | ForEach-Object { "$($_.Current.Name) [$($_.Current.AutomationId), $($_.Current.ClassName)]" }) -join ' | ')"
@@ -260,14 +273,9 @@ function Show-Icon($window) {
   if ($arrow) {
     $at = $arrow.Current.BoundingRectangle
     [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
-    if (Wait-For 5 $placed) { return $true }
+    [void](Wait-For 3 $placed)
     Note "the arrow at $at was clicked: $(Get-IconState $window); $([Desktop]::TrayWindows() -join ' | ')"
   }
-  # As the switch in the settings of Windows does it.
-  foreach ($one in Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue) {
-    if ($one.GetValue('ExecutablePath') -like '*\RGB Studio.exe') { Set-ItemProperty -LiteralPath $one.PSPath IsPromoted 1; Note "$($one.PSChildName) is always shown now" }
-  }
-  [bool](Wait-For 10 $placed)
 }
 # Those of a class, wherever they are in it.
 function Get-WindowsOfClass([int]$id, $class) { [Desktop]::WindowsOf($id) | Where-Object { [Desktop]::Path($_)[0] -eq $class } }
