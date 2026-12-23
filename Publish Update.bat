@@ -13,13 +13,8 @@ if errorlevel 1 (
 )
 cd /d "%~dp0"
 
-node "%~dp0tools\deps-ok.js"
-if errorlevel 2 goto failed
-if errorlevel 1 (
-    echo Installing / updating build tools...
-    call npm install --no-audit --no-fund
-    if errorlevel 1 goto failed
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\build.ps1" -Check -Installer
+if errorlevel 1 goto failed
 if not exist "bin\OpenRGB\OpenRGB.exe" (
     echo OpenRGB backend missing - downloading it...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update-openrgb.ps1"

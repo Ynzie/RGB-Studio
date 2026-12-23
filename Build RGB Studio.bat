@@ -12,13 +12,8 @@ if errorlevel 1 (
 )
 cd /d "%~dp0"
 
-node "%~dp0tools\deps-ok.js"
-if errorlevel 2 goto failed
-if errorlevel 1 (
-    echo Installing / updating build tools...
-    call npm install --no-audit --no-fund
-    if errorlevel 1 goto failed
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\build.ps1" -Check
+if errorlevel 1 goto failed
 if not exist "bin\OpenRGB\OpenRGB.exe" (
     echo OpenRGB backend missing - downloading it...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update-openrgb.ps1"
@@ -31,13 +26,11 @@ taskkill /f /im "OpenRGB.exe" >nul 2>&1
 timeout /t 2 /nobreak >nul
 
 echo [2/3] Building...
-call npm run build
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\build.ps1"
 if errorlevel 1 goto failed
 if not exist "dist\win-unpacked\RGB Studio.exe" goto failed
 
 echo [3/3] Starting RGB Studio...
-rem Don't tie the app to this window (closing it would close the app).
-set ELECTRON_NO_ATTACH_CONSOLE=1
 start "" "dist\win-unpacked\RGB Studio.exe"
 echo.
 echo Done. This window closes by itself.

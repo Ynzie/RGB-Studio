@@ -8,10 +8,15 @@ $ProgressPreference = 'SilentlyContinue'      # much faster uploads in Windows P
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$pkgPath = Join-Path $root 'package.json'
-$pkgText = [IO.File]::ReadAllText($pkgPath)
-$pkg = $pkgText | ConvertFrom-Json
-if ($pkg.repository.url -notmatch 'github\.com[/:]([\w.-]+)/([\w.-]+?)(\.git)?$') { throw 'package.json has no GitHub repository url' }
+# The version is written down once, in Cargo.toml. Cargo.lock repeats it, and the
+# build brings that up to date.
+$cargoPath = Join-Path $root 'Cargo.toml'
+$cargoText = [IO.File]::ReadAllText($cargoPath)
+$lockPath = Join-Path $root 'Cargo.lock'
+$lockText = [IO.File]::ReadAllText($lockPath)
+$versionLine = [regex]'(?m)^version = "(\d+\.\d+\.\d+)"'
+if (-not $versionLine.IsMatch($cargoText)) { throw 'Cargo.toml has no version' }
+if ($cargoText -notmatch '(?m)^repository = "https://github\.com/([\w.-]+)/([\w.-]+?)(\.git)?"') { throw 'Cargo.toml has no GitHub repository url' }
 $owner = $Matches[1]; $repo = $Matches[2]
 $api = "https://api.github.com/repos/$owner/$repo"
 
@@ -59,7 +64,7 @@ if (-not $repoInfo.permissions.push) {
 $latest = $null
 try { $latest = (Invoke-RestMethod "$api/releases/latest" -Headers $h).tag_name -replace '^v', '' }
 catch { if ((Status-Code $_) -ne 404) { throw } }
-$cur = $pkg.version
+$cur = $versionLine.Match($cargoText).Groups[1].Value
 $base = $cur
 if ($latest -and ([version]$latest -gt [version]$cur)) { $base = $latest }
 $p = $base.Split('.')
@@ -76,12 +81,13 @@ Write-Host 'Push your latest changes in GitHub Desktop first, so the release mat
 Read-Host 'Press Enter to build and publish'
 
 # ---- Build the installer with the new version number ----
-$newText = ([regex]'"version":\s*"[^"]*"').Replace($pkgText, ('"version": "' + $v + '"'), 1)
-[IO.File]::WriteAllText($pkgPath, $newText, (New-Object Text.UTF8Encoding $false))
+$newText = $versionLine.Replace($cargoText, ('version = "' + $v + '"'), 1)
+[IO.File]::WriteAllText($cargoPath, $newText, (New-Object Text.UTF8Encoding $false))
 Write-Host "Building RGB Studio v$v (a few minutes)..."
-& npm run installer
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build.ps1') -Installer
 if ($LASTEXITCODE -ne 0) {
-  [IO.File]::WriteAllText($pkgPath, $pkgText, (New-Object Text.UTF8Encoding $false))
+  [IO.File]::WriteAllText($cargoPath, $cargoText, (New-Object Text.UTF8Encoding $false))
+  [IO.File]::WriteAllText($lockPath, $lockText, (New-Object Text.UTF8Encoding $false))
   throw 'The build failed - nothing was published (version number put back).'
 }
 $setup = Join-Path $root 'dist\RGB-Studio-Setup.exe'
@@ -107,6 +113,6 @@ try {
 Write-Host ''
 Write-Host "Published RGB Studio v$v." -ForegroundColor Green
 Write-Host 'Installed copies will offer it within a few hours (or Settings > Updates > Check now).'
-Write-Host "In GitHub Desktop, commit the version change (package.json) as 'v$v' and push."
+Write-Host "In GitHub Desktop, commit the version change (Cargo.toml, Cargo.lock) as 'v$v' and push."
 $ans = Read-Host 'Install this version on THIS PC now? (y/N)'
 if ($ans -match '^[yY]') { Start-Process $setup }

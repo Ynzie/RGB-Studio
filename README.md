@@ -14,24 +14,32 @@ edges with hardware it hasn't seen.
 
 ## Building from a fresh clone
 
-Needs Node.js (LTS) and Python 3 - the Kraken, keyboard and mouse drivers are
-small Python scripts: `py -m pip install hidapi pyusb libusb-package pillow`.
+Needs:
 
-1. Clone, then double-click **Build RGB Studio.bat**. The first run installs the
-   build tools (`npm install`) and downloads the OpenRGB backend into
-   `bin\OpenRGB` - it isn't stored in this repo.
+- **Rust** 1.92 or newer: `winget install --id Rustlang.Rustup -e`
+- Microsoft's **C++ Build Tools**, with "Desktop development with C++". If they
+  are missing, the build says so and shows the command that installs them.
+- **Python 3** - the Kraken, keyboard and mouse drivers are small Python scripts:
+  `py -m pip install hidapi pyusb libusb-package pillow`
+- The **WebView2 Runtime**, which shows the window. Windows 11 has it; the
+  installer gets it from Microsoft on PCs that don't.
+
+1. Clone, then double-click **Build RGB Studio.bat**. The first run takes some
+   minutes and downloads the OpenRGB backend into `bin\OpenRGB` - it isn't stored
+   in this repo.
 2. Optional: `tools\update-lhm.ps1` downloads LibreHardwareMonitor for CPU/GPU
    temperatures on the Kraken LCD overlay.
 3. Optional: GIF search on the Kraken LCD needs a free GIPHY API key
    (developers.giphy.com) - paste it in Settings, or put
-   `{ "giphyKey": "..." }` in `src\local-config.json` (git-ignored).
+   `{ "giphyKey": "..." }` in `app\local-config.json` (git-ignored). A key in the
+   old place, `src\local-config.json`, is moved there by the build.
 
 ## Everyday use
 
 | Double-click | What it does |
 |---|---|
 | **Build RGB Studio.bat** | After code changes: stops the app, rebuilds (~1 min), starts it. |
-| **Build Installer.bat** | Makes `dist\RGB-Studio-Setup.exe` for another PC. |
+| **Build Installer.bat** | Makes `dist\RGB-Studio-Setup.exe` for another PC. The first run also installs the Tauri command line tool (some minutes). |
 | **Collect Diagnostics.bat** | Writes a report + logs to `diagnostics\` for debugging. |
 
 The app is **`dist\win-unpacked\RGB Studio.exe`** - pin that to the taskbar /
@@ -56,11 +64,15 @@ start, then every 6 hours; Settings > Updates > Check now) and shows
 against the release's SHA-256 file, run silently, and the new version starts
 by itself. Nothing installs without a click.
 
+An update goes into the folder the app is already in and replaces what is there,
+version 1.1.1 included. Settings and shortcuts stay. What the installer
+did is in `%APPDATA%\rgb-studio\install.log`.
+
 Publishing needs a GitHub fine-grained token (this repo only, Contents: read
 and write). The script opens the GitHub page the first time and stores the
 token encrypted for your Windows user (`%APPDATA%\rgb-studio\github-publish-key.txt`,
 DPAPI) - it never goes in the repo. Push your code in GitHub Desktop first;
-afterwards commit the version bump in `package.json`.
+afterwards commit the version bump in `Cargo.toml` and `Cargo.lock`.
 
 Updates install the regular (installed) copy. The dev build in
 `dist\win-unpacked` doesn't update itself - install a published version once
@@ -76,20 +88,30 @@ MonsGeek support only switch on when that hardware is plugged in.
 ## Layout
 
 ```
-src\boot.js            entry: admin hand-off + single instance (launcher.js)
-src\main.js            app: OpenRGB connection, effects loop, tray, IPC
-src\effects.js         effects engine (+ RGBW packing for 4-channel strips)
-src\renderer\          UI
-src\vendor\openrgb-sdk patched SDK (OpenRGB 1.x flag fix)
-src\assets\            app icon
+app\                   the app: window, tray, admin hand-off, updates, drivers
+app\installer\         what the installer does besides copying files
+crates\core\           effects engine, OpenRGB connection, settings, LCD pictures
+ui\                    the page in the window
+tests\ui\              tests of the page
 bin\OpenRGB\           OpenRGB backend (bundled, runs hidden)
 bin\sensors.ps1 + LHM  CPU/GPU temps for the LCD overlay
 kraken\                Python drivers: Kraken ring/LCD, MonsGeek keyboard
 peripherals\           Python driver: Logitech mouse DPI/polling/buttons/macros
-build\                 exe/installer icon + installer script
-tools\                 build.js, diagnose.ps1, update-openrgb.ps1, update-lhm.ps1
+tools\                 build.ps1, diagnose.ps1, update-openrgb.ps1, update-lhm.ps1
 _archive\              old scripts/backups, no longer used (safe to delete)
 ```
+
+## Tests
+
+```
+cargo test --workspace --locked
+node --test tests/ui/bridge.test.js
+node --test tests/ui/page.spec.js
+```
+
+The last two need Node.js, and `page.spec.js` needs Playwright with Chromium as
+well. `tools/test-installer.sh` tries the installer under Wine on Linux: updates
+from 1.1.1 in each kind of folder, first installs, and uninstalling.
 
 ## Notes
 
@@ -141,7 +163,7 @@ _archive\              old scripts/backups, no longer used (safe to delete)
   for "Restore original"; RGB Studio's keyboard macros use slots 15 and down
   (the MonsGeek app fills from 0). The Fn key is never remapped.
 - Logs: `%APPDATA%\rgb-studio\app.log`, `kraken\driver.log`, `kraken\monsgeek.log`,
-  `peripherals\peripherals.log`.
+  `peripherals\peripherals.log`; the installer: `%APPDATA%\rgb-studio\install.log`.
 
 ## Security notes
 
@@ -152,8 +174,9 @@ SMBus access), so it is careful about what it starts:
   for a dev build) - never from folders other programs can create.
 - OpenRGB's SDK server is for this PC only: a Windows Firewall rule blocks
   network access to OpenRGB.exe (localhost is unaffected).
-- The UI is a single local page with a content security policy; it can't
-  navigate away or open windows, and only talks to GIPHY.
+- The UI is a single local page, built into the exe, with a content security
+  policy; it can't navigate away or open windows, only talks to GIPHY, and can
+  only call the app's own commands.
 - Mouse/keyboard "open app or website" actions only run targets you saved,
   and they start through Explorer as your normal user, not as admin.
 - Updates are verified against the published SHA-256 before running.
@@ -173,8 +196,8 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
 - **OpenRGB** (GPL-2.0, https://gitlab.com/CalcProgrammer1/OpenRGB) - the
   backend that talks to most devices. Not included here: the build downloads
   the official release, and its source is at the link.
-- **openrgb-sdk** by Mola19 (MIT) - vendored in `src\vendor\openrgb-sdk` with
-  its license, patched for OpenRGB 1.x.
+- **openrgb-sdk** by Mola19 (MIT, Copyright (c) 2021 Mola19) - the packet layouts
+  of the OpenRGB connection follow it.
 - **liquidctl** (GPL-3.0, https://github.com/liquidctl/liquidctl) - Kraken
   bucket/LCD transfer and lighting protocol.
 - **cypherxdev77/nzxt-cam-linux** (MIT) - Kraken Elite 2024 LCD protocol.
@@ -190,7 +213,13 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
 - **LibreHardwareMonitor** (MPL-2.0) - optional CPU/GPU temperatures; downloaded,
   not included.
 - **PawnIO** (https://pawnio.eu) - the SMBus driver RAM/motherboard lighting needs.
-- **GIPHY** - GIF search. **Electron** / **electron-builder** - the app shell.
+- **GIPHY** - GIF search.
+- **Tauri** (MIT or Apache-2.0) - the app shell and the installer, which is made
+  with **NSIS** (zlib license).
+- **Microsoft Edge WebView2** - shows the window. Part of Windows, under
+  Microsoft's own terms; the installer contains Microsoft's small setup for it.
+- **tiny-skia** (BSD-3-Clause) and **ab_glyph** (Apache-2.0) - draw the overlay on
+  the Kraken's LCD.
 
 Not affiliated with NZXT, Logitech, MonsGeek, Razer or any other hardware
 maker; product names are theirs.

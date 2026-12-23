@@ -12,13 +12,8 @@ if errorlevel 1 (
 )
 cd /d "%~dp0"
 
-node "%~dp0tools\deps-ok.js"
-if errorlevel 2 goto failed
-if errorlevel 1 (
-    echo Installing / updating build tools...
-    call npm install --no-audit --no-fund
-    if errorlevel 1 goto failed
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\build.ps1" -Check -Installer
+if errorlevel 1 goto failed
 if not exist "bin\OpenRGB\OpenRGB.exe" (
     echo OpenRGB backend missing - downloading it...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update-openrgb.ps1"
@@ -31,12 +26,10 @@ taskkill /f /im "OpenRGB.exe" >nul 2>&1
 timeout /t 2 /nobreak >nul
 
 echo [2/2] Building the installer (a few minutes - it compresses everything)...
-call npm run installer
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\build.ps1" -Installer
 if errorlevel 1 goto failed
 if not exist "dist\RGB-Studio-Setup.exe" goto failed
 
-rem Don't tie the app to this window (closing it would close the app).
-set ELECTRON_NO_ATTACH_CONSOLE=1
 start "" "dist\win-unpacked\RGB Studio.exe"
 explorer /select,"%~dp0dist\RGB-Studio-Setup.exe"
 echo.

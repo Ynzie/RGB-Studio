@@ -55,6 +55,20 @@ foreach ($d in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
     if (Test-Path $f) { W ($d + ': ' + (Get-Item $f).VersionInfo.FileVersion) } else { W ($d + ': MISSING') }
 }
 
+Section 'WebView2 (shows the window)'
+$client = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+foreach ($k in @("HKLM:\SOFTWARE\WOW6432Node\$client", "HKCU:\Software\$client")) {
+    $v = Get-ItemProperty $k -ErrorAction SilentlyContinue
+    if ($v) { W ($k.Substring(0, 4) + ': ' + $v.pv) } else { W ($k.Substring(0, 4) + ': not there') }
+}
+
+Section 'Installed copies'
+foreach ($k in @('HKLM:', 'HKCU:')) {
+    Get-ItemProperty "$k\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like 'RGB Studio*' } |
+        ForEach-Object { W ('{0} {1}  {2}' -f $k, $_.DisplayVersion, $_.UninstallString) }
+}
+
 Section 'Recent application errors mentioning OpenRGB / RGB Studio (last 6 h)'
 try {
     Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddHours(-6) } -ErrorAction Stop |
@@ -70,7 +84,7 @@ W ($ids -join '  ')
 
 # ---- copy logs / configs ----
 $ud = Join-Path $env:APPDATA 'rgb-studio'
-foreach ($f in @('app.log', 'app.log.old', 'settings.json', 'state.json', 'zones.json', 'zonefmt.json')) {
+foreach ($f in @('app.log', 'app.log.old', 'install.log', 'settings.json', 'state.json', 'zones.json', 'zonefmt.json')) {
     $src = Join-Path $ud $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $out $f) }
 }
