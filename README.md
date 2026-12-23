@@ -67,10 +67,13 @@ for all or for one of them. **Stop** takes it away again.
   ("application" wallpapers) are never started.
 - **Add file** adds videos, pictures, web pages and Live2D models of your own.
   They stay where they are; the page only remembers them.
-- **Rescan** after you subscribed to something new, once Steam has downloaded it.
-- Videos are silent until you switch Mute off. Wallpapers pause while an app is
-  fullscreen, and are shown again when RGB Studio starts, unless you switch that
-  off.
+- New subscriptions are in the list when you come back to the page, once Steam has
+  downloaded them. It looks at most once a minute; **Rescan** looks at once.
+- Videos are silent until you switch Mute off. With the same wallpaper on several
+  monitors, only one plays the sound: the main monitor, if it shows it.
+- Wallpapers pause while an app is fullscreen or maximized on their monitor, while
+  Windows is locked, and in battery saver. They are shown again when RGB Studio
+  starts. Both can be switched off.
 - They go on when you close the window to the tray, and end when you quit
   RGB Studio.
 

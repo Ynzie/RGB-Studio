@@ -711,7 +711,7 @@
         <span class="one">Frame rate <span class="seg" id="wpFps"><button data-v="15">15</button><button data-v="30">30</button><button data-v="60">60</button></span></span>
       </div>
       <div>
-        <span class="one"><label class="toggle"><input type="checkbox" id="wpPause"><span></span></label><label for="wpPause">Pause during fullscreen apps</label></span>
+        <span class="one"><label class="toggle"><input type="checkbox" id="wpPause"><span></span></label><label for="wpPause">Pause while an app is fullscreen or maximized</label></span>
         <span class="one"><label class="toggle"><input type="checkbox" id="wpStartup"><span></span></label><label for="wpStartup">Show again when RGB Studio starts</label></span>
       </div>
     </div>
@@ -3113,6 +3113,8 @@ let wpStatus = {};                 // { id: { path, state, error } }
 let wpChosen = null;               // the monitor to play on, null = all of them
 let wpKind = 'all';
 let wpLookFailed = false;          // and the message says so
+let wpAge = 0;                     // seconds since the app had looked for them, at its last answer
+let wpLooks = false;               // it looks again, and nobody has clicked for that
 const wpPicks = [];                // clicks on their way: { monitor, path }, null as in pick()
 const wpRetried = new Map();       // monitors whose failed one was clicked again -> that click, until the app is on it
 const wpCards = new Map();         // path -> { el, made }, kept so that pictures stay loaded
@@ -3144,20 +3146,23 @@ function wpSay(text, err) {
 let wpTime = 0, wpShown = 0;       // now, and when the newest answer shown was asked for
 const wpNews = {};                 // when each part last changed; Infinity: on its way to the app
 
-async function wpAsk(anew) {
+async function wpAsk(anew, quietly) {
   const asked = ++wpTime;
   const r = anew ? await window.rgb.wallpapers.scan() : await window.rgb.wallpapers.get();
   if (!r.ok) {
-    if (!anew && asked < wpShown) return; // a newer one has answered
+    if (quietly || (!anew && asked < wpShown)) return; // a newer one has answered
     wpSay('Could not look for wallpapers: ' + r.error, true);
     wpLookFailed = true;
     if (!wpLibrary) $('#wpEmpty').hidden = true;
     return;
   }
   if (wpLookFailed) wpSay('');
+  wpAge = r.age;
   if (anew) {
-    for (const path of wpBroken) wpCards.delete(path); // another try
-    wpBroken.clear();
+    if (!quietly) {
+      for (const path of wpBroken) wpCards.delete(path); // another try
+      wpBroken.clear();
+    }
     // Files were added or removed meanwhile. The app has put both together.
     if (wpNews.library > asked) return wpAsk();
   }
@@ -3193,9 +3198,18 @@ window.rgb.wallpapers.onMonitors((monitors) => {
   wpShow();
   if (wpOpen()) wpAsk();
 });
-document.querySelector('nav button[data-page="wallpapers"]').addEventListener('click', () => { wpSay(''); wpRetried.clear(); wpAsk(); });
-// Wallpaper Engine may have been started or quit meanwhile.
-window.addEventListener('focus', () => { if (wpOpen() && wpLibrary) wpAsk(); });
+// The user comes back to the page: what the app knows is shown at once, and then
+// what is new since. Steam may have downloaded something, or Wallpaper Engine was
+// started or quit.
+async function wpVisit() {
+  await wpAsk();
+  if (!wpLibrary || wpAge < 60 || wpLooks) return;
+  wpLooks = true;
+  await wpAsk(true, true);
+  wpLooks = false;
+}
+document.querySelector('nav button[data-page="wallpapers"]').addEventListener('click', () => { wpSay(''); wpRetried.clear(); wpVisit(); });
+window.addEventListener('focus', () => { if (wpOpen() && wpLibrary) wpVisit(); });
 
 // ---- What plays where ----
 // Without a choice of monitors it is always all of them.
@@ -3438,10 +3452,11 @@ function wpShowList() {
   const grid = $('#wpGrid'), before = [...grid.children];
   grid.hidden = !cards.length;
   if (before.length !== cards.length || cards.some((c, i) => c !== before[i])) {
-    // The focus stays where it is.
-    const focus = document.activeElement;
+    // The focus and the view stay where they are.
+    const focus = document.activeElement, top = grid.scrollTop;
     const at = before.findIndex((c) => c.contains(focus));
     grid.replaceChildren(...cards);
+    grid.scrollTop = top;
     if (at >= 0 && cards.length) (focus.isConnected ? focus : cards[Math.min(at, cards.length - 1)].firstChild).focus({ preventScroll: true });
   }
 

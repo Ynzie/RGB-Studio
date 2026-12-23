@@ -117,7 +117,7 @@ pub struct Choice {
     pub fps: u32,        // 30; 15, 30 or 60
     pub volume: u8,      // 50, at most 100
     pub muted: bool,     // true
-    pub pause: bool,     // true: during fullscreen apps
+    pub pause: bool,     // true: while an app is fullscreen or maximized
     pub at_startup: bool // true: show them again
 }
 pub struct Monitor { pub id: String, pub device: String, pub name: String, pub primary: bool }
@@ -144,18 +144,20 @@ impl Players {
     pub async fn begin(&self);           // once, when the app starts
     pub async fn apply(&self);           // after any change; safe to repeat
     pub async fn retry(&self, monitor: &str); // apply, and a failed one starts afresh
+    pub async fn monitors_changed(&self); // apply, and those that failed over a minute ago start afresh
     pub fn status(&self) -> Value;       // {monitors: {id: {path, state, error}}}
     pub async fn stop(&self);
 }
 ```
 
 - Arguments of a player, by the kind of the wallpaper. Never `run-wallpaper`: that one guesses the kind by itself, looks for a preset's base in its own way, and would run programs. All of them get `--no-tray --monitor <device>`, and `--no-pause` if `pause` is off.
-  - Scene: `run-scene <play> --fps <n> --volume <n> --we-assets <engine>`, `--mute` if muted.
-  - Video and picture: `run-video <play> --volume <n>`, `--unmute` if not muted (it is silent without).
+  - Scene: `run-scene <play> --fps <n> --we-assets <engine>`, then `--mute` if muted, else `--volume <n>`.
+  - Video: `run-video <play>`, `--volume <n> --unmute` if not muted (it is silent without). Picture: `run-video <play>`.
   - Web: `run-web <play> --fps <n>`, `--mute` if muted or the volume is 0.
   - Live2D: `run-live2d <play> --fps <n>`.
   - A preset of a scene or web page (`play` isn't `path`): also `--preset-dir <path>`.
   - `Application` and `Unknown`, or no `play`: no player at all.
+  - The same item on several connected monitors: all but one are muted, whatever the setting. The primary one has the sound if it shows it; one that has failed only if there is no other.
 - Between ending a player and starting the next one on the same monitor: 500 ms, as its browser helpers go a moment later.
 - `begin`: with `at_startup` off it first empties `monitors` and saves that, so nothing comes back later either; then `apply`.
 - `error` of a failure: the `trouble` of `look_at`, the text of `HostError::Failed`, or after three quick ends `why()`, else `The wallpaper player stopped (code <n>).`
@@ -175,11 +177,11 @@ impl Players {
 
 **Interfaces:**
 - Consumes: `desktop_user::start`, `Players`, `scan`.
-- Produces for the page, all with `{ok, error}` as elsewhere: `window.rgb.wallpapers = { get(), scan(), set(partial), pick(monitorId, path|null), add(), remove(path), onStatus(cb) }`, commands `wallpapers_get|scan|set|pick|add|remove`. `get` and `scan` answer `{engine: bool, engineRunning: bool, installed: bool, items: [{path, title, kind, preview, workshop, trouble}], monitors: [{id, name, primary}], choice, status}`. `monitorId` `null` means all monitors. `pick` calls `Players::retry`, so that a second click on a failed wallpaper tries again. `settings_set` drops the key `wallpapers`: only these commands change it.
+- Produces for the page, all with `{ok, error}` as elsewhere: `window.rgb.wallpapers = { get(), scan(), set(partial), pick(monitorId, path|null), add(), remove(path), onStatus(cb) }`, commands `wallpapers_get|scan|set|pick|add|remove`. `get` and `scan` answer `{age: seconds since the library was read, engine: bool, engineRunning: bool, installed: bool, items: [{path, title, kind, preview, workshop, trouble}], monitors: [{id, name, primary}], choice, status}`. `monitorId` `null` means all monitors. `pick` calls `Players::retry`, so that a second click on a failed wallpaper tries again. `settings_set` drops the key `wallpapers`: only these commands change it.
 
 - [ ] **Step 1: Write the failing tests:** in `bridge.test.js` the six calls with their arguments; in `app/src/wallpapers.rs` `pick_takes_only_what_the_library_has` and `one_with_trouble_is_not_picked`; in `monitors.rs` on Windows `every_monitor_has_an_id_and_a_name`.
 - [ ] **Step 2: Run them.** `node --test tests/ui/bridge.test.js` and `cargo test -p rgb-studio --lib` Expected: FAIL.
-- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `apply` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB. Every monitor's player gets its own `WEBVIEW2_USER_DATA_FOLDER` in the user's `%LOCALAPPDATA%\rgb-studio` and its own log file: two players that share a browser folder share its process, and ending one blanks the other. A player that fails and was `lowered` says so: `Windows runs the desktop as administrator here, so the wallpaper can't be put behind the icons.` Else `why()` is the last line of its log that has `error` in it.
+- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `monitors_changed` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB. Every monitor's player gets its own `WEBVIEW2_USER_DATA_FOLDER` in the user's `%LOCALAPPDATA%\rgb-studio` and its own log file: two players that share a browser folder share its process, and ending one blanks the other. A player that fails and was `lowered` says so: `Windows runs the desktop as administrator here, so the wallpaper can't be put behind the icons.` Else `why()` is the last line of its log that has `error` in it.
 - [ ] **Step 4: Run them**, and `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS.
 - [ ] **Step 5: Commit** `Let the page pick wallpapers`
 
@@ -192,7 +194,7 @@ impl Players {
 
 - [ ] **Step 1: Write the failing tests** in `page.spec.js`: `the tab lists wallpapers with picture, title and kind`; `a click plays it on the chosen monitor`; `the one that plays is marked, and can be stopped`; `one with trouble can't be clicked and says why`; `search and the kind filter`; `titles are text, not HTML`; `no Wallpaper Engine: says what works without it`; `Wallpaper Engine is running: says to quit it`; `volume, mute, frame rate, pause and startup are sent`; `a failure shows its reason`; `300 items stay quick` (pictures load only when seen).
 - [ ] **Step 2: Run them.** `npx playwright test tests/ui/page.spec.js --trace off -g wallpaper` Expected: FAIL.
-- [ ] **Step 3: Implement.** A nav button `Wallpapers` under `Peripherals`. From top to bottom: monitors as chips (`All monitors` first; hidden with one monitor), what plays now with `Stop`, search and the filter `All / Scenes / Videos / Web / Own files`, `Add file`, `Rescan`, the grid of cards. Below: volume, mute, frame rate `15 / 30 / 60`, `Pause during fullscreen apps`, `Show again when RGB Studio starts`. Cards, chips and switches as on the other pages, in all six themes. The library is read when the tab is first opened. A Workshop item counts as the one that plays if its folder's name (its Workshop id) is the same: a copy in another Steam library is the same item.
+- [ ] **Step 3: Implement.** A nav button `Wallpapers` under `Peripherals`. From top to bottom: monitors as chips (`All monitors` first; hidden with one monitor), what plays now with `Stop`, search and the filter `All / Scenes / Videos / Web / Own files`, `Add file`, `Rescan`, the grid of cards. Below: volume, mute, frame rate `15 / 30 / 60`, `Pause while an app is fullscreen or maximized`, `Show again when RGB Studio starts`. Cards, chips and switches as on the other pages, in all six themes. The library is read when the tab is first opened. A later visit shows it at once and reads it again behind that, at most once a minute. A Workshop item counts as the one that plays if its folder's name (its Workshop id) is the same: a copy in another Steam library is the same item.
 - [ ] **Step 4: Run them** and the whole page suite. Expected: PASS. Take pictures of the tab in two themes and at 1280×820 and the smallest window.
 - [ ] **Step 5: Commit** `Add the Wallpapers tab`
 

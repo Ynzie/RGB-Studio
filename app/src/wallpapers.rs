@@ -63,8 +63,9 @@ struct Inner {
     library: Mutex<Option<Kept>>,
     /// Held while the library is read.
     scanning: AsyncMutex<()>,
-    /// As the page knows them. Held while they are listed, so that a page never
-    /// gets an old list after a new one.
+    /// As they were last listed. Held while they are, so that the later one of two
+    /// lists is the one that is kept. The page gets them after that, so it has to
+    /// tell by itself what is older: an answer or an event.
     monitors: Mutex<Vec<Monitor>>,
     settings_quiet: Quiet,
     monitors_quiet: Quiet,
@@ -160,8 +161,10 @@ impl Wallpapers {
 
     fn describe(&self, library: &Library) -> Value {
         let Inner { pc, players, .. } = &*self.0;
+        let kept = lock(&self.0.library).as_ref().map(|kept| kept.since);
         json!({
             "ok": true,
+            "age": kept.map_or(0, |since| since.elapsed().as_secs()), // of the library
             "engine": library.engine.is_some(),
             "engineRunning": pc.engine_running(),
             "installed": pc.installed(),
@@ -1116,6 +1119,7 @@ mod tests {
             answer,
             json!({
                 "ok": true,
+                "age": 0,
                 "engine": false,
                 "engineRunning": false,
                 "installed": true,

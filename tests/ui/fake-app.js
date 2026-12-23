@@ -112,6 +112,7 @@ const monitor = (n, name, primary = false) => ({ id: `\\\\?\\DISPLAY#DEL40F${n}#
 function wallpapers() {
   const own = 'C:\\Videos\\Holiday & sea.mp4';
   return {
+    age: 0, // seconds since the items were looked for
     engine: true, engineRunning: false, installed: true,
     // In the order the app has them: by title.
     items: [
@@ -300,7 +301,7 @@ function fakeTauri(d) {
     muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
   Object.assign(answers, {
     wallpapers_get: overview,
-    wallpapers_scan: () => { if (w.found) { w.items = w.found; w.found = null; } return overview(); },
+    wallpapers_scan: () => { w.age = 0; if (w.found) { w.items = w.found; w.found = null; } return overview(); },
     wallpapers_set: ({ partial }) => {
       const bad = Object.entries(partial).find(([key, v]) => !SETTINGS[key] || !SETTINGS[key](v));
       if (bad) return no(`${bad[0]} can't be ${JSON.stringify(bad[1])}.`);

@@ -1497,6 +1497,57 @@ describe('wallpapers', () => {
     assert.ok(await page.isEnabled('#wpRescan'));
   });
 
+  test('a later visit shows the list at once and looks for new ones behind it', async (t) => {
+    const page = await tab(t, (w) => { w.items = Array.from({ length: 60 }, (_, i) => ({ ...w.items[1], path: w.items[1].path + i, title: 'Item ' + (100 + i) })); });
+    const leave = () => go(page, 'devices');
+    await page.evaluate((own) => {
+      const w = app.data.wallpapers;
+      Object.assign(w, { age: 59, found: [{ ...w.items[0], path: own, title: 'Item 001' }, ...w.items] });
+      app.hold('wallpapers_scan');
+    }, OWN);
+    await leave();
+    await go(page, 'wallpapers');
+    await until(page, () => app.count('wallpapers_get') === 2);
+    await page.waitForTimeout(50);
+    assert.equal(await count(page, 'wallpapers_scan'), 0); // less than a minute ago
+
+    await leave();
+    await page.evaluate(() => { app.data.wallpapers.age = 60; });
+    await go(page, 'wallpapers');
+    await until(page, () => app.count('wallpapers_scan') === 1);
+    assert.equal(await page.locator('.wp-card').count(), 60);
+    assert.equal(await text(page, '#wpRescan'), 'Rescan');
+    assert.ok(await page.isEnabled('#wpRescan'));
+    // Meanwhile the user goes on.
+    await page.fill('#wpSearch', 'item');
+    await page.evaluate(() => { document.querySelector('#wpGrid').scrollTop = 700; });
+    await until(page, () => document.querySelectorAll('.wp-card img').length > 20);
+    await page.evaluate(() => {
+      document.querySelectorAll('.wp-play')[30].focus({ preventScroll: true });
+      window.before = { focus: document.activeElement, pictures: [...document.querySelectorAll('.wp-card img')] };
+      // Coming back to the window doesn't look a second time.
+      window.dispatchEvent(new Event('focus'));
+    });
+    await until(page, () => app.count('wallpapers_get') === 4);
+    await page.evaluate(() => app.release('wallpapers_scan'));
+    await until(page, () => document.querySelectorAll('.wp-card').length === 61);
+    assert.equal((await titles(page))[0], 'Item 001');
+    assert.deepEqual(await page.evaluate(() => [document.activeElement === before.focus, before.pictures.every((p) => p.isConnected),
+      document.querySelector('#wpGrid').scrollTop, document.querySelector('#wpSearch').value]), [true, true, 700, 'item']);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await until(page, () => app.count('wallpapers_get') === 5);
+    await page.waitForTimeout(50);
+    assert.equal(await count(page, 'wallpapers_scan'), 1);
+
+    // Nobody has asked for it, so nobody is told that it failed. The window can
+    // have been away too.
+    await page.evaluate(() => { app.data.wallpapers.age = 3600; app.rejects.wallpapers_scan = 'It broke.'; window.dispatchEvent(new Event('focus')); });
+    await until(page, () => app.count('wallpapers_scan') === 2);
+    await page.waitForTimeout(50);
+    assert.equal(await text(page, '#wpMsg'), '');
+    assert.equal(await page.locator('.wp-card').count(), 61);
+  });
+
   test('an answer from before a Rescan does not bring the old list back', async (t) => {
     const page = await tab(t, (w) => { w.found = [w.items[1]]; });
     await page.evaluate(() => { app.hold('wallpapers_scan'); });

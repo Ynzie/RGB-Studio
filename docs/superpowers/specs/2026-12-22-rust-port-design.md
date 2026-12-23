@@ -144,8 +144,8 @@ The whole app, Rust and page. Already known:
   wallpapers can be web pages, so the player is started with the desktop
   user's rights.
 - The tab: a library of added wallpapers, add file or link, a choice per
-  monitor, volume/mute, pause during fullscreen apps, and "show again at
-  startup".
+  monitor, volume/mute, pause while an app is fullscreen or maximized, and "show
+  again at startup".
 - Videos, GIFs, images, web pages and Live2D work on their own. Steam Workshop
   scenes need Wallpaper Engine installed; the tab says so where it matters.
 
