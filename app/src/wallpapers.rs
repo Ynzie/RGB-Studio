@@ -85,9 +85,13 @@ struct Kept {
 struct Quiet(AtomicU64);
 
 impl Quiet {
-    /// Waits, and tells whether there was no other call meanwhile.
-    async fn lasts(&self, time: Duration) -> bool {
-        let turn = self.0.fetch_add(1, Relaxed) + 1;
+    /// Counts a call, and gives its number.
+    fn call(&self) -> u64 {
+        self.0.fetch_add(1, Relaxed) + 1
+    }
+
+    /// Waits, and tells whether this call is still the last one then.
+    async fn lasts(&self, turn: u64, time: Duration) -> bool {
         sleep(time).await;
         self.0.load(Relaxed) == turn
     }
@@ -182,18 +186,19 @@ impl Wallpapers {
     /// Changes how they are played. The players follow a moment later, once
     /// there are no more changes.
     pub async fn set(&self, partial: &Value) -> Value {
+        // Counted now already: saving it may take longer than the quiet, and the
+        // players mustn't follow the change before meanwhile.
+        self.0.settings_quiet.call();
         let (shared, partial) = (self.0.shared.clone(), partial.clone());
         let changed = blocking(move || change_settings(&shared, &partial)).await;
-        let changed = changed.and_then(|changed| changed);
-        if changed.is_ok() {
-            let all = self.clone();
-            tokio::spawn(async move {
-                if all.0.settings_quiet.lasts(SETTINGS_QUIET).await {
-                    all.0.players.apply().await;
-                }
-            });
-        }
-        answered(changed)
+        // Also if this one has failed: the one before is to be followed all the same.
+        let (all, turn) = (self.clone(), self.0.settings_quiet.call());
+        tokio::spawn(async move {
+            if all.0.settings_quiet.lasts(turn, SETTINGS_QUIET).await {
+                all.0.players.apply().await;
+            }
+        });
+        answered(changed.and_then(|changed| changed))
     }
 
     /// Shows a wallpaper of the library on a monitor, by its lasting id, or on
@@ -398,7 +403,8 @@ impl Wallpapers {
     /// Call it when Windows tells that something about the monitors has changed,
     /// and after waking up. Returns once the players know.
     pub async fn monitors_changed(&self) {
-        if !self.0.monitors_quiet.lasts(MONITORS_QUIET).await {
+        let turn = self.0.monitors_quiet.call();
+        if !self.0.monitors_quiet.lasts(turn, MONITORS_QUIET).await {
             return; // a later call does it
         }
         let all = self.clone();
@@ -1163,6 +1169,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicU32;
     use tokio::sync::{broadcast, watch};
+    use tokio::time::{advance, Instant};
 
     const RAIN: &str = r#"{"title": "Rain", "type": "video", "file": "rain.mp4"}"#;
     const PROGRAM: &str = r#"{"title": "Game", "type": "application", "file": "game.exe"}"#;
@@ -1374,14 +1381,18 @@ mod tests {
         let installed = r#""AppWorkshop" { "WorkshopItemsInstalled" { "1" { "size" "5" } } }"#;
         rig.put("Steam/steamapps/workshop/appworkshop_431960.acf", installed);
         rig.begin().await;
+        let begin = std::time::Instant::now();
         rig.pick(Some("b"), Some(&rain)).await.unwrap();
-        let answer = rig.all.get().await;
+        let mut answer = rig.all.get().await;
+        // The library's age is real time, and saving the pick may take some.
+        let age = answer["age"].take().as_u64().unwrap();
+        assert!(age <= begin.elapsed().as_secs(), "{age}");
         let trouble = "This one is a program. RGB Studio doesn't run those.";
         assert_eq!(
             answer,
             json!({
                 "ok": true,
-                "age": 0,
+                "age": null,
                 "engine": false,
                 "engineRunning": false,
                 "installed": true,
@@ -1409,7 +1420,10 @@ mod tests {
         let rig = Rig::new(&["a"]);
         rig.item("Steam", "1", RAIN, "rain.mp4");
         *lock(&rig.pc.slow) = Duration::from_millis(50);
-        let (one, two) = tokio::join!(rig.all.get(), rig.all.get());
+        let (mut one, mut two) = tokio::join!(rig.all.get(), rig.all.get());
+        for answer in [&mut one, &mut two] {
+            answer["age"].take(); // in real time, so they may differ
+        }
         assert_eq!(
             (one["items"][0]["title"].as_str(), rig.scans()),
             (Some("Rain"), 1)
@@ -1629,7 +1643,8 @@ mod tests {
         for volume in 1..=60 {
             let before = Instant::now();
             result(&rig.all.set(&json!({ "volume": volume })).await).unwrap();
-            assert!(before.elapsed() < Duration::from_millis(200));
+            // By the test's clock, however slow the disk is: it doesn't wait.
+            assert_eq!(before.elapsed(), Duration::ZERO);
             sleep(Duration::from_millis(50)).await;
         }
         assert_eq!((rig.choice().volume, rig.starts()), (60, 1));
@@ -1637,6 +1652,73 @@ mod tests {
         assert_eq!(rig.starts(), 2);
         let last = lock(&rig.pc.starts)[1].1.join(" ");
         assert!(last.contains("--volume 60"), "{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dragged_slider_restarts_the_player_once_on_a_slow_disk() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        result(&rig.all.set(&json!({"muted": false})).await).unwrap();
+        rig.pick(None, Some(&rain)).await.unwrap();
+        for volume in 1..=5 {
+            // Nothing else can be saved while this one is.
+            let (begun, busy) = std::sync::mpsc::channel();
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let shared = rig.shared.clone();
+            let other = std::thread::spawn(move || {
+                Choice::change(&shared, |_| {
+                    begun.send(()).unwrap();
+                    let _ = wait.recv();
+                })
+            });
+            busy.recv().unwrap();
+            let volume_only = json!({ "volume": volume });
+            let set = rig.all.set(&volume_only);
+            tokio::pin!(set);
+            tokio::select! {
+                biased;
+                answer = &mut set => panic!("saved already: {answer}"),
+                () = async {
+                    for _ in 0..10 {
+                        advance(SETTINGS_QUIET / 5).await;
+                        // The players would follow on other threads.
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } => {}
+            }
+            drop(done);
+            other.join().unwrap().unwrap();
+            result(&set.await).unwrap();
+            if volume % 2 == 0 {
+                sleep(Duration::from_millis(50)).await; // else the next is there at once
+            }
+        }
+        assert_eq!((rig.choice().volume, rig.starts()), (5, 1));
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.starts(), 2);
+        let last = lock(&rig.pc.starts)[1].1.join(" ");
+        assert!(last.contains("--volume 5 "), "{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_saved_is_followed_also_if_the_next_change_fails() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        result(&rig.all.set(&json!({"muted": false})).await).unwrap();
+        rig.pick(None, Some(&rain)).await.unwrap();
+        result(&rig.all.set(&json!({"volume": 70})).await).unwrap();
+        sleep(Duration::from_millis(50)).await;
+        result(&rig.all.set(&json!({"volume": 101})).await).unwrap_err();
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!((rig.choice().volume, rig.starts()), (70, 2));
+        let last = lock(&rig.pc.starts)[1].1.join(" ");
+        assert!(last.contains("--volume 70"), "{last}");
+        // A change that fails is no reason to start anything.
+        result(&rig.all.set(&json!({"volume": 101})).await).unwrap_err();
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.starts(), 2);
     }
 
     #[tokio::test(start_paused = true)]
