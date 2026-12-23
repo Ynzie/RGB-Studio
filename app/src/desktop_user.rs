@@ -719,7 +719,12 @@ mod windows_tests {
     use tokio::time::{sleep, timeout};
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetTokenInformation, IsWellKnownSid, LookupPrivilegeNameW,
+        TokenElevation, TokenGroups, TokenImpersonationLevel, TokenIntegrityLevel, TokenPrivileges,
+        WinBuiltinAdministratorsSid, LUID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_GROUPS,
+        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentThread, OpenProcess, OpenThreadToken, WaitForSingleObject,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -1031,6 +1036,73 @@ mod windows_tests {
         }
     }
 
+    /// What decides on a thread's rights, for people to read.
+    fn rights_of_this_thread() -> String {
+        type Room = [u64; 1024];
+        let ask = |token, what| {
+            let (mut room, mut size): (Room, u32) = ([0; 1024], size_of::<Room>() as u32);
+            let into = Some(room.as_mut_ptr().cast());
+            // SAFETY: the size is that of the buffer.
+            unsafe { GetTokenInformation(token, what, into, size, &mut size).unwrap() };
+            room
+        };
+        let mut token = HANDLE::default();
+        // SAFETY: the handle is only ours. Windows has put the structures into the
+        // buffers, which are aligned for them and outlive what is made of them.
+        unsafe {
+            OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token).unwrap();
+            let _token = OwnedHandle::from_raw_handle(token.0);
+            let level = ask(token, TokenImpersonationLevel)[0] as u32;
+            let elevated = ask(token, TokenElevation)[0] as u32;
+            let label = ask(token, TokenIntegrityLevel);
+            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let integrity = *GetSidSubAuthority(sid, 0);
+            let mut text = format!(
+                "the thread: impersonation level {level}, elevated {elevated}, integrity {integrity}\n"
+            );
+            let groups = ask(token, TokenGroups);
+            let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
+            let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+            for group in std::slice::from_raw_parts(first, (*groups).GroupCount as usize) {
+                if IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid).as_bool() {
+                    // 4 is enabled, 16 is deny only.
+                    text += &format!("Administrators: attributes {:#x}\n", group.Attributes);
+                }
+            }
+            let all = ask(token, TokenPrivileges);
+            let all = all.as_ptr().cast::<TOKEN_PRIVILEGES>();
+            let first = (&raw const (*all).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+            for one in std::slice::from_raw_parts(first, (*all).PrivilegeCount as usize) {
+                let (mut name, mut size) = ([0u16; 64], 64);
+                let name_is = PWSTR(name.as_mut_ptr());
+                LookupPrivilegeNameW(None, &one.Luid, Some(name_is), &mut size).unwrap();
+                let name = String::from_utf16_lossy(&name[..size as usize]);
+                text += &format!("{name}: attributes {:#x}\n", one.Attributes.0);
+            }
+            text
+        }
+    }
+
+    #[test]
+    fn the_borrowed_rights_are_no_admins() {
+        let user = process::User(Arc::new(process::desktop().unwrap().token));
+        let rights = user.with_rights(rights_of_this_thread).unwrap();
+        println!("{rights}");
+        assert!(rights.contains("elevated 0, integrity 8192"), "{rights}");
+        assert!(
+            !rights.contains("Administrators")
+                || rights.contains("Administrators: attributes 0x10\n"),
+            "{rights}"
+        );
+        for name in [
+            "SeBackupPrivilege",
+            "SeRestorePrivilege",
+            "SeDebugPrivilege",
+        ] {
+            assert!(!rights.contains(name), "{rights}");
+        }
+    }
+
     #[test]
     fn a_thread_has_its_own_rights_again() {
         let user = process::User(Arc::new(process::desktop().unwrap().token));
@@ -1046,25 +1118,52 @@ mod windows_tests {
     async fn a_log_is_only_made_where_the_user_may() {
         assert_admin();
         let t = TestDir::new();
-        // The administrators and nobody else.
-        let icacls = quiet(paths::system().join("icacls.exe"))
-            .arg(&t.0)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"])
-            .output()
-            .unwrap();
-        assert!(icacls.status.success(), "{icacls:?}");
+        let icacls = |path: &Path, args: &[&str]| {
+            let mut icacls = quiet(paths::system().join("icacls.exe"));
+            let done = icacls.arg(path).args(args).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        };
+        icacls(
+            &t.0,
+            &["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+        );
         let (log, new) = (t.0.join("log.txt"), t.0.join("new.txt"));
-        std::fs::write(&log, "kept").unwrap(); // we could
+        std::fs::write(&log, "kept").unwrap();
+        let mut found = format!("before\n{}{}", icacls(&t.0, &[]), icacls(&log, &[]));
 
         let job = Job::new().unwrap();
-        let whoami = paths::system().join("whoami.exe");
+        let system = |name| paths::system().join(name);
+        let mut errors = Vec::new();
         for log in [&log, &new] {
-            let mut started = start(&whoami, &[], &[], Some(log), &job).unwrap();
-            assert!(started.log_error.is_some());
+            let mut started = start(&system("whoami.exe"), &[], &[], Some(log), &job).unwrap();
             assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+            found += &format!("{}: {:?}\n", log.display(), started.log_error);
+            errors.push(started.log_error.clone());
         }
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept");
-        assert!(!new.exists());
+        let kept = std::fs::read_to_string(&log).unwrap();
+        if errors.iter().all(Option::is_some) && kept == "kept" && !new.exists() {
+            return;
+        }
+
+        // What tells the rights from the folder. The program writes there by itself.
+        let user = process::User(Arc::new(process::desktop().unwrap().token));
+        found += &user.with_rights(rights_of_this_thread).unwrap();
+        let theirs = t.0.join("theirs.txt");
+        let script = format!("whoami /all & echo x > {}", theirs.display());
+        let (cmd, said) = (system("cmd.exe"), TestDir::new());
+        let (args, said) = (args(&["/d", "/c", &script]), said.0.join("said.txt"));
+        let mut started = start(&cmd, &args, &[], Some(&said), &job).unwrap();
+        let code = timeout(LONG, started.wait()).await.unwrap();
+        found += &format!("the program: {code:?}, its file: {}\n", theirs.exists());
+        found += &String::from_utf8_lossy(&std::fs::read(&said).unwrap());
+        found += &format!("after\n{}", icacls(&t.0, &["/t"]));
+        let owners = quiet(&cmd)
+            .args(["/d", "/c", "dir", "/q"])
+            .arg(&t.0)
+            .output();
+        found += &String::from_utf8_lossy(&owners.unwrap().stdout);
+        panic!("{kept:?} in the first file\n{found}");
     }
 
     #[tokio::test]
