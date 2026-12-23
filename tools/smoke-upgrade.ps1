@@ -207,6 +207,23 @@ $cases = [ordered]@{
     Check 'the app was started anew' ($second -and $second.ProcessId -ne $first.ProcessId) "process $($first.ProcessId), then $($second.ProcessId)"
     Test-Uninstall $ownFolder
   }
+  # Last, as it changes the machine for all others.
+  'webview2-missing' = {
+    $client = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $before = (Get-ItemProperty $client -ErrorAction SilentlyContinue).pv
+    $entry = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView' -ErrorAction SilentlyContinue
+    if ($entry) {
+      $parts = [regex]::Match($entry.UninstallString, '^"([^"]+)"\s*(.*)$')
+      $code = Invoke-Setup $parts.Groups[1].Value "$($parts.Groups[2].Value) --force-uninstall"
+      Note "removed WebView2 $before (exit code $code)"
+    }
+    if ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]') { Note 'WebView2 can''t be removed here, so its installation is not tried'; return }
+    Write-UserData $true
+    $before = Update-ToNew
+    Check 'Microsoft''s setup has installed WebView2 for all users' ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]' -and (Read-Log 'install.log') -match 'WebView2 [\d.]+ is there now \(0\)') ((Read-Log 'install.log') -match 'WebView2')
+    Test-New $ownFolder 'HKCU' $true $before
+    Test-Uninstall $ownFolder
+  }
 }
 
 Note "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version), PowerShell $($PSVersionTable.PSVersion), session $((Get-Process -Id $PID).SessionId), admin $([Native]::IsElevated($PID)), screen $([Windows.Forms.SystemInformation]::VirtualScreen.Size)"

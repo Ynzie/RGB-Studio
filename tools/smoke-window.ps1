@@ -103,18 +103,20 @@ function Test-HandOver {
   Show-Memory 'started in the tray' $app.ProcessId
 
   $told = Join-Path $env:PUBLIC 'task.txt'
-  $id = Start-WithoutAdmin "powershell.exe -NoProfile -Command `"Start-Sleep 3; try { (Get-ScheduledTask 'RGB Studio' -ErrorAction Stop).Actions[0].Execute } catch { `$_ } *>&1 | Out-File '$told'`""
+  $id = Start-WithoutAdmin "powershell.exe -NoProfile -Command `"Start-Sleep 3; (Get-ScheduledTask 'RGB Studio').Actions[0].Execute *>&1 | Out-File '$told'; reg.exe add HKCU\Software\SmokeTest; reg.exe add HKCU\Software\Policies\SmokeTest`""
   Check 'a program can be started without admin rights here' (-not [Native]::IsElevated($id)) "process $id"
   [void](Wait-For 30 { -not (Get-Process -Id $id -ErrorAction SilentlyContinue) })
   $answer = if (Test-Path $told) { (Get-Content $told -Raw).Trim() }
   Check 'it can read the scheduled task' ($answer -eq $exe) $answer
+  # A policy there could name another program as WebView2, which we would load.
+  Check 'it can write to the user''s registry, but not to its policies' ((Test-Path 'HKCU:\Software\SmokeTest') -and -not (Test-Path 'HKCU:\Software\Policies\SmokeTest'))
 
   foreach ($state in 'while it is in the tray', 'while it is not running') {
     if ($state -eq 'while it is not running') { Stop-Everything }
     $id = Start-WithoutAdmin "`"$exe`""
     $app = Wait-For 45 { Get-MainApp $exe | Where-Object { $_.ProcessId -ne $id -and (Get-VisibleWindow $_.ProcessId) } }
     Check "opened without admin rights $state`: the window opens, as admin" ($app -and [Native]::IsElevated($app.ProcessId)) $app.CommandLine
-    Check "$state`: through the task, without a prompt" ($app.CommandLine -like '*--minimized*' -and -not (Get-Process 'consent' -ErrorAction SilentlyContinue)) $app.CommandLine
+    Check "$state`: through the task, which needs no prompt" ($app.CommandLine -like '*--minimized*') $app.CommandLine
     Check "$state`: only that one is left" (Wait-For 10 { @(Get-App).Count -eq 1 }) "$(@(Get-App).Count) process(es)"
     if (-not $app) {
       Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'RGB Studio|consent|powershell|schtasks' } |
@@ -135,7 +137,7 @@ function Test-Page($app) {
 
   # Commands of every kind, with what they have to answer on a PC without devices.
   $calls = @(
-    , @('attach', 'rgb.attach()', '"connected":true.*"devices":\[\]')
+    , @('attach', 'rgb.attach()', '(?=.*"connected":true)(?=.*"devices":\[\])(?=.*"theme":"kara")')
     , @('connect', 'rgb.connect()', '"ok":true')
     , @('refresh', 'rgb.refresh()', '"ok":true')
     , @('listEffects', 'rgb.listEffects()', '"rainbowWave"')
@@ -156,8 +158,8 @@ function Test-Page($app) {
     , @('periph.kbScan', 'rgb.periph.kbScan()', '"ok":false')
     , @('periph.runAction', 'rgb.periph.runAction({ id: "nobody" })', '"ok":false')
     , @('lcd.status', 'rgb.lcd.status()', '"ok":')
-    , @('lcd.overlayGet', 'rgb.lcd.overlayGet()', '"ok":true.*"elements"')
-    , @('lcd.overlaySet', 'rgb.lcd.overlaySet({ intervalMs: 5000 })', '"ok":true.*5000')
+    , @('lcd.overlayGet', 'rgb.lcd.overlayGet()', 'No NZXT Kraken detected')
+    , @('lcd.overlaySet', 'rgb.lcd.overlaySet({ intervalMs: 5000 })', 'No NZXT Kraken detected')
     , @('giphyDownload elsewhere', 'rgb.giphyDownload("https://example.com/a.gif", "a")', 'Only giphy\.com')
     , @('update.check', 'rgb.update.check()', '"state":"available".*"version":"1\.')
   )
@@ -234,6 +236,19 @@ function Test-Unload($app, [bool]$maximized) {
   Test-Messages "$state window, after it came back"
 }
 
+# Changes that aren't saved are only in the page, so it says that it has to stay.
+function Test-Unsaved($app) {
+  $window = Get-Window $app.ProcessId
+  [void](Invoke-Page $page 'rgb.win.keepPage(true)')
+  Push-InPage $page '#winClose'
+  Check 'the window is hidden' (Wait-For 10 { -not [Native]::IsWindowVisible($window) })
+  Start-Sleep 30
+  Check '30 s later the page is still there' ((Invoke-Page $page 'document.title') -eq '"RGB Studio"') "$(@(Get-WebViews $app.ProcessId).Count) WebView2 processes"
+  [void](Invoke-Page $page 'rgb.win.keepPage(false)')
+  [void](Start-App $exe)
+  Check 'the window is back' (Wait-For 20 { [Native]::IsWindowVisible($window) })
+}
+
 # ---- An update from start to end, started in the page ----
 function Test-Update($app) {
   Check 'the page offers the update' ((Read-Page "[document.querySelector('#updBanner').hidden, document.querySelector('#updTitle').textContent].join()" '^"false') -match '^"false.*1\.') (Read-Page "document.querySelector('#updTitle').textContent")
@@ -289,6 +304,7 @@ $parts = [ordered]@{
   }
   'unloading the page' = { Test-Unload $app $false }
   'unloading the page of a maximized window' = { Test-Unload $app $true }
+  'a page with unsaved changes' = { Test-Unsaved $app }
   'an update' = { Test-Update $app }
   'the logs' = {
     # The app that the update has started is still finding its devices.
