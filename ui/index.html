@@ -2323,6 +2323,7 @@ function renderPeriph() {
     ['macros', 'Macros', '<path d="M5 4v16M9 8l10 4-10 4z"/>']];
   wrap.innerHTML = `<div class="psub">${views.map(([v, label, icon]) =>
     `<button class="psub-btn ${periphView === v ? 'on' : ''}" data-v="${v}"><svg viewBox="0 0 24 24">${icon}</svg>${label}</button>`).join('')}</div>
+    ${m.onboard && m.onboard.mode !== 1 ? '<div class="pb-warn">G HUB is controlling the mouse now. Close it to use these settings.</div>' : ''}
     <div class="pview"></div>
     <div class="savebar">
       <span class="state ${dirty ? 'dirty' : ''}">${dirty ? '● Unsaved changes' : 'Everything is saved on the mouse.'}</span>
@@ -2359,6 +2360,7 @@ function renderPeriph() {
     m.busy = null;
     if (r.ok) {
       Object.assign(m, now, { unsure: false });
+      if (r.mouse && r.mouse.onboard) m.onboard = r.mouse.onboard;
       if (cfg.shiftIndex != null) m.savedShift = cfg.shiftIndex;
       renderPeriph();
       tell('ok', 'Saved to the mouse.');

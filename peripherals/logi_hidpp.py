@@ -161,15 +161,11 @@ class Mouse:
     # ---- reads ----------------------------------------------------------
     def unit(self):
         """What this mouse is known by on any connection: a hash of its unit id
-        (which is nobody's business). None if it has none."""
+        (which is nobody's business). None if it has none. An error is no
+        "none": the mouse would go by another id, and have another backup."""
         if self._unit is None:
             i = self.f(F_INFO)
-            try:
-                u = self.call(i, 0)[1:5] if i else b""
-            except NoAnswer:
-                raise
-            except HidppError:
-                u = b""
+            u = self.call(i, 0)[1:5] if i else b""
             real = u and u not in (bytes(4), b"\xff" * 4)
             self._unit = "u" + hashlib.sha256(b"rgb-studio" + u).hexdigest()[:12] if real else ""
         return self._unit or None
@@ -354,18 +350,22 @@ def scan(hidmod):
 
 def open_mouse(hidmod, wanted):
     """The mouse with this id, by whichever connection it answers."""
+    trouble = None
     for path, idx, pid in find_mice(hidmod):
         # By cable the index means nothing: it used to be any of seven.
         named = wanted == f"{pid:04x}-{idx}" or (idx == DIRECT and str(wanted).rpartition("-")[0] == f"{pid:04x}")
         m = Mouse(hidmod, path, idx, pid)
         try:
-            if named and m.f(F_EXT_DPI) and m.unit() and m.onboard()[1]["format"] == 7:
+            if named and m.f(F_EXT_DPI) and m.onboard()[1]["format"] == 7 and m.unit():
                 named = False                    # it goes by its own id: this isn't the one that is meant
             if named or m.unit() == wanted:
                 return m
-        except HidppError:
-            pass
+        except HidppError as e:
+            if m.feat.get(F_EXT_DPI) or str(wanted).startswith("u"):
+                trouble = None if isinstance(e, NoAnswer) else e
         m.close()
+    if trouble:                                  # it may be this one, so it isn't "not found"
+        raise trouble
     raise HidppError("mouse not found - move it to wake it up")
 
 
@@ -635,7 +635,12 @@ def describe(m):
     out = {"id": f"{m.pid:04x}-{m.idx}", "name": m.name(), "dpi": m.dpi_range(), "rates": m.rates()}
     try:
         if m.f(F_EXT_DPI):                 # no older one has it, so it's known before it can fall asleep
-            out["id"] = m.unit() or out["id"]
+            try:
+                out["id"] = m.unit() or out["id"]
+            except NoAnswer:
+                raise
+            except HidppError:
+                pass                       # told below, if it matters
         i, desc = m.onboard()
         fmt = desc["format"]
         out["id"] = mouse_id(m, fmt)
@@ -644,10 +649,15 @@ def describe(m):
         out["onboard"] = desc
         if not supported(desc):
             out["why"] = f"unsupported profile format {fmt}"
-        elif desc["current"] >= 0x0100:
-            out["why"] = "the mouse is still on its factory (read-only) profile"
-            if _broken_profiles(m, i, desc):
-                out.update(why="a save to this mouse broke off - press Restore original", restorable=True)
+        elif not 0 < desc["current"] < 0x0100:
+            out["why"] = ("the mouse is still on its factory (read-only) profile" if desc["current"]
+                          else "the mouse didn't say which of its profiles is in use")
+            broken = _broken_profiles(m, i, desc)
+            if broken:
+                # A blank one may never have been used. Restore knows, as it has the backups.
+                out["restorable"] = True
+                if any((out["id"], s) in _unfinished or not _blank(_try_read(m, i, s, desc["size"])) for s in broken):
+                    out["why"] = "a save to this mouse broke off - press Restore original"
         else:
             _describe_profile(m, i, desc, out)
     except HidppError as e:
@@ -710,8 +720,15 @@ def _backup(backup_dir, prefix, sector, data):
     if data is not None and not os.path.exists(bk):    # keep the very first original
         with open(bk + ".tmp", "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())                       # not only in Windows' memory
         os.replace(bk + ".tmp", bk)                    # all of it, or none
     return bk
+
+
+def _profile_sectors(desc):
+    """Format 7: where profiles belong, also if the list doesn't name them."""
+    return set(range(desc["profiles"] + 1))
 
 
 def _macro_of(profile, sector):
@@ -791,6 +808,7 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
         cur_chunk += code
     chunks.append(cur_chunk)
     if desc["format"] == 7:
+        reserved |= _profile_sectors(desc)
         return _write_macros7(m, i, desc, old, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix)
     # Pick sectors: this profile's old macro sectors / ours first, then blank ones from the top.
     last = max(desc["sectors"], 2) - 1
@@ -982,7 +1000,7 @@ def save(m, req, backup_dir):
     prefix = _backup_prefix(m, fmt)
     if fmt == 7 and not os.path.exists(os.path.join(backup_dir, f"{prefix}{sector}.bin")):
         # Its macros first: they may be ours from another PC, and be written over.
-        for s in _linked7(old) - set(directory(m, i, desc)):
+        for s in _linked7(old) - set(directory(m, i, desc)) - _profile_sectors(desc):
             if 0 < s < desc["sectors"]:
                 data = _read_for_save(m, i, desc, s)
                 if not _blank(data):
@@ -1067,7 +1085,8 @@ def _plan_restore7(m, i, desc, sector, profile, file):
     another profile has its own macro by now, the original goes to a blank
     sector and is linked there. Nothing is written before all of it is known."""
     size, profiles = desc["size"], set(directory(m, i, desc))
-    taken, unsure = set(profiles) | {0, sector}, False
+    never = profiles | _profile_sectors(desc)
+    taken, unsure = never | {sector}, False
     for p in profiles - {sector}:
         sec = _read_for_save(m, i, desc, p)
         if crc_order(sec):
@@ -1076,7 +1095,7 @@ def _plan_restore7(m, i, desc, sector, profile, file):
             unsure = True
     profile, links = bytearray(profile), _linked7(profile)
     macros = {}
-    for s in sorted(links - profiles - {0}):
+    for s in sorted(links - never):
         kept = file(_macro_of(sector, s))
         if s >= desc["sectors"] or not os.path.exists(kept):
             continue

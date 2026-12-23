@@ -1045,6 +1045,18 @@ describe('a mouse with profile format 7', () => {
     assert.equal((await save(other)).cfg.shiftIndex, 0);
   });
 
+  test('it is said when G HUB is in charge, before and after a save', async (t) => {
+    const notice = /G HUB is controlling the mouse now\. Close it to use these settings\./;
+    const page = await tab(t, (m) => { m.onboard = { mode: 1 }; });
+    assert.doesNotMatch(await text(page, '#periphGrid'), notice);
+    await page.evaluate(() => { app.data.savedMouse = { onboard: { mode: 2 } }; });
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    await save(page);
+    assert.match(await text(page, '#periphGrid'), notice);
+    const other = await tab(t, (m) => { m.onboard = { mode: 2 }; });
+    assert.match(await text(other, '#periphGrid'), notice);
+  });
+
   test('a broken profile can be put back', async (t) => {
     const page = await tab(t, (m) => { delete m.profile; delete m.buttons; m.writable = false; m.restorable = true; m.why = 'the checksum is wrong'; });
     assert.equal(await page.locator('.ld-apply').count(), 0);
