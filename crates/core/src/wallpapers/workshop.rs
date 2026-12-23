@@ -24,7 +24,10 @@ pub const PICTURE_HOSTS: [&str; 2] = [
 
 const LIST: &str = "https://steamcommunity.com/workshop/browse/";
 const ITEM: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
-const ITEMS_ON_A_PAGE: &str = "30";
+const ITEMS_ON_A_PAGE: u64 = 30;
+/// Steam counts items that it doesn't send: up to two were seen on a full page.
+/// So many can be missing without anything being wrong.
+const MAY_BE_MISSING: u64 = 5;
 const MAX_PAGE: u32 = 1000;
 const MAX_SEARCH: usize = 200;
 /// Of an address of a picture.
@@ -99,7 +102,7 @@ impl Query {
             .append_pair("browsesort", sort)
             .append_pair("actualsort", sort)
             .append_pair("p", &page.to_string())
-            .append_pair("numperpage", ITEMS_ON_A_PAGE);
+            .append_pair("numperpage", &ITEMS_ON_A_PAGE.to_string());
         if sort == "trend" {
             parts.append_pair("days", "7");
         }
@@ -214,8 +217,10 @@ pub fn read_list(html: &str, asked: u32) -> Result<Page, Unreadable> {
     if items.is_empty() && !results.is_empty() {
         return Err(Unreadable("no item can be used"));
     }
-    // There is nothing behind the last page, but there is on all others.
-    if items.is_empty() && count > 0 && u64::from(asked) <= pages.max(1) {
+    // Nothing is left for a page behind the last one.
+    let before = ITEMS_ON_A_PAGE * u64::from(asked.saturating_sub(1));
+    let expected = count.saturating_sub(before).min(ITEMS_ON_A_PAGE);
+    if items.is_empty() && expected > MAY_BE_MISSING {
         return Err(Unreadable("the items are missing"));
     }
     Ok(Page {
@@ -819,6 +824,30 @@ mod tests {
         for pages in [json!(0), json!(null)] {
             none["total_pages"] = pages;
             assert_eq!(why(&none, 1), missing);
+        }
+        // Steam counts a few that it doesn't send, so a short page can be empty.
+        for (count, asked, is_missing) in [
+            (1, 1, false),
+            (5, 1, false),
+            (6, 1, true),
+            (5, 0, false), // the same as the first page
+            (6, 0, true),
+            (30, 1, true),
+            (31, 2, false), // one is left for the last page
+            (35, 2, false),
+            (36, 2, true),
+            (36, 3, false),
+            (u64::MAX, u32::MAX, true),
+        ] {
+            none["total_count"] = json!(count);
+            none["total_pages"] = json!(count.div_ceil(30));
+            let read = why(&none, asked);
+            if is_missing {
+                assert_eq!(read, missing, "{count}, page {asked}");
+            } else {
+                let read = read.unwrap();
+                assert_eq!((read.items.len(), read.count), (0, count));
+            }
         }
 
         for (key, value) in [
