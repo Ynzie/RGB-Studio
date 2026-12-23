@@ -1172,9 +1172,10 @@ describe('wallpapers', () => {
   const OWN = 'C:\\Videos\\Holiday & sea.mp4';
   const two = (d) => { d.wallpapers.monitors = [monitor(1, 'DELL U2720Q', true), monitor(2, 'DELL U2720Q')]; };
   // Opens the tab and waits for its list.
-  async function tab(t, change, more = {}) {
+  async function tab(t, change, { waits = true, ...more } = {}) {
     const page = await open(t, { ...more, change: (d) => change && change(d.wallpapers, d) });
     await go(page, 'wallpapers');
+    if (!waits) return page;
     await until(page, () => app.count('wallpapers_get') > 0 && !document.querySelector('#wpNow').hidden);
     return page;
   }
@@ -1943,6 +1944,20 @@ describe('wallpapers', () => {
     const foot = (page) => text(page, '#wbFoot');
     const cards = (page, n) => until(page, (m) => document.querySelectorAll('#wbGrid .wp-card').length === m, n);
     const footIs = (page, start) => until(page, (s) => document.querySelector('#wbFoot').textContent.startsWith(s), start);
+    // Why it can't be played or didn't come, by its card. '' if that says nothing.
+    const whyIs = (page, title, wanted) => until(page, ([name, w]) => {
+      const card = [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.querySelector('.wp-title').textContent === name);
+      return [...card.querySelectorAll('.wp-why')].map((x) => x.textContent).join(' | ') === w;
+    }, [title, wanted]);
+    const NOT_YET = "Steam hasn't downloaded it so far. Click to open it again.", NO_BASE = "The wallpaper this preset is based on isn't installed.";
+    const NO_ENGINE = 'Needs Wallpaper Engine installed through Steam';
+    // The user comes back to the window, and the library is looked through anew.
+    const lookAgain = async (page) => {
+      const before = await count(page, 'wallpapers_scan');
+      await page.evaluate(() => { app.data.wallpapers.age = 60; window.dispatchEvent(new Event('focus')); });
+      await until(page, (n) => app.count('wallpapers_scan') > n, before);
+      await settled(page);
+    };
     const badgeIs = (page, title, wanted) => until(page, ([name, w]) => {
       const card = [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.querySelector('.wp-title').textContent === name);
       return ((card.querySelector('.wp-badge') || {}).textContent || null) === w;
@@ -2292,19 +2307,178 @@ describe('wallpapers', () => {
     test('one that is not waited for any more can be clicked again', async (t) => {
       const page = await browse(t);
       const one = item(page, 'Item 1005').locator('.wp-play');
-      const before = await one.textContent();
       await one.click();
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
-      await page.evaluate(() => app.arrived('5005', false));
+      await page.evaluate(() => app.gaveUp('5005'));
       await badgeIs(page, 'Item 1005', null);
-      assert.equal(await one.textContent(), before); // it doesn't claim to know why
+      await whyIs(page, 'Item 1005', NOT_YET);
+      // That is still so when the user comes back, and under another search.
+      await lookAgain(page);
+      await whyIs(page, 'Item 1005', NOT_YET);
+      await page.click('#wbKind button[data-v="scene"]');
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
+      await page.click('#wbKind button[data-v="all"]');
+      await cards(page, 30);
+      await whyIs(page, 'Item 1005', NOT_YET);
       await one.click();
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await whyIs(page, 'Item 1005', '');
       assert.deepEqual(await opened(page), ['5005', '5005']);
+      // Given up for newer ones: nothing is wrong with it.
+      await page.evaluate(() => app.gaveUp('5005', null));
+      await badgeIs(page, 'Item 1005', null);
+      await whyIs(page, 'Item 1005', '');
       // One that isn't in the list (any more) does no harm.
-      await page.evaluate(() => { app.emit('workshop-arrived', { id: '42', path: null }); app.emit('workshop-arrived', { id: '43', path: 'D:\\43' }); });
+      await page.evaluate(() => {
+        app.emit('workshop-arrived', { id: '42', path: null, why: 'No.', listed: false });
+        app.emit('workshop-arrived', { id: '43', path: null, why: 'No.', listed: true });
+        app.emit('workshop-arrived', { id: '44', path: 'D:\\44', why: null, listed: true });
+      });
       await settled(page);
       assert.equal((await found(page)).length, 30);
+    });
+
+    test('one that comes after it was given up needs no reason any more', async (t) => {
+      const page = await browse(t);
+      for (const [id, title] of [['5005', 'Item 1005'], ['5006', 'Item 1006']]) {
+        await item(page, title).locator('.wp-play').click();
+        await page.evaluate((i) => app.gaveUp(i), id);
+        await whyIs(page, title, NOT_YET);
+      }
+      await page.evaluate(() => { app.download('5005'); app.download('5006', false); });
+      await lookAgain(page);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await whyIs(page, 'Item 1005', '');
+      await whyIs(page, 'Item 1006', NOT_YET); // only half of it is there
+      await badgeIs(page, 'Item 1006', null);
+      // And not when it is taken out of Steam again either.
+      await page.evaluate((id) => { app.data.wallpapers.items = app.data.wallpapers.items.filter((x) => !x.path.endsWith(id)); }, '5005');
+      await lookAgain(page);
+      await badgeIs(page, 'Item 1005', null);
+      await whyIs(page, 'Item 1005', '');
+      // It has come while another list was shown.
+      await page.click('#wbKind button[data-v="scene"]');
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
+      await page.evaluate((why) => app.download('5006', true, why), NO_BASE);
+      await page.click('#wbKind button[data-v="all"]');
+      await cards(page, 30);
+      await whyIs(page, 'Item 1006', NO_BASE);
+    });
+
+    test('one that has arrived but cannot be played says why', async (t) => {
+      const page = await browse(t);
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      await one.click();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await whyIs(page, 'Item 1005', '');
+      await page.evaluate((why) => app.arrived('5005', why), NO_BASE);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      await badgeIs(page, 'Item 1005', null);
+      // My wallpapers has it by now, and says the same.
+      await until(page, (why) => [...document.querySelectorAll('#wpGrid .wp-card')].some((c) => c.querySelector('.wp-title').textContent === 'Item 1005'
+        && c.querySelector('.wp-why').textContent === why), NO_BASE);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      // A click opens it in Steam again, and the app looks again.
+      assert.equal(await one.getAttribute('title'), null);
+      await until(page, () => ![...document.querySelectorAll('#wbGrid .wp-play')].some((b) => b.getAttribute('aria-disabled')));
+      await one.click();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await whyIs(page, 'Item 1005', '');
+      assert.deepEqual(await opened(page), ['5005', '5005']);
+      assert.deepEqual(await picks(page), []);
+      await page.evaluate((why) => app.arrived('5005', why), NO_BASE);
+      await badgeIs(page, 'Item 1005', null);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      // What it is based on comes too.
+      await page.evaluate(() => app.download('5005'));
+      await lookAgain(page);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await whyIs(page, 'Item 1005', '');
+      await one.click();
+      await nowIs(page, ['Item 1005 | Starting\u2026']);
+    });
+
+    test('an answer from before an arrival does not take its reason away', async (t) => {
+      const page = await browse(t);
+      await item(page, 'Item 1005').locator('.wp-play').click();
+      await page.evaluate(() => { app.delay('workshop_browse'); app.delay('wallpapers_get'); });
+      await page.evaluate(() => window.dispatchEvent(new Event('focus'))); // the library of before
+      await page.selectOption('#wbSort', 'topRated');
+      await until(page, () => app.count('workshop_browse') === 2);
+      await page.evaluate((why) => app.arrived('5005', why), NO_BASE);
+      await page.evaluate(() => app.arrive('workshop_browse'));
+      await cards(page, 30);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      await until(page, () => app.late.wallpapers_get.length === 2);
+      await page.evaluate(() => app.late.wallpapers_get[0]()); // the old one first
+      await settled(page);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      await page.evaluate(() => app.arrive('wallpapers_get'));
+      await settled(page);
+      await whyIs(page, 'Item 1005', NO_BASE);
+      await badgeIs(page, 'Item 1005', null);
+    });
+
+    test('one that was there before and cannot be played says why, as long as that is so', async (t) => {
+      const page = await browse(t, (steam, w) => {
+        Object.assign(w.items.find((x) => x.title === 'Forest Rain'), { trouble: 'Needs Wallpaper Engine installed through Steam' });
+      });
+      await badgeIs(page, 'Forest Rain', null);
+      await whyIs(page, 'Forest Rain', NO_ENGINE);
+      await whyIs(page, 'Lost Harbor', ''); // half there: Steam is still at it
+      assert.equal(await item(page, 'Forest Rain').locator('.wp-play').getAttribute('aria-disabled'), null);
+      const has = (trouble) => page.evaluate((why) => { app.data.wallpapers.items.find((x) => x.title === 'Forest Rain').trouble = why; }, trouble);
+      await has(null);
+      await lookAgain(page);
+      await badgeIs(page, 'Forest Rain', 'Play');
+      await whyIs(page, 'Forest Rain', '');
+      await has(NO_ENGINE);
+      await lookAgain(page);
+      await badgeIs(page, 'Forest Rain', null);
+      await whyIs(page, 'Forest Rain', NO_ENGINE);
+      // Not subscribed to any more.
+      await page.evaluate(() => { app.data.wallpapers.items = app.data.wallpapers.items.filter((x) => x.title !== 'Forest Rain'); });
+      await lookAgain(page);
+      await whyIs(page, 'Forest Rain', '');
+      assert.equal(await page.locator('#wbGrid .wp-why').count(), 0);
+    });
+
+    test('a reason is text, and not longer than it may be', async (t) => {
+      const page = await browse(t);
+      const evil = '<img src=x onerror="window.hit=1"><script>window.hit=1</script>' + '\u{1F327}'.repeat(5000);
+      const whys = () => page.locator('#wbGrid .wp-why').allTextContents();
+      const capped = [...evil].slice(0, 299).join('') + '\u2026';
+      for (const how of ['arrived', 'gaveUp']) {
+        await item(page, 'Item 1005').locator('.wp-play').click();
+        await page.evaluate(([h, why]) => app[h]('5005', why), [how, evil]);
+        await until(page, () => document.querySelector('#wbGrid .wp-why'));
+        assert.deepEqual(await whys(), [capped]);
+        await until(page, () => ![...document.querySelectorAll('#wbGrid .wp-play')].some((b) => b.getAttribute('aria-disabled')));
+      }
+      assert.equal(await page.evaluate(() => window.hit), undefined);
+      assert.equal(await page.locator('#wbGrid script, #wbGrid img[src="x"], #wbGrid [onerror]').count(), 0);
+    });
+
+    test('without Wallpaper Engine Browse says so, once that is known', async (t) => {
+      const page = await tab(t, (w) => { w.engine = false; }, { early: () => { document.addEventListener('DOMContentLoaded', () => app.hold('wallpapers_get')); }, waits: false });
+      const NOTE = "Wallpaper Engine wasn't found on this PC. Scenes need it, and Steam may not download Workshop wallpapers without it.";
+      const notes = () => page.locator('#page-wallpapers .setup:visible').allTextContents();
+      await view(page, 'browse');
+      await cards(page, 30);
+      assert.deepEqual(await notes(), []);
+      await page.evaluate(() => app.release('wallpapers_get'));
+      await until(page, () => !document.querySelector('#wbNoEngine').hidden);
+      assert.deepEqual(await notes(), [NOTE]);
+      await view(page, 'mine');
+      assert.deepEqual((await notes()).map((x) => x.slice(0, 28)), ['Scenes need Wallpaper Engine']);
+      await view(page, 'browse');
+      assert.deepEqual(await notes(), [NOTE]);
+      // It is installed, and the user comes back.
+      await page.evaluate(() => { app.data.wallpapers.engine = true; });
+      await lookAgain(page);
+      assert.deepEqual(await notes(), []);
+      await view(page, 'mine');
+      assert.deepEqual(await notes(), []);
     });
 
     test('one whose first wait ends while it is opened again goes on waiting', async (t) => {
@@ -2315,11 +2489,11 @@ describe('wallpapers', () => {
       await page.clock.runFor(1000);
       await page.evaluate(() => app.hold('workshop_open'));
       await one.click();
-      await page.evaluate(() => app.arrived('5005', false)); // the 15 minutes are over
+      await page.evaluate(() => app.gaveUp('5005')); // the 15 minutes are over
       await badgeIs(page, 'Item 1005', null);
       await page.evaluate(() => app.release('workshop_open'));
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
-      await page.evaluate(() => app.arrived('5005', false));
+      await page.evaluate(() => app.gaveUp('5005'));
       await badgeIs(page, 'Item 1005', null);
       // Or it arrives just then: that stays, also under another search.
       await page.clock.runFor(1000);

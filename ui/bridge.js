@@ -180,8 +180,9 @@
       browse: (query) => tell('workshop_browse', { query }),
       // No id: the whole Workshop.
       openInSteam: (id) => tell('workshop_open', { id }),
-      // An item that was opened in Steam is there now, or without a path, isn't
-      // waited for any more.
+      // An item that was opened in Steam isn't waited for any more. `listed`: it is
+      // there, and without a path it can't be played. `why`: for the user, if there
+      // is anything to say.
       onArrived: on('workshop-arrived'),
     },
   };

@@ -706,6 +706,7 @@
     <div class="pb-warn" id="wpNoPlayer" hidden>The wallpaper player is missing, so nothing can be shown. Install RGB Studio again to get it back.</div>
     <div class="pb-warn" id="wpEngineRuns" hidden>Wallpaper Engine is running. Both would draw on the desktop, so quit Wallpaper Engine while you use this page's wallpapers.</div>
     <div class="setup" id="wpNoEngine" hidden>Scenes need Wallpaper Engine, installed through Steam. Your own videos, pictures and web pages work without it.</div>
+    <div class="setup" id="wbNoEngine" hidden>Wallpaper Engine wasn't found on this PC. Scenes need it, and Steam may not download Workshop wallpapers without it.</div>
     <div class="wp-monitors" id="wpMonitors" hidden></div>
     <div class="card wp-now" id="wpNow" hidden>
       <div class="wp-now-rows" id="wpNowRows" tabindex="-1"></div>
@@ -3493,7 +3494,8 @@ function wpShow() {
   if (!wpLibrary) return;
   $('#wpNoPlayer').hidden = wpLibrary.installed;
   $('#wpEngineRuns').hidden = !wpEngineRuns;
-  $('#wpNoEngine').hidden = wpLibrary.engine;
+  $('#wpNoEngine').hidden = wpLibrary.engine || wbBrowsing;
+  $('#wbNoEngine').hidden = wpLibrary.engine || !wbBrowsing;
   const rows = wpRows();
   wpShowMonitors();
   wpShowNow(rows);
@@ -3780,6 +3782,7 @@ const WB_TYPING = 400;             // ms after the last letter
 const WB_CLICKED = 1000;           // ms that a card stays off after Steam was opened
 const WB_AHEAD = 600;              // px below the view, or as many as it is high: with fewer the next page is asked for
 const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them
+const WB_WHY = 300;                // letters of a reason
 const WB_PICTURES = /^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//;
 const WB_REPLACED = 'Something else was searched for since.'; // the app dropped a question for a newer one
 let wbBrowsing = false;            // this view is the chosen one
@@ -3790,10 +3793,11 @@ let wbTyping = null;               // the timer while something is typed
 let wbBusy = false;                // a question is on its way
 let wbStop = null;                 // why no more is asked for by itself: { text, err, buttons }
 let wbPage = 0, wbEmpty = 0;       // the last page that is here, and how many had nothing new since one had
-const wbCards = new Map();         // id -> { item, el, play, pic, since, near, img, trouble }, in Steam's order
+const wbCards = new Map();         // id -> { item, el, play, pic, since, near, img, trouble }, in Steam's order; trouble: why Steam didn't open
 const wbWaiting = new Set();       // ids that were opened in Steam and may arrive
 const wbClicked = new Set();       // ids whose click isn't over yet, so another one doesn't count
-const wbArrived = new Map();       // id -> path, since the last question: its answer may not know yet
+const wbArrived = new Map();       // id -> { path, trouble }, since the last question: its answer may not know yet
+const wbGivenUp = new Map();       // id -> why it didn't come. As long as it hasn't, and isn't opened again
 
 const wbShown = () => wbBrowsing && wpOpen() && !document.hidden;
 const wbTitle = (item) => item.title || 'Workshop item ' + item.id;
@@ -3894,14 +3898,18 @@ function wbAdd(items) {
   for (const item of items) {
     if (wbCards.size >= WB_MOST) break;
     if (wbCards.has(item.id)) continue;
-    const card = wbCard({ ...item, path: item.path || wbArrived.get(item.id) || null });
+    const card = wbCard(item.path ? item : { ...item, ...wbArrived.get(item.id) });
     wbCards.set(item.id, card);
+    wbHere(card.item);
     added.push(card);
   }
   $('#wbFoot').before(...added.map((card) => card.el));
   for (const card of added) wbNear.observe(card.el);
   return added;
 }
+
+// One that is there after all wasn't given up for good.
+function wbHere({ id, path, trouble }) { if (path || trouble) wbGivenUp.delete(id); }
 
 function wbCard(item) {
   const el = wpEl('div', 'wp-card wb-card'), play = wpEl('button', 'wp-play');
@@ -3926,6 +3934,8 @@ async function wbClick(card) {
   const waited = wbWaiting.has(id);
   wbClicked.add(id);
   wbWaiting.add(id);
+  wbArrived.delete(id);
+  wbGivenUp.delete(id);
   card.trouble = null;
   wpSay('');
   wbMark();
@@ -3933,23 +3943,30 @@ async function wbClick(card) {
   setTimeout(() => { wbClicked.delete(id); wbMark(); }, WB_CLICKED);
   if (r.ok) {
     // The wait since the time before may have ended meanwhile. This is a new one.
-    if (!(wbCards.get(id) || card).item.path && !wbArrived.has(id)) wbWaiting.add(id);
+    if (!(wbCards.get(id) || card).item.path && !wbArrived.has(id)) {
+      wbWaiting.add(id);
+      wbGivenUp.delete(id);
+    }
     return wbMark();
   }
   if (!waited) wbWaiting.delete(id); // else the app still waits, since the time before
   (wbCards.get(id) || card).trouble = r.error;
   wbMark();
 }
-// It is there. Or without a path, it didn't come or can't be played.
-window.rgb.wallpapers.onArrived(({ id, path }) => {
+// It is there (`listed`), and without a path it can't be played. Or it didn't come,
+// or is given up for newer ones: there is no reason then.
+window.rgb.wallpapers.onArrived(({ id, path, why, listed }) => {
+  const card = wbCards.get(id);
   wbWaiting.delete(id);
-  if (path) {
-    wbArrived.set(id, path);
-    const card = wbCards.get(id);
-    if (card) card.item.path = path;
+  if (card && (path || why)) card.trouble = null; // from a click before
+  if (listed) {
+    const now = { path, trouble: why };
+    wbArrived.set(id, now);
+    wbGivenUp.delete(id);
+    if (card) Object.assign(card.item, now);
     wpNews.library = ++wpTime; // an answer from before doesn't have it
     if (wpLibrary) wpAsk();
-  }
+  } else if (why) wbGivenUp.set(id, why);
   wbMark();
 });
 // Something was subscribed to, or not any more, without this page. A library that
@@ -3958,20 +3975,24 @@ window.rgb.wallpapers.onArrived(({ id, path }) => {
 // library of before, so that look may have found what the card doesn't know yet.
 // Those the app waits for it tells by itself.
 function wbTakeLibrary(items, read, anew) {
-  const there = new Map(items.filter((x) => x.finished && !x.trouble).map((x) => [wpKey(x.path), x.path]));
+  const there = new Map(items.filter((x) => x.finished).map((x) => [wpKey(x.path), { path: x.trouble ? null : x.path, trouble: x.trouble }]));
   for (const { item, since } of wbCards.values()) {
     if (wbWaiting.has(item.id)) continue;
-    const path = there.get('workshop ' + item.id) || null;
-    if (since <= read) item.path = path; else if (anew) item.path = item.path || path;
+    const now = there.get('workshop ' + item.id);
+    if (since <= read) Object.assign(item, now || { path: null, trouble: null });
+    else if (anew && !item.path) Object.assign(item, now);
+    wbHere(item);
   }
 }
 
 function wbMark(rows = wpLibrary ? wpRows() : []) {
   const stateOf = wpStatesOf(rows);
   for (const card of wbCards.values()) {
-    const { item, el, play } = card, trouble = item.path ? null : card.trouble;
+    const { item, el, play } = card;
     const state = item.path && stateOf(item.path), waits = !item.path && wbWaiting.has(item.id), off = !item.path && wbClicked.has(item.id);
     const [badge, text] = state ? [state, WP_STATES[state]] : waits ? ['waiting', 'Waiting for Steam'] : item.path ? ['there', 'Play'] : [];
+    // Clicked again, it may be another one by the time Steam is done.
+    const trouble = item.path ? null : card.trouble || wbGivenUp.get(item.id) || (waits ? null : item.trouble);
     const made = JSON.stringify([badge, text, trouble, off]);
     if (card.made === made) continue;
     card.made = made;
@@ -3982,8 +4003,12 @@ function wbMark(rows = wpLibrary ? wpRows() : []) {
     if (waits) play.title = 'Click to open it in Steam again.'; else play.removeAttribute('title');
     const why = el.querySelector('.wp-why');
     if (why) why.remove();
-    if (trouble) play.lastChild.append(wpEl('span', 'wp-why', trouble));
+    if (trouble) play.lastChild.append(wpEl('span', 'wp-why', wbShort(trouble)));
   }
+}
+function wbShort(why) {
+  const all = [...why];
+  return all.length > WB_WHY ? all.slice(0, WB_WHY - 1).join('') + '\u2026' : why;
 }
 
 // The pictures are large, many of them moving. Only cards near the view have
@@ -4027,6 +4052,7 @@ wpSeg('#wpView', 'mine', (v) => {
   $('#wpMine').hidden = wbBrowsing;
   $('#wpBrowse').hidden = $('#wbHow').hidden = !wbBrowsing;
   wpSay('');
+  wpShow();
   wpVisit();
   wbVisit();
 });

@@ -375,7 +375,10 @@ function fakeTauri(d) {
 
   // ---- Steam's Workshop, as app/src/workshop.rs does it ----
   const { steam } = d;
-  const playable = (id) => { const item = w.items.find((x) => idOf(x.path) === id && x.finished && !x.trouble); return item ? item.path : null; };
+  const finished = (id) => {
+    const item = w.items.find((x) => idOf(x.path) === id && x.finished);
+    return { path: item && !item.trouble ? item.path : null, trouble: item ? item.trouble : null };
+  };
   Object.assign(answers, {
     workshop_browse: ({ query: q }) => {
       if (steam.next.length) return steam.next.shift();
@@ -384,20 +387,25 @@ function fakeTauri(d) {
       if (q.sort === 'newest') all.reverse();
       const items = all.slice((q.page - 1) * steam.aPage, q.page * steam.aPage).slice(0, steam.sends[q.page]);
       return { ok: true, page: q.page, pages: Math.ceil(all.length / steam.aPage), count: all.length,
-        items: items.map(({ adult, ...x }) => ({ ...x, path: playable(x.id) })) };
+        items: items.map(({ adult, ...x }) => ({ ...x, ...finished(x.id) })) };
     },
     workshop_open: () => (steam.noSteam ? no(steam.noSteam) : fine),
   });
   // Steam has downloaded one, or the part of it that makes it look like all.
-  app.download = (id, finished = true) => {
+  app.download = (id, finished = true, trouble = null) => {
     const { title, kind } = steam.items.find((x) => x.id === id);
     const path = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\' + id;
-    const item = { path, title, kind, preview: null, workshop: true, finished, trouble: null };
+    const item = { path, title, kind, preview: null, workshop: true, finished, trouble };
     w.items = [...w.items.filter((x) => x.path !== path), item];
     return path;
   };
-  // What was opened in Steam is there, or isn't waited for any more.
-  app.arrived = (id, there = true) => app.emit('workshop-arrived', { id, path: there ? app.download(id) : null });
+  // What was opened in Steam is there, but maybe it can't be played.
+  app.arrived = (id, why = null) => {
+    const path = app.download(id, true, why);
+    app.emit('workshop-arrived', { id, path: why ? null : path, why, listed: true });
+  };
+  // It isn't waited for any more.
+  app.gaveUp = (id, why = "Steam hasn't downloaded it so far. Click to open it again.") => app.emit('workshop-arrived', { id, path: null, why, listed: false });
 
   // What Tauri itself refuses: unknown or forbidden commands, and arguments
   // that are missing or of the wrong type.

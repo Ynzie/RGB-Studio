@@ -361,21 +361,26 @@ impl Wallpapers {
 
     // ---------- items of the Workshop ----------
 
-    /// Those of these items that can be played, by their numbers, with the paths
-    /// that the page knows them by. Goes by the library as it was last read, but an
-    /// item that Steam is still changing isn't among them.
-    pub async fn playable(&self, ids: Vec<String>) -> HashMap<String, String> {
+    /// Those of these items that are there, by their numbers: with the path that
+    /// the page knows it by, or with why it can't be played. Goes by the library as
+    /// it was last read, but an item that Steam is still changing isn't among them.
+    pub async fn there(&self, ids: Vec<String>) -> HashMap<String, Result<String, String>> {
         let Ok(library) = self.library(false).await else {
             return HashMap::new();
         };
         let found = blocking(move || {
             let mut finished = Finished::default();
-            let items = library.items.iter();
-            let items = items.filter(|item| item.workshop && item.trouble.is_none());
+            let items = library.items.iter().filter(|item| item.workshop);
+            // What was wrong with one before Steam has finished it says nothing.
+            let items = items.filter(|item| item.finished || item.trouble.is_none());
             let items = items.filter_map(|item| {
                 let id = item.path.file_name()?.to_str()?;
                 let wanted = ids.iter().any(|wanted| wanted == id);
-                (wanted && finished.has(&item.path)).then(|| (id.to_string(), text_of(&item.path)))
+                let plays = match &item.trouble {
+                    None => Ok(text_of(&item.path)),
+                    Some(trouble) => Err(trouble.clone()),
+                };
+                (wanted && finished.has(&item.path)).then(|| (id.to_string(), plays))
             });
             items.collect()
         });

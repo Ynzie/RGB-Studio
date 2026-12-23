@@ -40,6 +40,9 @@ const NOT_FOR_ALL: &str =
 const REPLACED: &str = "Something else was searched for since.";
 const NO_ITEM: &str = "This isn't the number of a Workshop item.";
 const NOT_OPENED: &str = "Windows took too long to open Steam.";
+const NOT_YET: &str = "Steam hasn't downloaded it so far. Click to open it again.";
+/// Steam has it, but the library has something else, or couldn't be read.
+const ELSEWHERE: &str = "Steam has downloaded it. Look for it in My wallpapers, with Rescan.";
 
 /// Sends the requests. It must not follow redirects by itself: every address is
 /// checked here first.
@@ -156,8 +159,9 @@ impl Workshop {
             }
         };
         let ids = page.items.iter().map(|item| item.id.clone()).collect();
-        let there = self.0.wallpapers.playable(ids).await;
+        let there = self.0.wallpapers.there(ids).await;
         let item = |item: &Found| {
+            let there = there.get(&item.id).map(Result::as_ref);
             json!({
                 "id": item.id,
                 "title": item.title,
@@ -165,7 +169,8 @@ impl Workshop {
                 "kind": item.kind.map(kind_for_page),
                 "subscribers": item.subscribers,
                 "size": item.size,
-                "path": there.get(&item.id),
+                "path": there.and_then(Result::ok),
+                "trouble": there.and_then(Result::err),
             })
         };
         json!({
@@ -274,7 +279,7 @@ impl Workshop {
         waiting.retain(|one| one.id != id); // from now on again
         if waiting.len() >= MAX_WAITING {
             let oldest = waiting.remove(0);
-            self.arrived(&oldest.id, None);
+            self.ended(&oldest.id, None, None);
         }
         waiting.push(Waiting {
             id,
@@ -291,21 +296,22 @@ impl Workshop {
         loop {
             sleep(LOOK_EVERY).await;
             let ids = lock(&self.0.waiting).iter().map(|w| w.id.clone()).collect();
-            let there = self.0.wallpapers.downloaded(ids).await;
-            let paths = if there.is_empty() {
+            let here = self.0.wallpapers.downloaded(ids).await;
+            let there = if here.is_empty() {
                 Default::default()
             } else {
                 if let Err(e) = self.0.wallpapers.read_again().await {
                     self.log(format!("no new list of wallpapers: {e}")).await;
                 }
-                self.0.wallpapers.playable(there.clone()).await
+                self.0.wallpapers.there(here.clone()).await
             };
             let mut waiting = lock(&self.0.waiting);
             waiting.retain(|one| {
-                let here = there.contains(&one.id);
+                let here = here.contains(&one.id);
                 let waits = !here && Instant::now() < one.until;
                 if !waits {
-                    self.arrived(&one.id, paths.get(&one.id));
+                    let otherwise = if here { ELSEWHERE } else { NOT_YET };
+                    self.ended(&one.id, there.get(&one.id), Some(otherwise));
                 }
                 waits
             });
@@ -315,9 +321,15 @@ impl Workshop {
         }
     }
 
-    /// Without a path it didn't, or it can't be played.
-    fn arrived(&self, id: &str, path: Option<&String>) {
-        let what = json!({"id": id, "path": path});
+    /// Nobody waits for this one any more. `listed`: the library has it, so `why`
+    /// is what that says of it. Else it is `otherwise`, if there is anything to say.
+    fn ended(&self, id: &str, there: Option<&Result<String, String>>, otherwise: Option<&str>) {
+        let (path, why) = match there {
+            Some(Ok(path)) => (Some(path), None),
+            Some(Err(trouble)) => (None, Some(trouble.as_str())),
+            None => (None, otherwise),
+        };
+        let what = json!({"id": id, "path": path, "why": why, "listed": there.is_some()});
         self.0.shared.emit("workshop-arrived", what);
     }
 }
@@ -478,6 +490,9 @@ mod tests {
     use tokio::sync::broadcast;
 
     const RAIN: &str = r#"{"title": "Rain", "type": "video", "file": "rain.mp4"}"#;
+    const SCENE: &str = r#"{"title": "Sea", "type": "scene", "file": "scene.json"}"#;
+    const PROGRAM: &str = "This one is a program. RGB Studio doesn't run those.";
+    const NO_ENGINE: &str = "Needs Wallpaper Engine installed through Steam";
     const BROWSE: &str = "https://steamcommunity.com/workshop/browse/";
 
     /// What the made-up Steam does when it is asked.
@@ -716,15 +731,23 @@ mod tests {
         }
 
         /// How it ended for those that were waited for.
-        fn arrived(&mut self) -> Vec<(String, Option<String>)> {
+        fn arrived(&mut self) -> Vec<Value> {
             let events = std::iter::from_fn(|| self.events.try_recv().ok());
             let ours = events.filter(|event| event.name == "workshop-arrived");
-            let one = |event: UiEvent| {
-                let text = |key: &str| event.payload[key].as_str().map(String::from);
-                (text("id").unwrap(), text("path"))
-            };
-            ours.map(one).collect()
+            ours.map(|event| event.payload).collect()
         }
+    }
+
+    fn plays(id: &str, path: &str) -> Value {
+        json!({"id": id, "path": path, "why": null, "listed": true})
+    }
+
+    fn cant_play(id: &str, why: &str) -> Value {
+        json!({"id": id, "path": null, "why": why, "listed": true})
+    }
+
+    fn never_came(id: &str) -> Value {
+        json!({"id": id, "path": null, "why": NOT_YET, "listed": false})
     }
 
     fn titles(answer: &Value) -> Result<Vec<String>, (String, bool)> {
@@ -773,16 +796,19 @@ mod tests {
         let picture = "https://images.steamusercontent.com/ugc/1/A/";
         let card = |id: &str, title: &str, path: Option<&Path>| {
             json!({"id": id, "title": title, "picture": picture, "kind": "video",
-                "subscribers": 7, "size": 5, "path": path})
+                "subscribers": 7, "size": 5, "path": path, "trouble": null})
         };
         let mut plain = card("14", "<b>Snow</b>", None);
         plain["kind"] = json!(null);
         plain["picture"] = json!(null);
+        // It is there, so it says why it can't be played. The half one has nothing
+        // to say yet.
+        let mut odd = card("13", "Odd", None);
+        odd["trouble"] = json!(PROGRAM);
         assert_eq!(
             answer,
             json!({"ok": true, "page": 3, "pages": 9, "count": 250, "items": [
-                card("11", "Rain", Some(&there)), card("12", "Half", None),
-                card("13", "Odd", None), plain]})
+                card("11", "Rain", Some(&there)), card("12", "Half", None), odd, plain]})
         );
         let asked = lock(&rig.steam.asked)[0].1.to_string();
         assert!(asked.starts_with(BROWSE), "{asked}");
@@ -1083,7 +1109,7 @@ mod tests {
         assert_eq!(answer, failed);
         seconds(16 * 60).await;
         // Nobody waits for what wasn't opened.
-        assert_eq!(rig.arrived(), [("1234567".to_string(), None)]);
+        assert_eq!(rig.arrived(), [never_came("1234567")]);
         assert_eq!(rig.questions(), 0);
     }
 
@@ -1104,7 +1130,7 @@ mod tests {
         std::fs::remove_file(rig.dir.0.join(part)).unwrap();
         seconds(4).await;
         let path = folder.to_str().unwrap().to_string();
-        assert_eq!(rig.arrived(), [("11".to_string(), Some(path.clone()))]);
+        assert_eq!(rig.arrived(), [plays("11", &path)]);
         // The library is up to date by then, and a kept answer too.
         assert_eq!(rig.search("", 1).await["items"][0]["path"], json!(path));
         assert_eq!(rig.questions(), 1);
@@ -1137,7 +1163,7 @@ mod tests {
         std::fs::write(workshop.join("appworkshop_431960.acf"), manifest).unwrap();
         seconds(4).await;
         let path = folder.to_str().unwrap().to_string();
-        assert_eq!(rig.arrived(), [("11".to_string(), Some(path.clone()))]);
+        assert_eq!(rig.arrived(), [plays("11", &path)]);
         assert_eq!(rig.search("", 1).await["items"][0]["path"], json!(path));
         // My wallpapers has the same copy, so that is what a click plays.
         let library = rig.all.0.wallpapers.get().await;
@@ -1146,13 +1172,67 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn what_cant_be_played_arrives_without_a_path() {
+    async fn what_cant_be_played_arrives_with_the_reason() {
         let mut rig = Rig::new();
         rig.item("11", r#"{"type": "application", "file": "x.exe"}"#);
         rig.finished(&["11"]);
         rig.open("11").await;
         seconds(4).await;
-        assert_eq!(rig.arrived(), [("11".to_string(), None)]);
+        assert_eq!(rig.arrived(), [cant_play("11", PROGRAM)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reason_goes_once_it_can_be_played() {
+        let mut rig = Rig::new();
+        let trouble = |answer: &Value| {
+            let item = &answer["items"][0];
+            (item["path"].is_null(), item["trouble"].clone())
+        };
+        let list = page_with(&json!([item("11", "Sea")]));
+        rig.next([Does::Says(list)]);
+        let folder = rig.item("11", SCENE);
+        rig.put("content/431960/11/scene.json", "{}");
+        // As long as Steam is at it, there is nothing to say.
+        assert_eq!(trouble(&rig.search("", 1).await), (true, json!(null)));
+        rig.finished(&["11"]);
+        // Nobody has looked since then. What was wrong before may be over.
+        assert_eq!(trouble(&rig.search("", 1).await), (true, json!(null)));
+        rig.open("11").await;
+        seconds(4).await;
+        assert_eq!(rig.arrived(), [cant_play("11", NO_ENGINE)]);
+        let answer = rig.search("", 1).await;
+        assert_eq!(trouble(&answer), (true, json!(NO_ENGINE)));
+
+        let assets = "Steam/steamapps/common/wallpaper_engine/assets/x";
+        std::fs::write(rig.dir.file(assets), "").unwrap();
+        rig.open("11").await;
+        seconds(4).await;
+        let path = folder.to_str().unwrap();
+        assert_eq!(rig.arrived(), [plays("11", path)]);
+        assert_eq!(trouble(&rig.search("", 1).await), (false, json!(null)));
+        assert_eq!(rig.questions(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_the_library_has_from_elsewhere_says_where_it_is() {
+        let mut rig = Rig::new();
+        // Steam has finished this one, but it can't be played. An old copy that
+        // Steam knows nothing of can, so that one is in My wallpapers.
+        rig.item("11", SCENE);
+        rig.finished(&["11"]);
+        let other = rig.dir.0.join("Other");
+        let list = rig.dir.file("Steam/steamapps/libraryfolders.vdf");
+        let path = other.to_str().unwrap().replace('\\', "\\\\");
+        let list_text = format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{path}\" }} }}");
+        std::fs::write(list, list_text).unwrap();
+        let old = "Other/steamapps/workshop/content/431960/11";
+        for (file, text) in [("project.json", RAIN), ("rain.mp4", "x")] {
+            std::fs::write(rig.dir.file(&format!("{old}/{file}")), text).unwrap();
+        }
+        rig.open("11").await;
+        seconds(4).await;
+        let elsewhere = json!({"id": "11", "path": null, "why": ELSEWHERE, "listed": false});
+        assert_eq!(rig.arrived(), [elsewhere]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1165,17 +1245,14 @@ mod tests {
         seconds(14 * 60).await;
         assert!(rig.arrived().is_empty());
         seconds(64).await;
-        assert_eq!(
-            rig.arrived(),
-            [("11".to_string(), None), ("12".to_string(), None)]
-        );
+        assert_eq!(rig.arrived(), [never_came("11"), never_came("12")]);
         assert!(lock(&rig.all.0.waiting).is_empty());
 
         rig.open("11").await;
         rig.item("11", RAIN);
         rig.finished(&["11"]);
         seconds(4).await;
-        assert!(rig.arrived()[0].1.is_some());
+        assert!(rig.arrived()[0]["path"].is_string());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1184,11 +1261,13 @@ mod tests {
         for id in 101..=122 {
             assert_eq!(rig.open(&id.to_string()).await, ok());
         }
-        // The oldest are given up at once, and their cards hear about it.
-        let given_up = [("101".to_string(), None), ("102".to_string(), None)];
-        assert_eq!(rig.arrived(), given_up);
+        // The oldest are given up at once, and their cards hear about it. That says
+        // nothing about Steam, so there is no reason.
+        let given_up = |id: &str| json!({"id": id, "path": null, "why": null, "listed": false});
+        assert_eq!(rig.arrived(), [given_up("101"), given_up("102")]);
         seconds(16 * 60).await;
-        assert_eq!(rig.arrived().len(), 20);
+        let ids = (103..=122).map(|id| never_came(&id.to_string()));
+        assert_eq!(rig.arrived(), ids.collect::<Vec<_>>());
     }
 
     // ---------- the real Steam ----------
