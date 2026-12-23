@@ -27,6 +27,7 @@ class DriverTest(unittest.TestCase):
             patch = mock.patch.object(logi, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        logi._unfinished.clear()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.backups = folder.name
@@ -164,6 +165,255 @@ class Reading(DriverTest):
         self.assertFalse(answer["ok"])
 
 
+class Saving(DriverTest):
+    """`self.sim` is the simulated mouse."""
+
+    def setUp(self):
+        super().setUp()
+        self.sim = new_mouse()
+        self.plug(cable(self.sim))
+        self.id = self.mouse()["id"]
+
+    def save(self, **what):
+        answer, = self.ask({"cmd": "save", "id": self.id, "backupDir": self.backups, **what})
+        return answer
+
+    def restore(self):
+        answer, = self.ask({"cmd": "restore", "id": self.id, "backupDir": self.backups})
+        return answer
+
+    def changed(self, before=None):
+        """The bytes that differ from what was on it: {position: value}, without
+        the checksum, which has to be right."""
+        now, before = self.sim.sectors[1], before or signed(profile7())
+        self.assertEqual(now, signed(now[:-2]))
+        return {k: now[k] for k in range(253) if now[k] != before[k]}
+
+    def speeds(self):
+        return [{"x": v, "y": v, "lift": 2} for v in (800, 1200, 1600, 2400, 3200)]
+
+    def buttons(self, **changes):
+        out = [{"kind": "mouse", "btn": k + 1} for k in range(5)]
+        for k, b in changes.items():
+            out[int(k[1:])] = b
+        return out
+
+    def test_each_setting_changes_its_own_bytes_only(self):
+        def speed(k, **change):
+            all_ = self.speeds()
+            all_[k].update(change)
+            return {"speeds": all_}
+        for what, bytes_ in (
+                ({"wirelessHz": 4000}, {0: 5}),
+                ({"cableHz": 125}, {1: 0}),
+                ({"defaultIndex": 4}, {2: 4}),
+                ({"shiftIndex": 1}, {3: 1}),
+                (speed(0, x=1000, y=1000), {4: 0xE8, 6: 0xE8}),
+                (speed(4, y=44000), {26: 0xE0, 27: 0xAB}),
+                ({"buttons": self.buttons(b4={"kind": "key", "mod": 1, "key": 6})}, {65: 2, 66: 1, 67: 6}),
+                ({"buttons": self.buttons(b3={"kind": "disabled"})}, {60: 255, 61: 255, 62: 255, 63: 255})):
+            with self.subTest(what):
+                self.sim.sectors[1] = signed(profile7())
+                others = {k: v for k, v in self.sim.sectors.items() if k != 1}
+                answer = self.save(**what)
+                self.assertTrue(answer["ok"], answer)
+                self.assertTrue(answer["changed"])
+                self.assertEqual(self.changed(), bytes_)
+                self.assertEqual({k: v for k, v in self.sim.sectors.items() if k != 1}, others)
+
+    def test_saving_what_is_there_writes_nothing(self):
+        answer = self.save(speeds=self.speeds(), defaultIndex=2, wirelessHz=8000, cableHz=1000, buttons=self.buttons())
+        self.assertIs(answer["changed"], False)
+        self.assertEqual(self.sim.writes, [])
+
+    def test_the_mouse_takes_up_what_was_saved(self):
+        self.save(cableHz=500)
+        self.assertEqual([p[:2] for f, fn, p in self.sim.log if (f, fn) == (ONBOARD, 3)], [b"\0\1"])
+
+    def test_values_are_rounded_to_what_the_mouse_can_take(self):
+        for asked, stored in ((100, 100), (203, 204), (1234, 1230), (5030, 5050), (20070, 20125), (43950, 44000), (44000, 44000)):
+            with self.subTest(asked):
+                answer = self.save(speeds=[{"x": asked, "y": asked}], defaultIndex=0)
+                self.assertEqual(answer["mouse"]["profile"]["dpis"], [stored])
+
+    def test_a_value_that_is_there_stays_even_if_it_is_odd(self):
+        data = profile7()
+        data[4:8] = bytes.fromhex("d304d304")          # 1235, not a step of 10
+        self.sim.sectors[1] = signed(data)
+        speeds = self.speeds()
+        speeds[0].update(x=1235, y=1235)
+        self.assertIs(self.save(speeds=speeds)["changed"], False)
+
+    def test_fewer_speeds(self):
+        two = [{"x": 800, "y": 1600, "lift": 2}, {"x": 3200, "y": 3200, "lift": 2}]
+        answer = self.save(speeds=two, defaultIndex=1)
+        self.assertEqual(answer["mouse"]["profile"]["speeds"], two)
+        self.assertEqual(self.sim.sectors[1][14:29].hex(), "0000000002" * 3)
+        self.assertTrue(answer["mouse"]["writable"])
+        self.assertTrue(self.save(speeds=self.speeds(), defaultIndex=2)["ok"])
+        self.assertEqual(self.changed(), {})
+
+    def test_the_shift_speed_moves_off_a_removed_one(self):
+        self.save(shiftIndex=4)
+        self.save(speeds=self.speeds()[:2], defaultIndex=1)
+        self.assertEqual(self.sim.sectors[1][2:4], b"\1\1")
+
+    def test_what_can_not_be_is_refused_before_anything_is_written(self):
+        lifted = self.speeds()
+        lifted[0]["lift"] = 1
+        for what in ({"speeds": []}, {"speeds": self.speeds() * 2}, {"speeds": [{"x": 99, "y": 99}]},
+                     {"speeds": [{"x": 800, "y": 44100}]}, {"speeds": lifted}, {"defaultIndex": 5}, {"shiftIndex": 5},
+                     {"speeds": self.speeds()[:2]}, {"cableHz": 2000}, {"wirelessHz": 16000},
+                     {"buttons": self.buttons(b0={"kind": "disabled"})}):
+            with self.subTest(what):
+                self.assertFalse(self.save(**what)["ok"])
+                self.assertEqual(self.sim.writes, [])
+
+    def test_a_lift_off_value_is_written_once_it_has_a_name(self):
+        speeds = self.speeds()
+        speeds[1]["lift"] = 1
+        with mock.patch.object(logi, "LIFT_NAMES", [[1, "Low"], [2, "Medium"]]):
+            self.assertEqual(self.mouse()["liftNames"], [[1, "Low"], [2, "Medium"]])
+            self.assertTrue(self.save(speeds=speeds)["ok"])
+        self.assertEqual(self.changed(), {13: 1})
+
+    def test_what_is_not_known_is_never_written(self):
+        for at in (1, 0):
+            self.sim.desc = self.sim.desc[:at] + bytes([6]) + self.sim.desc[at + 1:]
+            self.assertFalse(self.save(cableHz=500)["ok"])
+        self.sim.desc = new_mouse().desc
+        self.sim.current = 0x0101
+        self.assertFalse(self.save(cableHz=500)["ok"])
+        self.sim.current = 1
+        self.sim.sectors[1] = signed(profile7())[:-1] + b"\0"
+        self.assertFalse(self.save(cableHz=500)["ok"])
+        self.assertEqual(self.sim.writes, [])
+
+    def test_a_binding_keeps_what_we_do_not_know_of(self):
+        data = profile7()
+        data[64:68] = bytes.fromhex("900d0203")
+        self.sim.sectors[1] = before = signed(data)
+        self.save(buttons=self.buttons(b3={"kind": "media", "usage": 0xE9}, b4={"kind": "special", "code": 13}))
+        self.assertEqual(self.changed(before), {61: 3, 63: 0xE9})
+
+    # ---- macros ----
+
+    STEPS = [{"t": "key", "code": 0xE1, "down": True}, {"t": "key", "code": 4, "down": True}, {"t": "delay", "ms": 300},
+             {"t": "key", "code": 4, "down": False}, {"t": "key", "code": 0xE1, "down": False}]
+    MACRO = {"kind": "macro", "steps": STEPS}
+
+    def test_a_macro(self):
+        answer = self.save(buttons=self.buttons(b3=self.MACRO))
+        self.assertEqual(self.changed(), {60: 0, 61: 15, 63: 0})
+        self.assertEqual(self.sim.sectors[15][:17].hex(), "430200" "430004" "40012c" "440004" "440200" "ffff")
+        b = answer["mouse"]["buttons"][3]
+        self.assertEqual((b["kind"], b["steps"]), ("macro", self.STEPS))
+
+    def test_a_macro_never_goes_where_another_one_is(self):
+        # Another profile's, one in what may be the second row, one of G HUB.
+        foreign = signed(b"\x43\x00\x04\xff" + bytes(249))
+        other = profile7("03030000")
+        other[64:68] = b"\0\x0f\0\0"
+        self.sim.sectors[2] = signed(other)
+        mine = profile7()
+        mine[172:176] = b"\0\x0e\0\0"
+        self.sim.sectors[1] = signed(mine)
+        self.sim.sectors[13] = foreign
+        self.assertTrue(self.save(buttons=self.buttons(b3=self.MACRO))["ok"])
+        self.assertEqual(self.sim.sectors[1][60:64], b"\0\x0c\0\0")
+        self.assertEqual(set(self.sim.writes), {12, 1})
+        self.assertEqual(self.sim.sectors[13], foreign)
+
+    def test_no_answer_does_not_count_as_free(self):
+        self.sim.sectors[15] = signed(b"\x43\x00\x04\xff" + bytes(249))
+        def drop(sim, feature, fn, p):
+            if (feature, fn) == (ONBOARD, 5) and p[1] == 15 and not sim.asleep_until:
+                sim.asleep_until = self.clock.now + 3
+        self.sim.on_call = drop
+        self.assertFalse(self.save(buttons=self.buttons(b3=self.MACRO))["ok"])
+        self.assertEqual(self.sim.writes, [])
+
+    # ---- the backup ----
+
+    def test_a_backup_by_cable_is_restored_by_the_receiver(self):
+        first = self.save(cableHz=500)
+        self.assertRegex(os.path.basename(first["backup"]), r"^logi-u[0-9a-f]{12}-sector1\.bin$")
+        self.plug(receiver(self.sim))
+        self.save(wirelessHz=1000, buttons=self.buttons(b3=self.MACRO))
+        self.assertEqual(os.listdir(self.backups), [os.path.basename(first["backup"])])
+        self.assertTrue(self.restore()["restored"])
+        self.assertEqual(self.changed(), {})
+
+    def test_another_mouse_s_backup_is_never_taken(self):
+        self.plug(receiver(self.sim))
+        for name in ("logi-c54d-sector1.bin", "logi-c09f-sector1.bin"):
+            with open(os.path.join(self.backups, name), "wb") as f:
+                f.write(old_mouse().sectors[1])
+        self.assertEqual(self.restore(), {"ok": False, "error": "no backup for this mouse yet (nothing was changed)"})
+        self.assertEqual(self.sim.writes, [])
+
+    # ---- when it goes wrong ----
+
+    def test_a_failed_write_is_tried_again(self):
+        failures = [1]
+        self.sim.on_store = lambda _s, data: data[:40] + b"\0" + data[41:] if failures and failures.pop() else data
+        self.assertTrue(self.save(cableHz=500)["ok"])
+        self.assertEqual(self.changed(), {1: 2})
+        self.assertEqual(self.sim.writes, [1, 1])
+
+    def test_a_write_that_keeps_failing_is_told_and_can_be_made_up_for(self):
+        self.sim.on_store = lambda _s, data: data[:40] + b"\0" + data[41:]
+        answer = self.save(cableHz=500)
+        self.assertIn("didn't store it correctly", answer["error"])
+        self.assertTrue(self.mouse()["restorable"])
+        self.sim.on_store = None
+        self.assertTrue(self.save(cableHz=500)["ok"])
+        self.assertEqual(self.changed(), {1: 2})
+
+    def test_asleep_for_a_moment_in_the_middle_of_a_save(self):
+        for plugged in (cable, receiver):
+            with self.subTest(plugged.__name__):
+                self.sim = new_mouse()
+                self.plug(plugged(self.sim))
+                def drop(sim, feature, fn, _p):
+                    if (feature, fn) == (ONBOARD, 7) and sim.asleep_until == 0 and len(sim.writing[1]) >= 64:
+                        sim.asleep_until = self.clock.now + 3
+                self.sim.on_call = drop
+                self.assertTrue(self.save(cableHz=500)["ok"])
+                self.assertEqual(self.changed(), {1: 2})
+
+    def fall_asleep(self):
+        def drop(sim, feature, fn, _p):
+            if (feature, fn) == (ONBOARD, 7) and len(sim.writing[1]) >= 64:
+                sim.asleep_until = None
+        self.sim.on_call = drop
+        answer = self.save(cableHz=500)
+        self.assertEqual(answer["error"], "the mouse stopped answering while saving - move it and press Save again")
+        self.sim.on_call, self.sim.asleep_until = None, 0
+        self.assertEqual(self.sim.sectors[1], blank())
+
+    def test_asleep_for_long_then_saved_again(self):
+        self.fall_asleep()
+        self.plug(receiver(self.sim))
+        self.assertTrue(self.save(cableHz=250)["ok"])
+        self.assertEqual(self.changed(), {1: 1})
+
+    def test_asleep_for_long_then_restored_after_a_restart(self):
+        self.fall_asleep()
+        logi._unfinished.clear()
+        self.assertTrue(self.mouse()["restorable"])
+        self.assertFalse(self.save(cableHz=250)["ok"])
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual(self.changed(), {})
+
+    def test_pulling_the_cable_in_the_middle_is_told(self):
+        def pull(_sim, feature, fn, _p):
+            if (feature, fn) == (ONBOARD, 7):
+                self.hid.plugged.clear()
+        self.sim.on_call = pull
+        self.assertIn("stopped answering", self.save(cableHz=500)["error"])
+
+
 class OlderMice(DriverTest):
     def test_an_older_mouse_reads_as_before(self):
         self.plug(receiver(old_mouse(), 2))
@@ -185,6 +435,24 @@ class OlderMice(DriverTest):
             self.assertEqual(answer, {"ok": True, "dpi": 900})
         answer, = self.ask({"cmd": "liveDpi", "id": "c08c-255", "dpi": 900})
         self.assertEqual(answer, {"ok": False, "error": "mouse not found - move it to wake it up"})
+
+    def test_a_save_and_its_backup_are_as_before(self):
+        mouse = old_mouse()
+        original = mouse.sectors[1]
+        self.plug(receiver(mouse, 2))
+        buttons = [{"kind": "mouse", "btn": k + 1} for k in range(5)] + [{"kind": "macro", "steps": [
+            {"t": "key", "code": 4, "down": True}, {"t": "key", "code": 4, "down": False}]}]
+        answer, = self.ask({"cmd": "save", "id": "c54d-2", "backupDir": self.backups, "dpis": [500, 26000 // 2],
+                            "defaultIndex": 1, "shiftIndex": 0, "rateHz": 500, "buttons": buttons})
+        self.assertTrue(answer["ok"], answer)
+        want = bytearray(original[:-2])
+        want[:13] = bytes.fromhex("020100" "f401" "c832" "000000000000")
+        want[52:56] = b"\0\x0f\0\0"
+        self.assertEqual(mouse.sectors[1].hex(), signed(want).hex())
+        self.assertEqual(os.listdir(self.backups), ["logi-c54d-sector1.bin"])
+        answer, = self.ask({"cmd": "restore", "id": "c54d-2", "backupDir": self.backups})
+        self.assertTrue(answer["ok"])
+        self.assertEqual(mouse.sectors[1], original)
 
 
 class Probe(DriverTest):
