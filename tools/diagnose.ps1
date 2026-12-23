@@ -93,9 +93,35 @@ foreach ($k in @('HKLM:', 'HKCU:')) {
     $folders += Get-ItemProperty "$k\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -like 'RGB Studio*' } | ForEach-Object { (Split-Path -Parent $_.UninstallString.Trim('"')) + '\resources' }
 }
+# The player doesn't say its version, so it goes by the one that is downloaded.
+$pin = Get-Content (Join-Path $PSScriptRoot 'update-wallpaper-player.ps1') -Raw
+$wanted = [regex]::Match($pin, "(?m)^\`$version = '([^']+)'").Groups[1].Value
+$program = [regex]::Match($pin, "(?m)^\`$program = '([^']+)'").Groups[1].Value
 foreach ($folder in $folders) {
     $f = Join-Path $folder 'bin\frame-rust\frame-tools.exe'
-    if (Test-Path -LiteralPath $f) { W ('player: ' + $f + '  ' + (Get-Item -LiteralPath $f).Length + ' bytes') } else { W ('NO player: ' + $f) }
+    if (Test-Path -LiteralPath $f) {
+        $have = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash
+        W ('player: ' + $f + '  ' + $(if ($have -eq $program) { "version $wanted" } else { "NOT version $wanted, SHA-256 $have" }))
+    } else { W ('NO player: ' + $f) }
+}
+foreach ($card in Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue) {
+    $shows = if ($card.CurrentHorizontalResolution) { 'shows {0}x{1}' -f $card.CurrentHorizontalResolution, $card.CurrentVerticalResolution } else { 'shows nothing' }
+    W ('graphics card: {0}  driver {1} of {2:yyyy-MM-dd}, {3}' -f $card.Name, $card.DriverVersion, $card.DriverDate, $shows)
+}
+# The player also reads what frame-rust's own app has set, scenes' quality too.
+W ('settings of frame-rust''s own app: ' + $(if (Test-Path (Join-Path $env:APPDATA 'frame-rust\settings.json')) { 'THERE' } else { 'none' }))
+# The last start on each monitor. A Workshop item is told by its number.
+$ud = Join-Path $env:APPDATA 'rgb-studio'
+$last = [ordered]@{}
+foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app.log') -ErrorAction SilentlyContinue) {
+    if ($line -match '^(\S+) wallpaper player started on (\S+): (.+)$') { $last[$Matches[2]] = '{0}  at {1}' -f $Matches[3], $Matches[1] }
+}
+foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}' -f $monitor, $last[$monitor]) }
+# What a player has said of the card, of what it left out of a scene, and of trouble.
+$telling = '^(DPI|Host Mode|GPU|Scene Stats|Model Stats|Target FPS) *: | render warning: |device lost|\] (vo=|video stopped|could not)|^Error: |^Worker panic at '
+foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue) {
+    $said = @(Get-Content -LiteralPath $log.FullName | Where-Object { $_ -match $telling } | Group-Object | Select-Object -First 30)
+    foreach ($line in $said) { W ('{0}: {1}{2}' -f $log.BaseName, $line.Name.Trim(), $(if ($line.Count -gt 1) { "  ($($line.Count) times)" })) }
 }
 $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
 W ('User Account Control: ' + $(if ($policy.EnableLUA -eq 0) { 'OFF (then Explorer has admin rights)' } else { 'on' }))
@@ -140,7 +166,6 @@ $ids = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | ForEach-O
 W ($ids -join '  ')
 
 # ---- copy logs / configs ----
-$ud = Join-Path $env:APPDATA 'rgb-studio'
 foreach ($f in @('app.log', 'app.log.old', 'install.log', 'settings.json', 'state.json', 'zones.json', 'zonefmt.json')) {
     $src = Join-Path $ud $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $out $f) }

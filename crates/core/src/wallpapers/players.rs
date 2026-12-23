@@ -596,8 +596,12 @@ impl Keeper {
             }
         };
         let since = Instant::now();
-        let kind = item.kind;
-        players.log(&format!("wallpaper player started on {device}: {kind:?}"));
+        let mut what = format!("{:?}", item.kind);
+        if item.workshop {
+            let number = item.path.file_name().unwrap_or_default();
+            what.push_str(&format!(", Workshop {}", number.to_string_lossy()));
+        }
+        players.log(&format!("wallpaper player started on {device}: {what}"));
         self.show(wish, State::Playing);
 
         let by_itself = loop {
@@ -1185,7 +1189,7 @@ mod tests {
 
         let log = rig.log();
         assert!(
-            log.contains(r"wallpaper player started on \\.\DISPLAY1: Video"),
+            log.contains("wallpaper player started on \\\\.\\DISPLAY1: Video\n"),
             "{log}"
         );
 
@@ -1320,6 +1324,27 @@ mod tests {
                 assert_eq!(args.remove(at), preset.to_str().unwrap());
             }
             assert_eq!(args, of_base);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_has_the_number_of_a_workshop_item_only() {
+        let rig = Rig::new(&["a"]);
+        rig.begin().await;
+        let workshop = |id: &str| format!("steamapps/workshop/content/431960/{id}");
+        rig.item(&workshop("1"), "scene", "scene.pkg");
+        for path in [
+            rig.item(&workshop("2"), "web", "index.html"),
+            rig.preset(&workshop("3"), "1"),
+            rig.item("My summer", "live2d", "cat.model3.json"),
+        ] {
+            rig.pick("a", Some(&path));
+            rig.apply().await;
+        }
+        let log = rig.log();
+        for said in ["Web, Workshop 2", "Scene, Workshop 3", "Live2d"] {
+            let line = format!("started on \\\\.\\DISPLAY1: {said}\n");
+            assert!(log.contains(&line), "{log}");
         }
     }
 
