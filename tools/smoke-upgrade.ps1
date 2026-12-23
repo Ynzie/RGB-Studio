@@ -224,29 +224,6 @@ $cases = [ordered]@{
     Test-New $ownFolder 'HKCU' $true $before
     Test-Uninstall $ownFolder
   }
-  'webview2-first-starts' = {
-    for ($round = 1; $round -le 8; $round++) {
-      Stop-Everything
-      $setup = Get-Item "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\Installer\setup.exe" | Select-Object -First 1
-      [void](Invoke-Setup $setup.FullName '--uninstall --msedgewebview --system-level --force-uninstall')
-      if (Test-Path "$env:LOCALAPPDATA\com.anthony.rgbstudio") { Remove-Item "$env:LOCALAPPDATA\com.anthony.rgbstudio" -Recurse -Force }
-      [void](Update-ToNew)
-      $app = Wait-For 30 { Get-MainApp (Join-Path $ownFolder 'RGB Studio.exe') }
-      $window = Wait-For 60 { Get-VisibleWindow $app.ProcessId }
-      $watch = [Diagnostics.Stopwatch]::StartNew()
-      $seen = @()
-      while ($watch.Elapsed.TotalSeconds -lt 45) {
-        $now = Get-Colors $window
-        $seen += "$([math]::Round($watch.Elapsed.TotalSeconds, 1)) s: $($now.Count)/$($now.Most)%"
-        if ($now.Count -gt 40 -and $now.Most -lt 95) { break }
-        if ($seen.Count -eq 6) { Save-Screenshot (Join-Path $Out "first-start-$round.png") }
-        Start-Sleep -Milliseconds 400
-      }
-      $texts = if ($watch.Elapsed.TotalSeconds -ge 45) { (Get-Texts $window) -join ' | ' }
-      Check "round ${round}: the page appears" ($watch.Elapsed.TotalSeconds -lt 45) "$((@($seen | Select-Object -First 8) + '...' + @($seen | Select-Object -Last 3)) -join '; ') $texts, load $((Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average)%"
-    }
-    Test-Uninstall $ownFolder
-  }
 }
 
 Note "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version), PowerShell $($PSVersionTable.PSVersion), session $((Get-Process -Id $PID).SessionId), admin $([Native]::IsElevated($PID)), screen $([Windows.Forms.SystemInformation]::VirtualScreen.Size)"

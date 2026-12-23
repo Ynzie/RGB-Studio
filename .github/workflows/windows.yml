@@ -134,7 +134,7 @@ jobs:
           if ($have -ne $expected) { throw "v1.1.1's setup is $have, not $expected" }
           "v1.1.1's setup matches its checksum: $expected"
       - name: Update from v1.1.1
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built\dist\win-unpacked -Out results -Only webview2-first-starts
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built\dist\win-unpacked -Out results
       - name: Keep the logs and pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
