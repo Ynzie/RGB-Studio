@@ -149,6 +149,8 @@ $parts = [ordered]@{
   }
   'a wallpaper' = {
     $shell = Start-Desktop
+    # One that was started for an Explorer that has crashed since is gone by now.
+    Start-Sleep 5
     Check 'Explorer runs as on an ordinary PC' ([Desktop]::Integrity($shell) -eq 8192 -and -not [Native]::IsElevated($shell)) "integrity level $([Desktop]::Integrity($shell))"
     $found = Wait-For 30 { Get-Player }
     Check 'the player runs' (@($found).Count -eq 1 -and $found.Path -eq $player) "$($found.Id) $($found.Path)"
@@ -171,6 +173,7 @@ $parts = [ordered]@{
     $high = @($family | Where-Object { [Desktop]::Integrity($_.ProcessId) -gt 8192 })
     Check 'nothing that it started is admin' ($high.Count -eq 0) "$($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
 
+    Check 'it is still the same one' (@(Get-Player).Count -eq 1 -and (Get-Player).Id -eq $found.Id) "process $((Get-Player).Id)"
     Stop-Process -Id $app.ProcessId -Force
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $gone = Wait-For 20 { -not (Get-Player) }
@@ -178,7 +181,7 @@ $parts = [ordered]@{
     $left = Wait-For 20 { -not ($family | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) }
     Check 'and so is all that it started' $left
   }
-  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started)$|no tray icon' }
+  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started|ended with Some\(1\))$|no tray icon' }
 }
 
 $drawing = New-Object Drawing.Bitmap 640, 400

@@ -37,7 +37,8 @@ pub fn installer(downloaded: Installer) -> Installer {
     }
 }
 
-/// Plays the wallpaper in RGB_STUDIO_WALLPAPER, if there is one.
+/// Plays the wallpaper in RGB_STUDIO_WALLPAPER, if there is one. A player that
+/// ends is started again, as it does when Explorer crashes.
 pub fn play_wallpaper(shared: &Arc<Shared>, paths: &Paths, job: &Job) {
     let Some(wallpaper) = env::var_os("RGB_STUDIO_WALLPAPER") else {
         return;
@@ -63,17 +64,17 @@ pub fn play_wallpaper(shared: &Arc<Shared>, paths: &Paths, job: &Job) {
                 Ok(Ok(mut player)) => {
                     log("started");
                     let code = player.wait().await;
-                    return log(&format!("ended with {code:?}"));
+                    log(&format!("ended with {code:?}"));
                 }
                 Ok(Err(StartError::NoDesktop)) => {
                     if !std::mem::replace(&mut waiting, true) {
                         log("waiting for the desktop");
                     }
-                    sleep(Duration::from_secs(2)).await;
                 }
                 Ok(Err(StartError::Failed(e))) => return log(&e),
                 Err(e) => return log(&e.to_string()),
             }
+            sleep(Duration::from_secs(2)).await;
         }
     });
 }
