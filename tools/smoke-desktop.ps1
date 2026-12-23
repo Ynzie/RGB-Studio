@@ -125,6 +125,31 @@ public static class Desktop {
   // the taskbar can't say where the icon is.
   public static bool OpenTrayMenu(IntPtr window) { return PostMessage(window, 6002, IntPtr.Zero, (IntPtr)0x205); } // WM_RBUTTONUP
   public static void CloseTrayMenu(IntPtr window) { PostMessage(window, 0x1F, IntPtr.Zero, IntPtr.Zero); } // WM_CANCELMODE
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, IntPtr l, uint how, uint wait, out IntPtr answer);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int max, uint how);
+  [DllImport("user32.dll")] static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint item, out Box box);
+  // The menu that an open menu's window shows, or 0.
+  static IntPtr MenuOf(IntPtr window) {
+    IntPtr menu;
+    return SendMessageTimeout(window, 0x1E1, IntPtr.Zero, IntPtr.Zero, 2, 2000, out menu) == IntPtr.Zero ? IntPtr.Zero : menu; // MN_GETHMENU, SMTO_ABORTIFHUNG
+  }
+  static string MenuText(IntPtr menu, int item) { var text = new StringBuilder(200); GetMenuString(menu, (uint)item, text, 200, 0x400); return text.ToString(); } // MF_BYPOSITION
+  // Its items, without the lines between them.
+  public static string[] MenuTexts(IntPtr window) {
+    var all = new List<string>(); IntPtr menu = MenuOf(window);
+    for (int i = 0; i < GetMenuItemCount(menu); i++) if (MenuText(menu, i) != "") all.Add(MenuText(menu, i));
+    return all.ToArray();
+  }
+  // The middle of an item on the screen, or null.
+  public static int[] MenuPlace(IntPtr window, string text) {
+    IntPtr menu = MenuOf(window);
+    for (int i = 0; i < GetMenuItemCount(menu); i++) {
+      Box box;
+      if (MenuText(menu, i) == text && GetMenuItemRect(window, menu, (uint)i, out box)) return new int[] { (box.Left + box.Right) / 2, (box.Top + box.Bottom) / 2 };
+    }
+    return null;
+  }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Icon {
     public int Size; public IntPtr Window; public int Id, Fields, Message; public IntPtr Picture;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip; public int State, StateMask;

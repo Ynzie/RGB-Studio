@@ -170,12 +170,21 @@ function Update-Library {
 }
 
 # ---- The icon in the tray ----
-# Clicks it, and gives the menu. The app itself asks the taskbar for the icon's
-# place first, and opens none if it has none.
+# Its menu's window, if that is open.
 function Get-IconMenu { Get-WindowsOfClass $app.ProcessId '#32768' | Where-Object { [Native]::IsWindowVisible($_) } | Select-Object -First 1 }
+# What is in it: as Windows has it, or else as a screen reader gets it.
+function Get-MenuTexts($menu) {
+  $texts = @([Desktop]::MenuTexts($menu))
+  if ($texts -contains 'Quit RGB Studio') { return $texts }
+  $texts + @(try { Get-Texts $menu } catch { "$_" })
+}
+# Clicks the icon, and gives the menu once its items can be read. The app itself
+# asks the taskbar for the icon's place first, and opens none if it has none. It
+# isn't clicked again while a menu is open.
 function Open-IconMenu {
   $icon = [Desktop]::TrayWindow($app.ProcessId)
-  $click = { [void][Desktop]::OpenTrayMenu($icon); Wait-For 1 { Get-IconMenu } }
+  $ready = { $open = Get-IconMenu; if ($open -and (Get-MenuTexts $open) -contains 'Quit RGB Studio') { $open } }
+  $click = { if (-not (Get-IconMenu)) { [void][Desktop]::OpenTrayMenu($icon) }; Wait-For 1 $ready }
   $menu = Wait-For 4 $click
   if (-not $menu) {
     Show-Icon $icon
@@ -183,14 +192,23 @@ function Open-IconMenu {
   }
   $menu
 }
+# Gives whether it is closed, and stays so: a click that came late opens another.
+function Close-IconMenu {
+  $icon = [Desktop]::TrayWindow($app.ProcessId)
+  [bool](Wait-For 8 { if (Get-IconMenu) { [Desktop]::CloseTrayMenu($icon); $false } else { Start-Sleep 1; -not (Get-IconMenu) } })
+}
+# What there is of the icon and its menu.
+function Get-MenuState {
+  $open = Get-IconMenu
+  $items = if ($open) { (Get-MenuTexts $open) -join ' | ' } else { 'none' }
+  "menu: $items; $(Get-IconState ([Desktop]::TrayWindow($app.ProcessId))); $([Desktop]::TrayWindows() -join ' | ')"
+}
 function Test-Icon($what) {
   $menu = Open-IconMenu
-  $texts = if ($menu) { Get-Texts $menu }
-  $icon = [Desktop]::TrayWindow($app.ProcessId)
-  $state = Get-IconState $icon
-  [Desktop]::CloseTrayMenu($icon)
-  $closed = Wait-For 5 { -not (Get-IconMenu) }
-  Check $what ($texts -contains 'Quit RGB Studio' -and $closed) "$($texts -join ' | '); $state"
+  $state = Get-MenuState
+  if (-not $menu) { Save-Screenshot (Join-Path $Out 'failed-tray.png') }
+  $closed = Close-IconMenu
+  Check $what ($menu -and $closed) "closed again: $closed; $state"
 }
 
 # ---- What is on the screen ----
@@ -602,15 +620,19 @@ $parts = [ordered]@{
     [void]$process.Handle # or Windows forgets its exit code
     $lines = @(Read-Log 'app.log').Count
     $menu = Open-IconMenu
-    $texts = if ($menu) { Get-Texts $menu }
-    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') "$($texts -join ' | '); $(Get-IconState ([Desktop]::TrayWindow($app.ProcessId))); $([Desktop]::TrayWindows() -join ' | ')"
-    if ($texts -notcontains 'Quit RGB Studio') {
+    Check 'the icon''s menu is open' $menu (Get-MenuState)
+    if (-not $menu) {
       Save-Screenshot (Join-Path $Out 'failed-tray.png')
+      [void](Close-IconMenu)
       return
     }
-    $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
-    $at = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
-    [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
+    $at = [Desktop]::MenuPlace($menu, 'Quit RGB Studio')
+    if (-not $at) {
+      $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
+      $box = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
+      $at = [int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2)
+    }
+    [Native]::Click($at[0], $at[1])
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $ended = $process.WaitForExit(15000)
     $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
