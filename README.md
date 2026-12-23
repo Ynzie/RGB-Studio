@@ -77,7 +77,9 @@ for all or for one of them. **Stop** takes it away again.
 - They go on when you close the window to the tray, and end when you quit
   RGB Studio.
 
-If one says **Failed**, the reason is beside it; **Try again** starts it anew.
+If one says **Failed**, the reason is beside it; **Try again** starts it anew. If
+you sign in with one account and approve RGB Studio with another (an
+administrator's), wallpapers play, but the page can't tell the player's own reason.
 
 The player is a program of its own, frame-rust, and runs without admin rights. The
 build downloads one certain release of it and checks its SHA-256;
