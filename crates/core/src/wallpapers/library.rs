@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 /// Wallpaper Engine's folder of items in a Steam library.
 const WORKSHOP: [&str; 4] = ["steamapps", "workshop", "content", "431960"];
@@ -87,7 +88,8 @@ pub fn same_item(a: &Path, b: &Path) -> bool {
 }
 
 /// `steam`: where Steam may be, the likeliest first. `own`: added by the user.
-pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
+/// `videos`: those of the last scan, so that it doesn't have to read them again.
+pub fn scan(steam: &[PathBuf], own: &[PathBuf], videos: &mut Videos) -> Library {
     let libraries = libraries(steam);
     let engine = engine_in(&libraries);
 
@@ -100,7 +102,11 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
 
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(identity(path)));
-    let looked_at = paths.iter().map(|path| look_at(path, engine.as_deref()));
+    let last = std::mem::take(&mut videos.0);
+    let video = &mut |path| videos.look_at(path, &last);
+    let looked_at = paths
+        .iter()
+        .map(|path| look(path, engine.as_deref(), video));
     let mut items = without_copies(looked_at);
     items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.path.clone()));
     Library { engine, items }
@@ -144,6 +150,11 @@ type Play = Result<PathBuf, &'static str>;
 
 /// One of them again, right before it starts.
 pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
+    look(path, engine, &mut video)
+}
+
+/// `video` looks into a video's file.
+fn look(path: &Path, engine: Option<&Path>, video: &mut dyn FnMut(PathBuf) -> Play) -> Wallpaper {
     let mut found = Wallpaper {
         path: path.to_path_buf(),
         title: String::new(),
@@ -156,11 +167,11 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let play = if path.is_dir() {
         found.title = name.into_owned();
-        look_at_folder(&mut found, engine)
+        look_at_folder(&mut found, engine, video)
     } else {
         found.kind = kind_of_file(&name);
         found.title = title_of_file(&name).to_string();
-        look_at_file(&mut found)
+        look_at_file(&mut found, video)
     };
     match play {
         Ok(play) => found.play = Some(play),
@@ -169,7 +180,7 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
     found
 }
 
-fn look_at_file(found: &mut Wallpaper) -> Play {
+fn look_at_file(found: &mut Wallpaper, video: &mut dyn FnMut(PathBuf) -> Play) -> Play {
     let file = fs::metadata(&found.path).map_err(|_| GONE)?;
     if is_picture(&found.path) && file.len() <= PREVIEW_LIMIT {
         found.preview = Some(found.path.clone());
@@ -182,7 +193,11 @@ fn look_at_file(found: &mut Wallpaper) -> Play {
     }
 }
 
-fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Play {
+fn look_at_folder(
+    found: &mut Wallpaper,
+    engine: Option<&Path>,
+    video: &mut dyn FnMut(PathBuf) -> Play,
+) -> Play {
     let project = read_project(&found.path);
     if let Ok(project) = &project {
         let title = text(project, "title");
@@ -204,13 +219,13 @@ fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Play {
                     match read_project(&folder) {
                         // One level only, so that no chain leads in a circle.
                         Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
-                        Ok(project) => judge(&folder, &project, engine),
+                        Ok(project) => judge(&folder, &project, engine, video),
                         Err(trouble) => (Kind::Unknown, Err(trouble)),
                     }
                 }
             }
         }
-        Ok(project) => judge(&folder, project, engine),
+        Ok(project) => judge(&folder, project, engine, video),
         Err(trouble) => (Kind::Unknown, Err(*trouble)),
     };
     found.kind = kind;
@@ -221,7 +236,12 @@ fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Play {
 }
 
 /// What the item in `folder` is, and what of it to play. Not for presets.
-fn judge(folder: &Path, project: &Map<String, Value>, engine: Option<&Path>) -> (Kind, Play) {
+fn judge(
+    folder: &Path,
+    project: &Map<String, Value>,
+    engine: Option<&Path>,
+    video: &mut dyn FnMut(PathBuf) -> Play,
+) -> (Kind, Play) {
     let kind = kind_of_item(project);
     let file = text(project, "file");
     let play = match kind {
@@ -390,6 +410,62 @@ fn file_in(folder: &Path, name: &str) -> Play {
     }
 }
 
+/// What was in the videos of a scan, by their files.
+#[derive(Default)]
+pub struct Videos(HashMap<PathBuf, SeenVideo>);
+
+#[derive(Clone)]
+struct SeenVideo {
+    size: u64,
+    changed: SystemTime,
+    play: Play,
+}
+
+impl Videos {
+    /// Like `video`, but only reads what is new since `last`. This is for a list:
+    /// before it plays, it is looked at anew.
+    fn look_at(&mut self, path: PathBuf, last: &HashMap<PathBuf, SeenVideo>) -> Play {
+        let file = fs::metadata(&path).map_err(|_| UNOPENED)?;
+        if is_elsewhere(&file) {
+            return Ok(path);
+        }
+        let (size, changed) = (file.len(), file.modified());
+        let seen = self.0.get(&path).or_else(|| last.get(&path)).cloned();
+        let same =
+            |seen: &SeenVideo| seen.size == size && changed.as_ref().ok() == Some(&seen.changed);
+        let play = match seen.filter(same) {
+            Some(seen) => seen.play,
+            None => video(path.clone()),
+        };
+        if let (Ok(changed), Ok(_) | Err(NO_VIDEO)) = (changed, &play) {
+            let play = play.clone();
+            self.0.insert(
+                path,
+                SeenVideo {
+                    size,
+                    changed,
+                    play,
+                },
+            );
+        }
+        play
+    }
+}
+
+/// Whether Windows would have to fetch the file first, such as one that is only
+/// in OneDrive.
+#[cfg(windows)]
+fn is_elsewhere(file: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    file.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0
+}
+#[cfg(not(windows))]
+fn is_elsewhere(_: &fs::Metadata) -> bool {
+    false
+}
+
 /// The file, unless it only has a video's name. The player goes by what is in it,
 /// and a playlist isn't a video.
 fn video(path: PathBuf) -> Play {
@@ -403,9 +479,8 @@ fn video(path: PathBuf) -> Play {
     Ok(path)
 }
 
-/// Whether libmpv takes a file that starts like this for a list of others, or for
-/// an archive with files in it, whatever its name is. That of frame-rust 2.5.1
-/// knows all of these but `<asx`.
+/// Whether a file that starts like this is a playlist or an archive, and not a
+/// video.
 fn is_playlist(start: &[u8]) -> bool {
     const ARCHIVES: [&[u8]; 6] = [
         b"PK",
@@ -455,8 +530,9 @@ fn is_playlist(start: &[u8]) -> bool {
     let network = |line: &[u8]| line.trim_ascii_start().starts_with(b"c=IN IP");
     FIRST.iter().any(|first| text.starts_with(first))
         || CUE.contains(&word)
-        || ["<mpd", "<compositionplaylist"].iter().any(|tag| text.contains(tag))
-        // A description of a stream may have anything before this line but a zero.
+        || ["<mpd", "<compositionplaylist"]
+            .iter()
+            .any(|tag| text.contains(tag))
         || start.first() != Some(&0) && start.split(|&byte| byte == b'\n').any(network)
 }
 
@@ -633,6 +709,11 @@ fn identity(path: &Path) -> OsString {
 mod tests {
     use super::*;
     use crate::store::test_dir::TestDir;
+    use std::time::Duration;
+
+    fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
+        super::scan(steam, own, &mut Videos::default())
+    }
 
     const VIDEO: &str = r#"{"title": "Rain", "type": "video", "file": "rain.mp4"}"#;
     const SCENE: &str = r#"{"title": "Forest", "type": "scene", "file": "scene.json"}"#;
@@ -1383,7 +1464,6 @@ mod tests {
         }
     }
 
-    /// The player's own libmpv took all of these for lists, but the last five.
     #[test]
     fn a_playlist_is_no_video() {
         let d = Disk::new();
@@ -1414,7 +1494,6 @@ mod tests {
             b"\xfd7zXZ\0\0",
             b"BZh91AY&SY",
             b"<CompositionPlaylist xmlns=\"x\"><ContentTitle>",
-            // It passed over these, or they weren't tried.
             b"Rar!\x1a\x07\x01\0",
             b"#extm3u\nhttp://a/b\n",
             b"\xef\xbb\xbf \n<ASX version=\"3.0\">",
@@ -1436,6 +1515,55 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_list_reads_only_new_videos() {
+        let d = Disk::new();
+        let own = d.put("own.mp4", "");
+        let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(n * 86_400);
+        let write = |text: &str, day: SystemTime| {
+            fs::write(&own, text).unwrap();
+            let file = File::options().write(true).open(&own).unwrap();
+            file.set_modified(day).unwrap();
+        };
+        let mut videos = Videos::default();
+        let mut listed = || {
+            let library = super::scan(&[], std::slice::from_ref(&own), &mut videos);
+            trouble(&library.items[0]).to_string()
+        };
+        write("0000000", day(1));
+        assert_eq!(listed(), "none");
+        // Nothing tells the list, but it doesn't play.
+        write("#EXTM3U", day(1));
+        assert_eq!((listed(), listed()), ("none".into(), "none".into()));
+        assert_eq!(trouble(&look_at(&own, None)), NO_VIDEO);
+        write("#EXTM3U", day(2));
+        assert_eq!((listed(), listed()), (NO_VIDEO.into(), NO_VIDEO.into()));
+        write("00000000", day(2));
+        assert_eq!(listed(), "none");
+        // Those that are gone aren't kept.
+        assert_eq!(videos.0.len(), 1);
+        super::scan(&[], &[], &mut videos);
+        assert_eq!(videos.0.len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_list_does_not_fetch_a_video() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = Disk::new();
+        let own = d.put("own.mp4", "");
+        fs::remove_file(&own).unwrap();
+        let mut file = File::options();
+        let file = file.write(true).create_new(true).attributes(0x1000);
+        let mut file = file.open(&own).unwrap();
+        std::io::Write::write_all(&mut file, b"#EXTM3U").unwrap();
+        drop(file);
+        assert!(is_elsewhere(&fs::metadata(&own).unwrap()));
+        let library = scan(&[], std::slice::from_ref(&own));
+        assert_eq!(trouble(&library.items[0]), "none"); // so it wasn't read
+        assert_eq!(trouble(&look_at(&own, None)), NO_VIDEO);
     }
 
     #[test]

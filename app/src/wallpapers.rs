@@ -61,6 +61,7 @@ struct Inner {
     pc: Arc<dyn Pc>,
     players: Players,
     library: Mutex<Option<Kept>>,
+    videos: Mutex<library::Videos>,
     /// Held while the library is read.
     scanning: AsyncMutex<()>,
     /// As they were last listed. Held while they are, so that the later one of two
@@ -116,6 +117,7 @@ impl Wallpapers {
             shared,
             pc,
             library: Mutex::default(),
+            videos: Mutex::default(),
             scanning: AsyncMutex::default(),
             monitors: Mutex::default(),
             settings_quiet: Quiet::default(),
@@ -333,7 +335,8 @@ impl Wallpapers {
         blocking(move || {
             let since = Instant::now();
             let Inner { shared, pc, .. } = &*all.0;
-            let library = library::scan(&pc.steam(), &Choice::saved(shared).own);
+            let own = Choice::saved(shared).own;
+            let library = library::scan(&pc.steam(), &own, &mut lock(&all.0.videos));
             for item in &library.items {
                 if let Some(preview) = &item.preview {
                     pc.let_page_show(preview);
@@ -1274,6 +1277,35 @@ mod tests {
         rig.all.monitors_changed().await;
         sleep(Duration::from_secs(1)).await;
         assert_eq!(rig.playing().await, ["a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_video_is_looked_at_anew_before_it_plays() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        let file = PathBuf::from(&rain).join("rain.mp4");
+        let write = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&file).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        };
+        write("0000000");
+        rig.begin().await;
+        rig.all.scan().await;
+        write("#EXTM3U");
+        let trouble = |answer: Value| answer["items"][0]["trouble"].clone();
+        assert_eq!(trouble(rig.all.scan().await), Value::Null);
+        let refused = rig.pick(None, Some(&rain)).await.unwrap_err();
+        assert!(refused.contains("playlist"), "{refused}");
+
+        // Also if it was picked before.
+        write("0000000");
+        rig.pick(None, Some(&rain)).await.unwrap();
+        assert_eq!(rig.playing().await, ["a"]);
+        write("#EXTM3U");
+        result(&rig.all.set(&json!({"muted": false})).await).unwrap();
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.playing().await.len(), 0);
     }
 
     #[test]
