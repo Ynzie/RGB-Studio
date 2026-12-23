@@ -456,9 +456,10 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// The last line with "error" in it, in upper or lower case, near the end of a
-/// player's log.
-fn last_error(log: &Path) -> Option<String> {
+/// Why a player ended, from the end of its log: the last thing the player itself
+/// has said about it. The browser it uses writes its own troubles there too,
+/// with "ERROR" in them, and nobody can do anything with those.
+fn reason(log: &Path) -> Option<String> {
     let mut file = File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
     let start = length.saturating_sub(LOG_END);
@@ -466,10 +467,35 @@ fn last_error(log: &Path) -> Option<String> {
     let mut end = Vec::new();
     file.take(LOG_END).read_to_end(&mut end).ok()?;
     let end = String::from_utf8_lossy(&end);
-    let mut lines = end.rsplit(['\n', '\r']);
-    let line = lines.find(|line| line.to_ascii_lowercase().contains("error"))?;
-    let line = line.replace('\t', " ").replace(char::is_control, "");
-    Some(line.trim().chars().take(MAX_REASON).collect())
+    let said = |line: &str| {
+        let line = line.replace('\t', " ").replace(char::is_control, "");
+        let panic = || {
+            let place_and_text = line.trim().strip_prefix("Worker panic at ")?;
+            place_and_text.split_once(": ").map(|(_, text)| text)
+        };
+        let said = line.trim().strip_prefix("Error: ").or_else(panic)?;
+        (!said.trim().is_empty()).then(|| said.trim().to_string())
+    };
+    let said = end.rsplit(['\n', '\r']).find_map(said)?;
+    Some(for_people(&said).chars().take(MAX_REASON).collect())
+}
+
+/// The player prints an error of WebView2 as its source code has it.
+fn for_people(said: &str) -> String {
+    let mut text = said;
+    while let Some(rest) = text.strip_prefix("WebView2 error: ") {
+        text = rest;
+    }
+    let error = || {
+        let error = text.strip_prefix("WindowsError(Error { code: HRESULT(")?;
+        let (code, error) = error.split_once("), message: \"")?;
+        Some(format!("{} ({code})", error.strip_suffix("\" })")?))
+    };
+    let error = error().unwrap_or(text.into());
+    if text == said {
+        return error;
+    }
+    format!("Microsoft's WebView2 can't show it: {error}")
 }
 
 #[cfg(windows)]
@@ -480,7 +506,6 @@ mod this_pc {
     use super::*;
     use crate::desktop_user::{self, StartError, Started};
     use crate::job::Job;
-    use crate::monitors;
     use crate::paths::Paths;
     use async_trait::async_trait;
     use rgb_core::wallpapers::players::{HostError, Player};
@@ -509,13 +534,15 @@ mod this_pc {
         pub shared: Arc<Shared>,
         pub paths: Paths,
         pub job: Job,
+        /// Those that are there: `monitors::list`.
+        pub monitors: fn() -> Vec<Monitor>,
         pub let_page_show: Box<dyn Fn(&Path) + Send + Sync>,
     }
 
     #[async_trait]
     impl Host for ThisPc {
         fn monitors(&self) -> Vec<Monitor> {
-            monitors::list()
+            (self.monitors)()
         }
 
         fn engine(&self) -> Option<PathBuf> {
@@ -624,7 +651,7 @@ mod this_pc {
                 self.why = Some(LOWERED.into());
             } else {
                 let log = self.log.clone();
-                self.why = blocking(move || last_error(&log)).await.ok().flatten();
+                self.why = blocking(move || reason(&log)).await.ok().flatten();
             }
             code
         }
@@ -703,6 +730,7 @@ mod this_pc {
                 shared: Shared::new(dir.0.join("data")),
                 paths: Paths::new(dir.file("app/RGB Studio.exe")),
                 job: Job::new().unwrap(),
+                monitors: crate::monitors::list,
                 let_page_show: Box::new(|_| {}),
             }
         }
@@ -737,9 +765,9 @@ mod this_pc {
                 // Only of the last start.
                 let said = std::fs::read_to_string(&log).unwrap();
                 let folder = crate::paths::local().join("rgb-studio").join(&name);
-                let line = format!("Error: {}", folder.display());
-                assert_eq!(said.trim(), line);
-                assert_eq!(last_error(&log), Some(line.clone()));
+                let line = folder.display().to_string();
+                assert_eq!(said.trim(), format!("Error: {line}"));
+                assert_eq!(reason(&log), Some(line.clone()));
                 // Explorer has admin rights on GitHub's machines.
                 let why = player.why().unwrap();
                 assert!(why == LOWERED || why == line, "{why}");
@@ -1300,28 +1328,58 @@ mod tests {
     }
 
     #[test]
-    fn the_last_error_of_a_log_is_one_short_line() {
+    fn a_players_reason_is_one_short_line() {
         let dir = TestDir::new();
         let log = dir.file("player.log");
-        assert_eq!(last_error(&dir.0.join("none.log")), None);
-        assert_eq!(last_error(&log), None);
+        assert_eq!(reason(&dir.0.join("none.log")), None);
+        assert_eq!(reason(&log), None);
         let read = |text: &[u8]| {
             fs::write(&log, text).unwrap();
-            last_error(&log)
+            reason(&log)
         };
         assert_eq!(read(b"all is well\n"), None);
-        let text = b"Error: first\nerror: second\r\n  Error:\tno \x1bwindow\0 \xff here  \r\nbye\n";
-        assert_eq!(
-            read(text).as_deref(),
-            Some("Error: no window \u{fffd} here")
-        );
-        let long = format!("ERROR {}", "\u{e4}".repeat(1000));
+        let text = b"Error: first\nError: second\r\n  Error: no\t\x1bwindow\0 \xff here  \r\nbye\n";
+        assert_eq!(read(text).as_deref(), Some("no window \u{fffd} here"));
+        let long = format!("Error: {}", "\u{e4}".repeat(1000));
         assert_eq!(read(long.as_bytes()).unwrap().chars().count(), 300);
         // Only the end is read.
         let mut text = b"Error: at the start\n".to_vec();
         text.extend(vec![b'x'; 70_000]);
         assert_eq!(read(&text), None);
         text.extend(b"\nError: at the end");
-        assert_eq!(read(&text).as_deref(), Some("Error: at the end"));
+        assert_eq!(read(&text).as_deref(), Some("at the end"));
+    }
+
+    #[test]
+    fn a_players_reason_is_for_people() {
+        let dir = TestDir::new();
+        let log = dir.file("player.log");
+        for (text, wanted) in [
+            // As the player printed it on a real Windows.
+            (
+                r#"Error: WebView2 error: WebView2 error: WindowsError(Error { code: HRESULT(0x80070057), message: "The parameter is incorrect." })"#,
+                Some("Microsoft's WebView2 can't show it: The parameter is incorrect. (0x80070057)"),
+            ),
+            (
+                "Error: WebView2 error: no such browser",
+                Some("Microsoft's WebView2 can't show it: no such browser"),
+            ),
+            (
+                "Worker panic at crates/tools/src/main.rs:12:5: a: b",
+                Some("a: b"),
+            ),
+            // The player's own word counts more than what its browser says of
+            // itself, before and after it.
+            (
+                "[1:2:1223/101112.131:ERROR:a.cc(1)] x\nError: gone\n[1:2:1223/101112.131:ERROR:a.cc(1)] Error: y",
+                Some("gone"),
+            ),
+            ("[1:2:1223/101112.131:ERROR:a.cc(1)] x", None),
+            ("Web pause warning on 1: some error", None),
+            ("Error: ", None),
+        ] {
+            fs::write(&log, text).unwrap();
+            assert_eq!(reason(&log).as_deref(), wanted, "{text}");
+        }
     }
 }

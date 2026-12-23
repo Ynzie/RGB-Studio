@@ -16,6 +16,8 @@ use rgb_core::updater::{Updater, UpdaterConfig, OWNER, REPO};
 use rgb_studio_lib::backend::{self, OpenRgb};
 use rgb_studio_lib::hw::{self, Hardware};
 use rgb_studio_lib::job::Job;
+#[cfg(not(feature = "smoke-test"))]
+use rgb_studio_lib::monitors;
 use rgb_studio_lib::net::GitHub;
 use rgb_studio_lib::paths::{self, Paths};
 use rgb_studio_lib::python::{self, Python, CANDIDATES};
@@ -210,8 +212,6 @@ pub async fn start(
     });
     events::forward(app.clone(), &shared);
     engine.start();
-    #[cfg(feature = "smoke-test")]
-    crate::smoke::play_wallpapers(&shared, &paths, &job);
 
     let wallpapers = {
         let app = app.clone();
@@ -219,6 +219,10 @@ pub async fn start(
             shared: shared.clone(),
             paths: paths.clone(),
             job: job.clone(),
+            #[cfg(not(feature = "smoke-test"))]
+            monitors: monitors::list,
+            #[cfg(feature = "smoke-test")]
+            monitors: crate::smoke::monitors,
             let_page_show: Box::new(move |file| let_page_show(&app, file)),
         };
         Wallpapers::on(shared.clone(), Arc::new(this_pc))

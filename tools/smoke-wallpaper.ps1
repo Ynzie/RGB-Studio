@@ -1,12 +1,17 @@
-# Plays a wallpaper on a real Windows: the bundled player, started by the app as
-# the user at the desktop and not as admin. For a throwaway machine with admin
-# rights only: it refuses to run unless CI is "true".
+# Plays wallpapers on a real Windows, as a user would: picks them in the page and
+# looks whether the bundled player shows them behind the icons, without admin
+# rights. For a throwaway machine with admin rights only: it refuses to run unless
+# CI is "true".
 #
 #   powershell -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 `
 #     -New <new setup> -Smoke <rgb-studio.exe made with --features smoke-test> -Out <folder for pictures and logs>
 #
 # The app's exe is replaced by the one of the test build (app\src\smoke.rs), which
-# plays the pictures in RGB_STUDIO_WALLPAPER.
+# has a debugging port, unloads the page after 20 seconds instead of 10 minutes,
+# and can have a second monitor on a machine with one.
+#
+# Steam and all wallpapers are made up here. The scene is one plain layer, which
+# needs nothing of Wallpaper Engine; real scenes can't be tried here.
 param(
   [Parameter(Mandatory)][string]$New,
   [Parameter(Mandatory)][string]$Smoke,
@@ -14,239 +19,518 @@ param(
 )
 if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
 . (Join-Path $PSScriptRoot 'smoke-common.ps1')
-
-Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class Desktop {
-  delegate bool OnWindow(IntPtr window, IntPtr more);
-  [DllImport("user32.dll")] static extern bool EnumWindows(OnWindow each, IntPtr more);
-  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, OnWindow each, IntPtr more);
-  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
-  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int max);
-  [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int how);
-  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int what, IntPtr into, int size, out int needed);
-  [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
-  [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
-
-  static void Must(bool done) { if (!done) throw new Win32Exception(); }
-  // 8192 is medium, as every program of a user has it, 12288 is high (admin).
-  public static int Integrity(int pid) {
-    IntPtr process = OpenProcess(0x1000, false, pid), token = IntPtr.Zero, into = Marshal.AllocHGlobal(200); // PROCESS_QUERY_LIMITED_INFORMATION
-    try {
-      Must(process != IntPtr.Zero);
-      Must(OpenProcessToken(process, 8, out token)); // TOKEN_QUERY
-      int needed;
-      Must(GetTokenInformation(token, 25, into, 200, out needed)); // TokenIntegrityLevel
-      IntPtr sid = Marshal.ReadIntPtr(into);
-      return Marshal.ReadInt32(GetSidSubAuthority(sid, Marshal.ReadByte(GetSidSubAuthorityCount(sid)) - 1));
-    } finally { Marshal.FreeHGlobal(into); CloseHandle(token); CloseHandle(process); }
-  }
-
-  // The process that has the desktop, or 0.
-  public static int Shell() { int pid; GetWindowThreadProcessId(GetShellWindow(), out pid); return pid; }
-
-  static string Name(IntPtr window) { var text = new StringBuilder(200); GetClassName(window, text, 200); return text.ToString(); }
-  public static IntPtr[] WindowsOf(int pid) {
-    var all = new List<IntPtr>();
-    OnWindow each = (window, more) => {
-      int owner; GetWindowThreadProcessId(window, out owner);
-      if (owner == pid) all.Add(window);
-      return true;
-    };
-    EnumWindows((window, more) => { each(window, more); EnumChildWindows(window, each, IntPtr.Zero); return true; }, IntPtr.Zero);
-    return all.ToArray();
-  }
-  // The classes of a window and of all that it is in, the outermost last.
-  public static string[] Path(IntPtr window) {
-    var names = new List<string>();
-    for (; window != IntPtr.Zero; window = GetAncestor(window, 1)) names.Add(Name(window)); // GA_PARENT
-    return names.ToArray();
-  }
-  // Hides what is in front of the desktop, and says what that was.
-  public static string[] Clear() {
-    var names = new List<string>();
-    EnumWindows((window, more) => {
-      string name = Name(window);
-      if (IsWindowVisible(window) && name != "Progman" && name != "WorkerW" && name != "Shell_TrayWnd") {
-        names.Add(name); ShowWindowAsync(window, 0); // SW_HIDE
-      }
-      return true;
-    }, IntPtr.Zero);
-    return names.ToArray();
-  }
-  public static void Hide(IntPtr window) { ShowWindowAsync(window, 0); }
-}
-'@
+. (Join-Path $PSScriptRoot 'smoke-desktop.ps1')
 
 $New = (Resolve-Path $New).Path
 $Smoke = (Resolve-Path $Smoke).Path
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $exe = Join-Path $ownFolder 'RGB Studio.exe'
-$player = Join-Path $ownFolder 'resources\bin\frame-rust\frame-tools.exe'
-$wallpaper = Join-Path $env:PUBLIC 'Pictures\my wallpaper.png'
-$pink = [Drawing.Color]::FromArgb(230, 20, 120)
-$secondWallpaper = Join-Path $env:PUBLIC 'Pictures\second wallpaper.png'
-$green = [Drawing.Color]::FromArgb(20, 170, 90)
+$browsers = Join-Path $env:LOCALAPPDATA 'rgb-studio'
+$secondMonitor = Join-Path $env:PUBLIC 'second monitor'
+$global:page = $null
+$script:app = $null
 
-function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
-# Its window, once that is in one of the desktop's.
-function Get-WallpaperWindow([int]$id) {
-  [Desktop]::WindowsOf($id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
+# ---- What there is to play ----
+# Steam's own folder, and a library elsewhere with a space and letters beyond
+# ASCII in its name. (This file is read as ANSI.)
+$steam = Join-Path $env:PUBLIC 'Steam'
+$drive = if (Test-Path 'D:\') { 'D:' } else { 'C:' }
+$library = "$drive\Spiele & Gr$([char]0xF6)$([char]0xDF)e\Steam Library"
+$workshop = 'steamapps\workshop\content\431960'
+$engine = Join-Path $steam 'steamapps\common\wallpaper_engine'
+$pictureFile = Join-Path $env:PUBLIC "Pictures\my w$([char]0xE4)llpaper.png"
+$brokenFile = Join-Path $env:PUBLIC 'Videos\broken video.mp4'
+
+$colors = @{
+  picture = [Drawing.Color]::FromArgb(230, 20, 120)
+  video   = [Drawing.Color]::FromArgb(20, 170, 90)
+  web     = [Drawing.Color]::FromArgb(30, 90, 220)
+  preset  = [Drawing.Color]::FromArgb(240, 140, 20)
+  scene   = [Drawing.Color]::FromArgb(130, 60, 200)
 }
-# Waits until nothing of a family runs any more, its console hosts included.
-# Gives the names of those that stayed.
-function Wait-Gone($family) {
-  $running = { $family | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } }
-  [void](Wait-For 20 { -not (& $running) })
-  & $running | ForEach-Object { $_.Name }
+# As Wallpaper Engine has a color in its files.
+function Get-Parts($color) { ($color.R, $color.G, $color.B | ForEach-Object { ($_ / 255).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }) -join ' ' }
+
+function New-Item2($where, $id, $project) {
+  $folder = Join-Path $where "$workshop\$id"
+  Write-Text (Join-Path $folder 'project.json') ($project | ConvertTo-Json -Depth 6)
+  $folder
 }
-# The parts of a player's WebView2 that show the page: the browser and those that
-# draw. Others come and go.
-function Get-Browser([int]$id) {
-  @(Get-WebViews $id | Where-Object { $_.CommandLine -notmatch '--type=' -or $_.CommandLine -match '--type=(renderer|gpu-process)' })
-}
-# How much of the screen is in a wallpaper's color, in percent.
-function Get-Share($wanted) {
-  $file = Join-Path $Out 'wallpaper.png'
-  Save-Screenshot $file
-  $picture = New-Object Drawing.Bitmap $file
-  $count = 0; $all = 0
-  for ($y = 0; $y -lt $picture.Height; $y += 8) {
-    for ($x = 0; $x -lt $picture.Width; $x += 8) {
-      $color = $picture.GetPixel($x, $y); $all++
-      if ([math]::Abs($color.R - $wanted.R) + [math]::Abs($color.G - $wanted.G) + [math]::Abs($color.B - $wanted.B) -lt 12) { $count++ }
-    }
+function New-Library {
+  $listed = '"libraryfolders"{"0"{"path" "' + $steam.Replace('\', '\\') + '"}"1"{"path" "' + $library.Replace('\', '\\') + '" "label" ""}}'
+  Write-Text (Join-Path $steam 'steamapps\libraryfolders.vdf') $listed
+  # As Steam writes it.
+  New-Item -Force 'HKCU:\Software\Valve\Steam' | Out-Null
+  Set-ItemProperty 'HKCU:\Software\Valve\Steam' SteamPath $steam.Replace('\', '/').ToLower()
+
+  $folder = New-Item2 $steam '1001' @{ title = 'Smoke Video'; type = 'video'; file = 'clip one.avi'; preview = 'preview.jpg' }
+  New-Video (Join-Path $folder 'clip one.avi') $colors.video
+  New-Picture (Join-Path $folder 'preview.jpg') $colors.video 96 64
+
+  $folder = New-Item2 $library '1002' @{ title = 'Smoke Page'; type = 'web'; file = 'index.html'; preview = 'preview.png'
+    general = @{ properties = @{ shade = @{ type = 'color'; text = 'Shade'; order = 1; value = (Get-Parts $colors.web) } } } }
+  New-Picture (Join-Path $folder 'preview.png') $colors.web 96 64
+  Write-Text (Join-Path $folder 'index.html') @'
+<!doctype html><meta charset="utf-8"><title>Smoke</title><body style="margin:0;background:#fff"><script>
+window.wallpaperPropertyListener = { applyUserProperties(changed) {
+  if (!changed.shade) return;
+  const parts = changed.shade.value.split(' ').map((part) => Math.round(part * 255));
+  document.body.style.background = `rgb(${parts})`;
+} };
+</script>
+'@
+  # In another library than what it is based on.
+  [void](New-Item2 $steam '1003' @{ title = 'Smoke Preset'; dependency = '1002'; preset = @{ shade = (Get-Parts $colors.preset) } })
+
+  $folder = New-Item2 $library '1004' @{ title = 'Smoke Scene'; type = 'scene'; file = 'scene.json' }
+  Write-Text (Join-Path $folder 'scene.json') (@{
+    general = @{ orthogonalprojection = @{ width = 640; height = 480 }; clearcolor = '0 0 0' }
+    objects = @(@{ id = 1; name = 'All of it'; image = 'models/plain.json'; origin = '320 240 0'; size = '640 480'; color = (Get-Parts $colors.scene) })
+  } | ConvertTo-Json -Depth 6)
+  Write-Text (Join-Path $folder 'models\plain.json') '{"material":"materials/plain.json"}'
+  Write-Text (Join-Path $folder 'materials\plain.json') '{"passes":[{"shader":"genericimage2","textures":[]}]}'
+
+  $folder = New-Item2 $library '1005' @{ title = 'Smoke Program'; type = 'application'; file = 'run.exe' }
+  Copy-Item "$env:SystemRoot\System32\whoami.exe" (Join-Path $folder 'run.exe')
+  [void](New-Item2 $library '1006' @{ title = 'Smoke Half'; type = 'video'; file = 'clip.mp4' })
+  foreach ($one in @('1007', 'Smoke Goes'), @('1008', 'Smoke Vanishes')) {
+    $folder = New-Item2 $library $one[0] @{ title = $one[1]; type = 'video'; file = 'clip.avi' }
+    New-Video (Join-Path $folder 'clip.avi') $colors.video
   }
-  $picture.Dispose()
-  [math]::Round(100 * $count / $all)
+  $folder = New-Item2 $library '1009' @{ title = 'Smoke Torn'; type = 'web'; file = 'index.html' }
+  $noise = New-Object byte[] 20000
+  (New-Object Random 7).NextBytes($noise)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'index.html'), $noise)
+
+  New-Picture $pictureFile $colors.picture
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $brokenFile) | Out-Null
+  [IO.File]::WriteAllBytes($brokenFile, $noise)
 }
 
-# On an ordinary PC Explorer has no admin rights. On the runners it has: their
-# user is an administrator from whom Windows takes nothing away. Windows lets no
-# program put its window into one of a program with more rights, so the player
-# would be refused there. The desktop gets what is left of its rights elsewhere.
-function Stop-Desktop {
-  # Or Windows starts it again by itself, with all its rights.
-  Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
-  Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-  [void](Wait-For 20 { -not (Get-Process explorer -ErrorAction SilentlyContinue) -and [Desktop]::Shell() -eq 0 })
+# ---- The page ----
+function Open-App {
+  [void](Start-App $exe)
+  $script:app = Wait-For 30 { Get-MainApp $exe }
+  if (-not (Wait-For 60 { Get-VisibleWindow $app.ProcessId })) { throw 'no window' }
+  Open-Tab
 }
-function Start-Desktop {
-  # The first one may crash or lose its desktop after some seconds, as other parts
-  # of the old one are still ending. A player that was started for it is gone by the
-  # time the next one is there.
-  foreach ($try in 1..5) {
-    $id = Start-WithoutAdmin "$env:SystemRoot\explorer.exe"
-    if ((Wait-For 20 { [Desktop]::Shell() -eq $id }) -and -not (Wait-For 15 { [Desktop]::Shell() -ne $id })) { return $id }
-    Note "Explorer didn't stay, try $try"
-    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep 2
+function Open-Tab {
+  Close-Page $page
+  $global:page = Open-Page 9222 'http*://tauri.localhost/*'
+  if (-not $page) { throw 'no page' }
+  [void](Wait-For 30 { (Invoke-Page $page "document.querySelector('#appVersion').textContent") -match '\d' })
+  Push-InPage $page 'nav button[data-page="wallpapers"]'
+  if (-not (Wait-For 60 { (Invoke-Page $page "document.querySelector('#wpNow').hidden") -eq 'false' })) { throw "the tab has no answer: $(Invoke-Page $page 'rgb.wallpapers.get()')" }
+}
+# What the tab says.
+function Read-Tab {
+  Invoke-Page $page @'
+(() => { const text = (e, s) => { const x = e.querySelector(s); return x && !x.hidden ? x.textContent.trim() : '' };
+  return {
+    rows: [...document.querySelectorAll('.wp-now-row')].map((r) => ({ title: text(r, 'b'), said: text(r, '.wp-said'), state: r.querySelector('.status-dot').className.replace('status-dot', '').trim(), again: !!r.querySelector('.wp-again') })),
+    message: text(document, '#wpMsg'),
+    notes: ['wpNoPlayer', 'wpEngineRuns', 'wpNoEngine', 'wpEmpty'].filter((id) => !document.getElementById(id).hidden).join(' '),
+    monitors: [...document.querySelectorAll('#wpMonitors:not([hidden]) button')].map((b) => b.textContent),
+  } })()
+'@ | ConvertFrom-Json
+}
+function Read-Rows { @((Read-Tab).rows | ForEach-Object { "$($_.title): $($_.said)" }) -join ' / ' }
+function Get-Cards {
+  $cards = Invoke-Page $page @'
+[...document.querySelectorAll('.wp-card')].map((c) => ({ title: c.querySelector('.wp-title').textContent, kind: c.querySelector('.wp-kind').textContent,
+  why: (c.querySelector('.wp-why') || {}).textContent || '', can: c.querySelector('.wp-play').getAttribute('aria-disabled') !== 'true',
+  picture: (c.querySelector('img') || {}).naturalWidth || 0 }))
+'@ | ConvertFrom-Json
+  $cards | ForEach-Object { $_ }
+}
+function Search-Tab($title) {
+  [void](Invoke-Page $page "(() => { const s = document.querySelector('#wpSearch'); s.value = '$title'; s.dispatchEvent(new Event('input', { bubbles: true })); })()")
+}
+function Push-Tab($selector) {
+  [void](Invoke-Page $page "document.querySelector('$selector').scrollIntoView({ block: 'nearest' })")
+  Push-InPage $page $selector
+}
+# Clicks a wallpaper, found by its title.
+function Select-Wallpaper($title) {
+  Search-Tab $title
+  $cards = @(Get-Cards)
+  if ($cards.Count -ne 1) { throw "$($cards.Count) wallpapers match $title" }
+  Push-Tab '.wp-card .wp-play'
+}
+# Waits until the tab says this of the only wallpaper.
+function Wait-State($title, $state, [int]$seconds = 40) {
+  Wait-For $seconds { $rows = @((Read-Tab).rows); if ($rows.Count -eq 1 -and $rows[0].title -eq $title -and $rows[0].state -eq $state) { $rows[0] } }
+}
+function Update-Library {
+  Push-Tab '#wpRescan'
+  [void](Wait-For 20 { (Invoke-Page $page "document.querySelector('#wpRescan').disabled") -eq 'false' })
+}
+
+# ---- What is on the screen ----
+# Hides what is in front of the desktop, the app too, looks for the color, and
+# brings the app back.
+function Test-Seen($what, $color, [int]$off = 12) {
+  $window = if ($app) { Get-VisibleWindow $app.ProcessId }
+  [void][Desktop]::Clear()
+  $seen = Wait-For 40 { $part = Get-Share $color $off; if ($part -gt 60) { $part } }
+  if (-not $seen) { $seen = Get-Share $color $off }
+  Copy-Item (Join-Path $Out 'wallpaper.png') (Join-Path $Out "$($what -replace '\W+', '-').png") -Force
+  if ($window) {
+    [Desktop]::Unhide($window)
+    Start-Sleep 1
   }
-  throw "Explorer doesn't run without admin rights"
+  Check "${what}: can be seen" ($seen -gt 60) "$seen% of the screen in its color, the middle is $middle"
 }
+# The one player that runs now, with all that can be said about it.
+function Test-Player($what, [switch]$Again) {
+  $found = @(Get-Player)
+  Check "${what}: one player, the bundled one" ($found.Count -eq 1 -and $found[0].Path -eq $player) "$($found.Id) $($found.Path)"
+  if (-not $found) { return }
+  $id = $found[0].Id
+  $window = Wait-For 30 { Get-WallpaperWindow $id }
+  Check "${what}: its window is behind the icons" $window $(if ($window) { [Desktop]::Path($window) -join ' < ' } else { ([Desktop]::WindowsOf($id) | ForEach-Object { [Desktop]::Path($_) -join ' < ' }) -join '; ' })
+  if ($window) { Check "${what}: it fills the screen" ("$([Native]::RectOf($window))" -eq "0,0 $([Desktop]::Screen())") "$([Native]::RectOf($window)), the screen has $([Desktop]::Screen())" }
+  if ($Again) { return $found[0] }
+  $family = @(Get-Family $id)
+  $high = @($family | Where-Object { [Desktop]::Integrity($_.ProcessId) -ne 8192 -and $_.Name -ne 'msedgewebview2.exe' -or [Desktop]::Integrity($_.ProcessId) -gt 8192 })
+  Check "${what}: nothing of it is admin" ([Desktop]::Integrity($id) -eq 8192 -and -not [Native]::IsElevated($id) -and $high.Count -eq 0) `
+    "integrity level $([Desktop]::Integrity($id)), $($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
+  $found[0]
+}
+# Memory, and how much of one processor core is used, over ten seconds.
+function Show-Load($what, [int]$id) {
+  Show-Memory $what $id
+  $used = { (Get-Family $id | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
+  $before = & $used
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  Start-Sleep 10
+  Write-Host ('  processor: {0}: {1:N1}% of one core (of {2})' -f $what, (100 * ((& $used) - $before) / $watch.Elapsed.TotalMilliseconds), $env:NUMBER_OF_PROCESSORS)
+}
+function Show-PlayerLogs {
+  foreach ($log in Get-ChildItem $data -Filter 'wallpaper-*.log') { Write-Host "  $($log.Name):"; Show-Log $log.Name }
+}
+function Get-Starts { @((Read-Log 'app.log') -match ' wallpaper player started on ').Count }
 
 $parts = [ordered]@{
   'install' = {
+    New-Library
+    # The user's own files, as if they had been chosen in the dialog.
+    Write-Text (Join-Path $data 'settings.json') (@{ wallpapers = @{ own = @($pictureFile, $brokenFile) } } | ConvertTo-Json -Depth 5)
     $code = Invoke-Setup $New '/S'
     Check 'installed' ($code -eq 0 -and (Test-Path $exe)) "exit code $code, $setupSeconds s"
     $files = @(Get-ChildItem (Split-Path -Parent $player) -Recurse -File)
     Check 'the player is there, with its license and notices' ((($files.Name | Sort-Object) -join ' ') -eq 'frame-tools.exe libmpv-2.dll LICENSE.txt THIRD_PARTY_NOTICES.txt') `
       (($files | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Length }) -join ', ')
-    Check 'the shipped exe can''t be told to play something' (-not (Select-String -LiteralPath $exe -Pattern 'RGB_STUDIO_WALLPAPER' -SimpleMatch -Quiet)) 'searched the exe'
-    Check 'the test build can (so the search works)' (Select-String -LiteralPath $Smoke -Pattern 'RGB_STUDIO_WALLPAPER' -SimpleMatch -Quiet)
+    Check 'the shipped exe can''t be given a monitor that isn''t there' (-not (Select-String -LiteralPath $exe -Pattern 'RGB_STUDIO_SECOND_MONITOR' -SimpleMatch -Quiet)) 'searched the exe'
+    Check 'the test build can (so the search works)' (Select-String -LiteralPath $Smoke -Pattern 'RGB_STUDIO_SECOND_MONITOR' -SimpleMatch -Quiet)
     Copy-Item $Smoke $exe -Force
-  }
-  'before there is a desktop' = {
+    Check 'no player has ever run here' (-not (Test-Path $browsers) -and -not (Test-Path (Join-Path $env:LOCALAPPDATA 'frame-rust'))) $browsers
     $shell = [Desktop]::Shell()
     Note "Explorer is process $shell, elevated $([Native]::IsElevated($shell)), integrity level $([Desktop]::Integrity($shell))"
     Stop-Desktop
-    $env:RGB_STUDIO_WALLPAPER = $wallpaper
-    [void](Start-App $exe '--minimized')
-    $env:RGB_STUDIO_WALLPAPER = $null
-    $script:app = Wait-For 30 { Get-MainApp $exe }
-    Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
-    Check 'the app waits for the desktop' (Wait-For 60 { (Read-Log 'app.log') -match ' wallpaper 1: waiting for the desktop$' }) ((Read-Log 'app.log') -match 'wallpaper \d:')
-    Check 'no player runs' (-not (Get-Player))
-  }
-  'a wallpaper' = {
     $shell = Start-Desktop
     Check 'Explorer runs as on an ordinary PC' ([Desktop]::Integrity($shell) -eq 8192 -and -not [Native]::IsElevated($shell)) "integrity level $([Desktop]::Integrity($shell))"
-    $found = Wait-For 30 { Get-Player }
-    Check 'the player runs' (@($found).Count -eq 1 -and $found.Path -eq $player) "$($found.Id) $($found.Path)"
-    if (-not $found) { return }
-    Check 'the player is not admin' ([Desktop]::Integrity($found.Id) -eq 8192 -and -not [Native]::IsElevated($found.Id)) "integrity level $([Desktop]::Integrity($found.Id)), elevated $([Native]::IsElevated($found.Id))"
-    $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $window = Wait-For 30 { Get-WallpaperWindow $found.Id }
-    Check 'its window is in the desktop''s' $window $(if ($window) { [Desktop]::Path($window) -join ' < ' } else { ([Desktop]::WindowsOf($found.Id) | ForEach-Object { [Desktop]::Path($_) -join ' < ' }) -join '; ' })
-    if ($window) { Check 'it fills the screen' ("$([Native]::RectOf($window))" -eq "$($screen.X),$($screen.Y) $($screen.Width)x$($screen.Height)") "$([Native]::RectOf($window)), the screen has $($screen.Width)x$($screen.Height)" }
-    # The runner's console, for one.
-    Note "hidden, as they are in front of it: $([Desktop]::Clear() -join '; ')"
-    $seen = Wait-For 60 { $part = Get-Share $pink; if ($part -gt 60) { $part } }
-    if (-not $seen) { $seen = Get-Share $pink }
-    Check 'it can be seen' ($seen -gt 60) "$seen% of the screen"
-    Check 'what the player says is kept' ((Read-Log 'wallpaper-1.log') -match 'wallpaper running') ((Read-Log 'wallpaper-1.log') -join ' / ')
-    $family = @(Get-Family $found.Id)
-    Show-Memory 'player with a picture' $found.Id
-    $high = @($family | Where-Object { [Desktop]::Integrity($_.ProcessId) -gt 8192 })
-    Check 'nothing that it started is admin' ($high.Count -eq 0) "$($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
+  }
+  'the library' = {
+    Open-App
+    Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
+    $cards = @(Wait-For 20 { $all = @(Get-Cards); if ($all.Count -and -not ($all | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and -not $_.picture })) { $all } })
+    Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 11) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
+    Check 'their pictures are shown' ($cards.Count -and -not ($cards | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and $_.picture -ne 96 })) (($cards | ForEach-Object { "$($_.title) $($_.picture)" }) -join ', ')
+    $why = { param($title) ($cards | Where-Object { $_.title -eq $title -and -not $_.can }).why }
+    Check 'a program can''t be picked' ((& $why 'Smoke Program') -match 'program') (& $why 'Smoke Program')
+    Check 'half of a download can''t' ((& $why 'Smoke Half') -match 'downloading') (& $why 'Smoke Half')
+    Check 'a scene needs Wallpaper Engine' ((& $why 'Smoke Scene') -match 'Needs Wallpaper Engine' -and (Read-Tab).notes -eq 'wpNoEngine') "$(& $why 'Smoke Scene'); shown: $((Read-Tab).notes)"
+    Search-Tab 'Smoke Program'
+    Push-Tab '.wp-card .wp-play'
+    Start-Sleep 2
+    Check 'nothing runs as long as nothing is picked' (-not (Get-Player) -and (Get-Starts) -eq 0 -and @((Read-Tab).rows).Count -eq 0) 'no player'
 
-    Check 'it is still the same one' (@(Get-Player).Count -eq 1 -and (Get-Player).Id -eq $found.Id) "process $((Get-Player).Id)"
-    $said = @((Read-Log 'app.log') -match ' wallpaper 1: started')[-1]
-    Check 'it has the rights that Explorer has here' ($said -match ', lowered: false$') $said
+    New-Item -ItemType Directory -Force -Path "$engine\assets" | Out-Null
+    Update-Library
+    Search-Tab 'Smoke'
+    $cards = @(Get-Cards)
+    Check 'with the engine''s folder, scenes and presets of another library can be picked' (@($cards | Where-Object { $_.title -in 'Smoke Scene', 'Smoke Preset' -and $_.can }).Count -eq 2 -and (Read-Tab).notes -eq '') (($cards | Where-Object { -not $_.can } | ForEach-Object { "$($_.title): $($_.why)" }) -join ', ')
+    Show-Load 'the app, window open' $app.ProcessId
+  }
+  # The first WebView2 player here ever: nobody has made its folder.
+  'a picture of the user''s own' = {
+    Select-Wallpaper 'llpaper'
+    $title = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
+    Check 'the tab says that it plays' (Wait-State $title 'on') (Read-Rows)
+    $script:last = Test-Player 'picture'
+    Test-Seen 'picture' $colors.picture
+    $folder = @(Get-ChildItem $browsers -Directory -ErrorAction SilentlyContinue)
+    Check 'its browser has a folder of its own' ($folder.Count -eq 1 -and $folder[0].Name -match '^wallpaper-[0-9a-f]{16}$' -and (Test-Path (Join-Path $folder[0].FullName 'EBWebView'))) ($folder.FullName -join ', ')
+    Check 'and not the one that all players share' (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'frame-rust\webview-media\EBWebView'))) 'frame-rust\webview-media isn''t used'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    foreach ($one in @($browsers) + @($folder.FullName)) {
+      $id = Start-WithoutAdmin "cmd.exe /d /c echo x > `"$one\smoke.txt`""
+      [void](Wait-For 20 { -not (Get-Process -Id $id -ErrorAction SilentlyContinue) })
+      $owner = (Get-Acl -LiteralPath $one).Owner
+      Check "$(Split-Path -Leaf $one) belongs to the user, who can write to it without admin rights" ($owner -eq $me -and (Test-Path "$one\smoke.txt")) $owner
+      Remove-Item "$one\smoke.txt" -ErrorAction SilentlyContinue
+    }
+    Start-Sleep 5
+    Show-Load 'the player, with a picture' $last.Id
+  }
+  'a video' = {
+    $before = $last
+    Select-Wallpaper 'Smoke Video'
+    Check 'the tab says that it plays' (Wait-State 'Smoke Video' 'on') (Read-Rows)
+    Check 'the one before it has ended' (-not (Get-Process -Id $before.Id -ErrorAction SilentlyContinue)) "process $($before.Id)"
+    $script:last = Test-Player 'video'
+    Test-Seen 'video' $colors.video 60
+    Show-PlayerLogs
+    Show-Load 'the player, with a video' $last.Id
+    Show-Load 'the app, window open, with a video' $app.ProcessId
+  }
+  'a web page' = {
+    Select-Wallpaper 'Smoke Page'
+    Check 'the tab says that it plays' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    $script:last = Test-Player 'web page'
+    Test-Seen 'web page' $colors.web
+    Show-PlayerLogs
+  }
+  'a preset' = {
+    Select-Wallpaper 'Smoke Preset'
+    Check 'the tab says that it plays' (Wait-State 'Smoke Preset' 'on') (Read-Rows)
+    $script:last = Test-Player 'preset'
+    Test-Seen 'preset' $colors.preset
+  }
+  'a scene' = {
+    Select-Wallpaper 'Smoke Scene'
+    Check 'the tab says that it plays' (Wait-State 'Smoke Scene' 'on') (Read-Rows)
+    $script:last = Test-Player 'scene'
+    Test-Seen 'scene' $colors.scene
+    Show-PlayerLogs
+  }
+  'settings' = {
+    Select-Wallpaper 'Smoke Video'
+    [void](Wait-State 'Smoke Video' 'on')
+    $first = Get-Player
+    $line = (Get-CimInstance Win32_Process -Filter "ProcessId = $($first.Id)").CommandLine
+    Check 'a video is silent at first' ($line -match 'run-video' -and $line -notmatch '--unmute') $line
+    Push-Tab 'label[for=wpMuted]'
+    $line = Wait-For 20 { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -match '--unmute' } }
+    Check 'the switch gives it its sound' $line $line
+    Push-Tab 'label[for=wpMuted]'
+    [void](Wait-For 20 { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -notmatch '--unmute' } })
+    Check 'it still plays' (Wait-State 'Smoke Video' 'on') (Read-Rows)
+  }
+  'another resolution' = {
+    $was = [Desktop]::Screen()
+    $other = [Desktop]::Screens() | Where-Object { $_ -ne $was -and [int]($_ -split 'x')[0] -ge 800 } | Select-Object -Last 1
+    if (-not $other) { Note "this screen only has $([Desktop]::Screens() -join ', ')"; return }
+    $before = Get-Player
+    $code = [Desktop]::SetScreen($other)
+    if ($code -ne 0) { Note "Windows doesn't change it to $other ($code)"; return }
+    foreach ($size in $other, $was) {
+      if ($size -eq $was) { [void][Desktop]::SetScreen($was) }
+      $right = Wait-For 30 { $window = Get-WallpaperWindow (Get-Player | Select-Object -First 1).Id; if ($window -and "$([Native]::RectOf($window))" -eq "0,0 $size" -and [Desktop]::Screen() -eq $size) { $window } }
+      Check "with ${size}: it fills the screen" $right "the screen has $([Desktop]::Screen()), process $($before.Id), now $((Get-Player).Id)"
+      Test-Seen "with $size" $colors.video 60
+    }
+  }
+  'the page is unloaded' = {
+    $before = Get-Player
+    $window = Get-Window $app.ProcessId
+    Push-InPage $page '#winClose'
+    [void](Wait-For 10 { -not [Native]::IsWindowVisible($window) })
+    Close-Page $page
+    $global:page = $null
+    Check 'the page and its WebView2 are gone' (Wait-For 60 { -not (Get-WebViews $app.ProcessId | Where-Object { $_.ParentProcessId -eq $app.ProcessId }) -and -not (Get-Window $app.ProcessId) }) "$(@(Get-WebViews $app.ProcessId).Count) WebView2 processes"
+    Start-Sleep 5
+    Check 'the same player goes on' ((Get-Player).Id -eq $before.Id) "process $($before.Id), now $((Get-Player).Id)"
+    Test-Seen 'without the page' $colors.video 60
+    Show-Load 'the app in the tray, with a video' $app.ProcessId
+    [void](Start-App $exe)
+    [void](Wait-For 60 { Get-VisibleWindow $app.ProcessId })
+    Open-Tab
+    Check 'the page is back and knows of it' (Wait-State 'Smoke Video' 'on') (Read-Rows)
   }
   'the player is killed' = {
+    $title = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
+    Select-Wallpaper 'llpaper'
+    [void](Wait-State $title 'on')
     $first = Get-Player
+    [void](Wait-For 30 { @(Get-Family $first.Id).Count -ge 6 })
     $family = @(Get-Family $first.Id)
     Stop-Process -Id $first.Id -Force
+    Check 'the tab tells that it is being started' (Wait-State $title 'waiting' 5) (Read-Rows)
     $next = Wait-For 30 { Get-Player | Where-Object { $_.Id -ne $first.Id } }
     $left = @(Wait-Gone $family)
     Check 'all that it had started is gone' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
-    Check 'the app has started it again' (@($next).Count -eq 1) "process $($first.Id), then $($next.Id)"
-    Check 'and it plays, without admin rights' ((Wait-For 30 { Get-WallpaperWindow $next.Id }) -and [Desktop]::Integrity($next.Id) -eq 8192) "integrity level $([Desktop]::Integrity($next.Id))"
+    Check 'the app has started it again' (@($next).Count -eq 1 -and (Wait-State $title 'on')) "process $($first.Id), then $($next.Id)"
+    [void](Test-Player 'killed once')
+    Test-Seen 'killed once' $colors.picture
+
+    # Quick ends in a row: two more.
+    foreach ($n in 2, 3) {
+      $id = Wait-For 30 { (Get-Player).Id }
+      Stop-Process -Id $id -Force
+      [void](Wait-For 10 { -not (Get-Process -Id $id -ErrorAction SilentlyContinue) })
+    }
+    $row = Wait-State $title 'failed' 20
+    Check 'after three quick ends it has failed, with a reason' ($row -and $row.said -match '^Failed: .+' -and $row.again) (Read-Rows)
+    $starts = Get-Starts
+    Start-Sleep 15
+    Check 'and isn''t started any more' (-not (Get-Player) -and (Get-Starts) -eq $starts) "$starts starts so far"
+    Push-Tab '.wp-again'
+    Check 'Try again plays it' (Wait-State $title 'on') (Read-Rows)
+    [void](Test-Player 'tried again' -Again)
+    Test-Seen 'tried again' $colors.picture
+  }
+  'an item goes' = {
+    Select-Wallpaper 'Smoke Goes'
+    [void](Wait-State 'Smoke Goes' 'on')
+    $before = Get-Player
+    $folder = Join-Path $library "$workshop\1007"
+    # As Steam does when the user unsubscribes.
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    Note "deleted while it plays: $(if (Test-Path -LiteralPath $folder) { 'left are ' + ((Get-ChildItem -LiteralPath $folder -Name) -join ', ') } else { 'all of it' })"
+    Start-Sleep 5
+    Check 'it isn''t started again and again' (@(Get-Player).Count -le 1) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
+    Get-Player | Stop-Process -Force
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    $row = Wait-State '1007' 'failed' 30
+    if (-not $row) { $row = Wait-State 'Smoke Goes' 'failed' 5 }
+    Check 'then the tab says that it is gone' ($row.said -match 'gone|missing') (Read-Rows)
+    $starts = Get-Starts
+    Start-Sleep 12
+    Check 'and nothing is started' (-not (Get-Player) -and (Get-Starts) -eq $starts) "$starts starts so far"
+
+    Remove-Item -LiteralPath (Join-Path $library "$workshop\1008") -Recurse -Force
+    Select-Wallpaper 'Smoke Vanishes'
+    $said = Wait-For 10 { (Read-Tab).message }
+    Check 'one that went before it was picked: the tab says so' ($said -match 'Could not play Smoke Vanishes: .*gone') $said
+    Update-Library
+    Search-Tab 'Smoke'
+    Check 'after a Rescan both are out of the list' (-not (Get-Cards | Where-Object { $_.title -in 'Smoke Goes', 'Smoke Vanishes' })) ((Get-Cards | ForEach-Object title) -join ', ')
+  }
+  'broken files' = {
+    foreach ($title in 'broken video', 'Smoke Torn') {
+      Select-Wallpaper $title
+      $row = Wait-For 45 { $rows = @((Read-Tab).rows); if ($rows.Count -eq 1 -and $rows[0].title -eq $title -and $rows[0].state -eq 'failed') { $rows[0] } }
+      Note "${title}: $(Read-Rows)"
+      Show-PlayerLogs
+      Test-Seen "of $title (black)" ([Drawing.Color]::Black)
+    }
+  }
+  'Wallpaper Engine runs' = {
+    $stand = Join-Path $engine 'wallpaper64.exe'
+    Copy-Item "$env:SystemRoot\System32\PING.EXE" $stand
+    $process = Start-Process $stand '-n 600 127.0.0.1' -PassThru -WindowStyle Hidden
+    Update-Library
+    Check 'the tab says that both would draw on the desktop' (Wait-For 10 { (Read-Tab).notes -match 'wpEngineRuns' }) (Read-Tab).notes
+    Stop-Process -Id $process.Id -Force
+    [void](Wait-For 10 { -not (Get-Process wallpaper64 -ErrorAction SilentlyContinue) })
+    Update-Library
+    Check 'and not any more when it has ended' (Wait-For 10 { (Read-Tab).notes -notmatch 'wpEngineRuns' }) "shown: $((Read-Tab).notes)"
+  }
+  'Stop' = {
+    Select-Wallpaper 'Smoke Page'
+    [void](Wait-State 'Smoke Page' 'on')
+    $last = Get-Player
+    [void](Wait-For 30 { @(Get-Family $last.Id).Count -ge 6 })
+    $family = @(Get-Family $last.Id)
+    Push-Tab '#wpStop'
+    $left = @(Wait-Gone $family)
+    Check 'nothing of the player is left' ($family.Count -gt 1 -and $left.Count -eq 0 -and -not (Get-Player)) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
+    Check 'the tab says that nothing plays' (@((Read-Tab).rows).Count -eq 0) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
+    Start-Sleep 5
+    Check 'and none comes back' (-not (Get-Player))
+  }
+  'Explorer starts anew' = {
+    Select-Wallpaper 'Smoke Video'
+    [void](Wait-State 'Smoke Video' 'on')
+    foreach ($title in 'Smoke Video', 'Smoke Page') {
+      if ($title -ne 'Smoke Video') { Select-Wallpaper $title; [void](Wait-State $title 'on') }
+      $before = Get-Player
+      Stop-Desktop
+      $shell = Start-Desktop
+      Check "${title}: there is a new desktop" ([Desktop]::Integrity($shell) -eq 8192) "process $shell"
+      Start-Sleep 5
+      $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
+      Check "${title}: it is on the new desktop" $now "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
+      if ($title -eq 'Smoke Video') { Test-Seen 'new desktop with a video' $colors.video 60 } else { Test-Seen 'new desktop with a page' $colors.web }
+    }
+  }
+  # At logon the app can be faster than Explorer.
+  'before there is a desktop' = {
+    Close-Page $page
+    $global:page = $null
+    Stop-Process -Id $app.ProcessId -Force
+    Check 'the player ends with the app' (Wait-For 20 { -not (Get-Player) })
+    Stop-Desktop
+    $starts = Get-Starts
+    $lines = @(Read-Log 'app.log').Count
+    [void](Start-App $exe '--minimized')
+    $script:app = Wait-For 30 { Get-MainApp $exe }
+    [void](Wait-For 60 { @(Read-Log 'app.log' | Select-Object -Skip $lines) -match ' connected:' })
+    Start-Sleep 5
+    Check 'no player is started' (-not (Get-Player) -and (Get-Starts) -eq $starts) "$starts starts so far"
+    [void](Start-Desktop)
+    $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
+    Check 'once it is there, the wallpaper of the last time is shown again' $now "process $($now.Id)"
+    [void](Test-Player 'shown again')
+    Test-Seen 'shown again' $colors.web
   }
   'the app is killed' = {
     $last = Get-Player
-    # Its WebView2 has started its own programs by then.
     [void](Wait-For 30 { @(Get-Family $last.Id).Count -ge 6 })
     $family = @(Get-Family $last.Id)
     Stop-Process -Id $app.ProcessId -Force
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $gone = Wait-For 20 { -not (Get-Player) }
-    Check 'the player is gone' $gone "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+    Check 'the player is gone' (Wait-For 20 { -not (Get-Player) }) "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
     $left = @(Wait-Gone $family)
     Check 'and so is all that it had started' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
   }
-  'two wallpapers' = {
-    # Both on the only screen: the one that was put there last covers the other.
-    $env:RGB_STUDIO_WALLPAPER = "$wallpaper;$secondWallpaper"
-    [void](Start-App $exe '--minimized')
-    $env:RGB_STUDIO_WALLPAPER = $null
-    $script:app = Wait-For 30 { Get-MainApp $exe }
-    [void](Wait-For 60 { $all = @(Get-Player); $all.Count -eq 2 -and -not ($all | Where-Object { -not (Get-WallpaperWindow $_.Id) }) })
+  'without Show again' = {
+    Open-App
+    Check 'the wallpaper of the last time is there' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    Push-Tab 'label[for=wpStartup]'
+    [void](Wait-For 10 { (Read-Json 'settings.json').wallpapers.atStartup -eq $false })
+    Start-Sleep 2
+    Check 'switched off: it goes on' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+    [void](Wait-For 20 { -not (Get-Player) })
+    $starts = Get-Starts
+    Open-App
+    Start-Sleep 8
+    Check 'after the next start nothing is shown' (-not (Get-Player) -and (Get-Starts) -eq $starts -and @((Read-Tab).rows).Count -eq 0) "$starts starts so far, tab: $(Read-Rows)"
+    Push-Tab 'label[for=wpStartup]'
+    [void](Wait-For 10 { (Read-Json 'settings.json').wallpapers.atStartup -eq $true })
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+  }
+  'two monitors' = {
+    # Both players are on the only screen: the one that was put there last covers
+    # the other.
+    Write-Text $secondMonitor 'connected'
+    $env:RGB_STUDIO_SECOND_MONITOR = $secondMonitor
+    Open-App
+    $env:RGB_STUDIO_SECOND_MONITOR = $null
+    Check 'the tab lets the user choose one' (@((Read-Tab).monitors).Count -eq 3) ((Read-Tab).monitors -join ' | ')
+    Push-Tab '#wpMonitors button:nth-child(2)'
+    Select-Wallpaper 'llpaper'
+    [void](Wait-State ([IO.Path]::GetFileNameWithoutExtension($pictureFile)) 'on')
+    $first = Get-Player
+    [void](Wait-For 30 { Get-WallpaperWindow $first.Id })
+    Push-Tab '#wpMonitors button:nth-child(3)'
+    Select-Wallpaper 'Smoke Page'
+    [void](Wait-State 'Smoke Page' 'on')
+    $second = Get-Player | Where-Object { $_.Id -ne $first.Id }
+    Push-Tab '#wpMonitors button:nth-child(1)'
+    Check 'each has a player of its own' ($first -and $second -and (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "processes $($first.Id) and $($second.Id); $(Read-Rows)"
+    if (-not $second) { return }
     # Their WebView2 has started its own programs by then.
     Start-Sleep 10
-    $first, $second = Get-Player | Sort-Object StartTime
-    Check 'two players run' ($first -and $second) "process $($first.Id), then $($second.Id)"
-    if (-not $second) { return }
-    foreach ($one in $first, $second) {
-      $folders = @(Get-WebViews $one.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique)
-      $n = if ($one.Id -eq $first.Id) { 1 } else { 2 }
-      Check "player $n has a WebView2 of its own" (@(Get-Browser $one.Id).Count -ge 3) "$(@(Get-WebViews $one.Id).Count) processes"
-      Check 'in its own folder' ($folders.Count -eq 1 -and $folders[0] -like "$data\wallpaper-$n-webview\*") ($folders -join ', ')
+    $folders = foreach ($one in $first, $second) {
+      Get-WebViews $one.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique
     }
-    $usual = Join-Path $env:LOCALAPPDATA 'frame-rust\webview-media\EBWebView'
-    Check 'and not in the one that all players share' (-not (Test-Path $usual)) $usual
+    Check 'and each a WebView2 of its own' (@($folders).Count -eq 2 -and @($folders | Sort-Object -Unique).Count -eq 2 -and -not ($folders | Where-Object { $_ -notlike "$browsers\wallpaper-*\*" })) ($folders -join ', ')
 
     $window = Get-WallpaperWindow $second.Id
     $browser = @(Get-Browser $second.Id)
@@ -260,22 +544,29 @@ $parts = [ordered]@{
     Check 'and with its window' ($window -and (Get-WallpaperWindow $second.Id) -eq $window) $(if ($window) { [Desktop]::Path($window) -join ' < ' })
     # The first one has been put in front of it again.
     if ($over) { [Desktop]::Hide($over) }
-    [void][Desktop]::Clear()
-    $seen = Wait-For 20 { $part = Get-Share $green; if ($part -gt 60) { $part } }
-    if (-not $seen) { $seen = Get-Share $green }
-    Copy-Item (Join-Path $Out 'wallpaper.png') (Join-Path $Out 'second-wallpaper.png')
-    Check 'it can still be seen' ($seen -gt 60) "$seen% of the screen"
-    Stop-Process -Id $app.ProcessId -Force
-    Check 'both end with the app' (Wait-For 20 { -not (Get-Player) })
-  }
-  'the log' = { Test-AppLog 0 'wallpaper \d: (waiting for the desktop|started, lowered: false|ended with Some\(-?1\))$|no tray icon' }
-}
+    Test-Seen 'second wallpaper' $colors.web
 
-foreach ($picture in @($wallpaper, $pink), @($secondWallpaper, $green)) {
-  $drawing = New-Object Drawing.Bitmap 640, 400
-  [Drawing.Graphics]::FromImage($drawing).Clear($picture[1])
-  $drawing.Save($picture[0])
-  $drawing.Dispose()
+    Remove-Item $secondMonitor
+    [Desktop]::TellOfMonitors()
+    Check 'the second monitor is unplugged: its player ends' (Wait-For 20 { -not (Get-Process -Id $second.Id -ErrorAction SilentlyContinue) }) "left: $((Get-Player).Id)"
+    Start-Sleep 3
+    Check 'and the first goes on' ((Get-Player).Id -eq $next.Id) (Read-Rows)
+    Write-Text $secondMonitor 'connected'
+    [Desktop]::TellOfMonitors()
+    Check 'it is back: so is its wallpaper' (Wait-For 30 { @(Get-Player).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
+    Push-Tab '#wpStop'
+    Check 'Stop all ends both' (Wait-For 20 { -not (Get-Player) }) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
+    $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })
+    Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+  }
+  'the log' = { Test-AppLog 0 'wallpaper player (started on \S+: \w+|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |no tray icon' }
+}
+# The parts of a player's WebView2 that show the page: the browser and those that
+# draw. Others come and go.
+function Get-Browser([int]$id) {
+  @(Get-WebViews $id | Where-Object { $_.CommandLine -notmatch '--type=' -or $_.CommandLine -match '--type=(renderer|gpu-process)' })
 }
 
 foreach ($name in $parts.Keys) {
@@ -283,13 +574,13 @@ foreach ($name in $parts.Keys) {
   try { & $parts[$name] }
   catch {
     Check 'went through to the end' $false "$_ $($_.ScriptStackTrace)"
-    try { Save-Screenshot (Join-Path $Out "failed-$($name -replace ' ', '-').png") } catch { }
+    if ($page) { try { Note (Read-Tab | ConvertTo-Json -Depth 4 -Compress) } catch { } }
+    try { Save-Screenshot (Join-Path $Out "failed-$($name -replace '\W+', '-').png") } catch { }
   }
 }
-foreach ($name in 'app.log', 'wallpaper-1.log', 'wallpaper-2.log') {
-  Write-Host "  ${name}:"
-  Show-Log $name
-}
+Write-Host '  app.log:'
+Show-Log 'app.log'
+Show-PlayerLogs
 Copy-Item (Join-Path $data '*.log') $Out
 Stop-Everything
 Complete-Tests $Out
