@@ -98,9 +98,15 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: for-the-tests
-          path: |
-            dist/win-unpacked
-            smoke-build
+          path: dist/win-unpacked
+          if-no-files-found: error
+          retention-days: 1
+      # Any program can drive its page and choose its next installer.
+      - name: Hand over the test build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TEST-BUILD-never-install-or-share
+          path: smoke-build
           if-no-files-found: error
           retention-days: 1
 
@@ -134,7 +140,7 @@ jobs:
           if ($have -ne $expected) { throw "v1.1.1's setup is $have, not $expected" }
           "v1.1.1's setup matches its checksum: $expected"
       - name: Update from v1.1.1
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built\dist\win-unpacked -Out results
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built -Out results
       - name: Keep the logs and pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,10 +163,10 @@ jobs:
           path: new
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: for-the-tests
-          path: built
+          name: TEST-BUILD-never-install-or-share
+          path: test-build
       - name: Look into the running app
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-window.ps1 -New new\RGB-Studio-Setup.exe -Smoke built\smoke-build\rgb-studio.exe -Out results
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-window.ps1 -New new\RGB-Studio-Setup.exe -Smoke test-build\rgb-studio.exe -Out results
       - name: Keep the logs and pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

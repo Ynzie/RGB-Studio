@@ -141,14 +141,14 @@ function Check($what, $ok, $found = '') {
   Write-Host ('  {0} {1}{2}' -f $(if ($ok) { 'ok:    ' } else { 'FAILED:' }), $what, $(if ($found) { " -> $found" }))
   [void]$global:results.Add([pscustomobject]@{ case = $global:case; ok = $ok; check = $what; found = $found })
 }
-# Ends the script, with 1 if something failed.
+# Ends the script, with 1 if something failed or nothing was looked at.
 function Complete-Tests($out) {
   $global:results | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $out 'results.json') -Encoding UTF8
   $bad = @($global:results | Where-Object { -not $_.ok })
   Write-Host ''
   Write-Host "$($global:results.Count) checks, $($bad.Count) failed"
   foreach ($one in $bad) { Write-Host "  FAILED: $($one.case): $($one.check) -> $($one.found)" }
-  exit [int]($bad.Count -gt 0)
+  exit [int]($bad.Count -gt 0 -or $global:results.Count -eq 0)
 }
 # Waits until the block gives something, and returns that (or nothing).
 function Wait-For([int]$seconds, [scriptblock]$what) {

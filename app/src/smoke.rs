@@ -1,6 +1,8 @@
 //! What tools\smoke-window.ps1 needs to look into the running app. Only in the
 //! build it makes for itself (cargo feature "smoke-test"), never in the one
-//! that people get: anyone could drive the page through this port.
+//! that people get. Any program could drive the page through this port and,
+//! worse, name a program of its own in RGB_STUDIO_SETUP and
+//! RGB_STUDIO_SETUP_SHA256, which the next update would then start as admin.
 
 use rgb_core::updater::Installer;
 use std::env;

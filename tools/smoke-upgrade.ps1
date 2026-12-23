@@ -62,6 +62,13 @@ function Test-UserData {
     ((Get-Content (Join-Path $data 'profiles.json') -Raw) -ceq $profiles -and (Get-Content (Join-Path $data 'peripheral-backups\demo-mouse.json') -Raw) -ceq $backup)
 }
 
+# Starts v1.1.1 with a debugging port and returns its page.
+function Open-OldPage($exe) {
+  [void](Start-App $exe '--remote-debugging-port=9333')
+  $page = Open-Page 9333 'file:///*index.html*' 90
+  if (-not $page) { throw "v1.1.1's page didn't open" }
+  $page
+}
 # Installs v1.1.1 and lets it run once: it makes its scheduled task and stores the
 # overlay's layout in its browser storage itself.
 function Install-Old($arguments, $folder, [bool]$atLogon) {
@@ -69,9 +76,7 @@ function Install-Old($arguments, $folder, [bool]$atLogon) {
   $exe = Join-Path $folder 'RGB Studio.exe'
   Check 'v1.1.1 is installed' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $folder 'resources\app.asar'))) "exit code $code, $((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion) in $folder, $setupSeconds s"
   Write-UserData $atLogon
-  [void](Start-App $exe '--remote-debugging-port=9333')
-  $page = Open-Page 9333 'file:///*index.html*' 90
-  if (-not $page) { throw "v1.1.1's page didn't open" }
+  $page = Open-OldPage $exe
   $stored = Invoke-Page $page "(localStorage.setItem('lcdOverlayLayout.v1', '$layout'), JSON.parse(localStorage.getItem('lcdOverlayLayout.v1')).elements.length)"
   Close-Page $page
   # Chromium writes it to the disk some seconds later.
@@ -156,6 +161,8 @@ $cases = [ordered]@{
   'per-user' = {
     # v1.1.1 keeps running, with its helpers: the installer has to close it.
     Install-Old '/S /currentuser' $ownFolder $true
+    $old = Get-MainApp (Join-Path $ownFolder 'RGB Studio.exe')
+    Check 'v1.1.1 is running when the update starts' ($old -and @(Get-App).Count -gt 1) "$(@(Get-App).Count) processes, the first is $($old.ProcessId)"
     $before = Update-ToNew
     Test-New $ownFolder 'HKCU' $true $before
     Test-Overlay
@@ -175,7 +182,9 @@ $cases = [ordered]@{
     # Without "Start with Windows", and the user has deleted the desktop shortcut.
     Install-Old "/S /currentuser /D=$oddFolder" $oddFolder $false
     Stop-Everything
-    Get-Links 'desktop' | ForEach-Object { Remove-Item -LiteralPath $_.Path }
+    $links = @(Get-Links 'desktop')
+    Check 'v1.1.1 had a desktop shortcut to delete' ($links.Count -eq 1) $links.Path
+    $links | ForEach-Object { Remove-Item -LiteralPath $_.Path }
     $before = Update-ToNew
     Test-New $oddFolder 'HKCU' $false $before -desktop 'none'
     Test-Overlay
@@ -208,6 +217,46 @@ $cases = [ordered]@{
     Check 'the app was started anew' ($second -and $second.ProcessId -ne $first.ProcessId) "process $($first.ProcessId), then $($second.ProcessId)"
     Test-Uninstall $ownFolder
   }
+  'going-back' = {
+    # Someone who doesn't like the new version uninstalls it and gets the old one.
+    Install-Old '/S /currentuser' $ownFolder $true
+    Stop-Everything
+    $before = Update-ToNew
+    Test-New $ownFolder 'HKCU' $true $before
+    Test-Overlay
+    Test-Uninstall $ownFolder
+    $exe = Join-Path $ownFolder 'RGB Studio.exe'
+    $code = Invoke-Setup $Old '/S /currentuser'
+    $entries = @(Get-Entries)
+    Check 'back: one entry in Windows'' list of apps, of v1.1.1' ($code -eq 0 -and $entries.Count -eq 1 -and $entries[0].Hive -eq 'HKCU' -and $entries[0].Version -like '1.1*') `
+      "exit code $code, $($entries | ForEach-Object { "$($_.Hive) $($_.Version) $($_.Uninstall)" })"
+    $before = @(Read-Log 'app.log').Count
+    $page = Open-OldPage $exe
+    $app = Get-MainApp $exe
+    Check 'back: v1.1.1 runs, with its window' ($app -and (Wait-For 60 { Get-VisibleWindow $app.ProcessId })) "$((Get-Item $exe).VersionInfo.ProductVersion), $(@(Get-App).Count) processes"
+    [void](Wait-For 90 { @(Read-Log 'app.log' | Select-Object -Skip $before) -match ' connected:' })
+    [void](Wait-For 30 { (Invoke-Page $page "document.querySelector('#connLabel').textContent") -match 'Connected' })
+    $label = Invoke-Page $page "document.querySelector('#connLabel').textContent"
+    Check 'back: its page is connected' ($label -match 'Connected') $label
+    # As v1.1.1 itself has them, and then in the files.
+    $answer = Invoke-Page $page 'window.rgb.getSettings()'
+    $settings = $answer | ConvertFrom-Json
+    Check 'back: v1.1.1 has the settings' ($settings.theme -eq 'kara' -and $settings.autoStart -eq $true -and (ConvertTo-Json $settings.periphMacros -Compress -Depth 5) -ceq $macros) $answer
+    $answer = Invoke-Page $page 'window.rgb.loadProfiles()'
+    Check 'back: v1.1.1 has the profile' ($answer -match '"Night"') $answer
+    Test-UserData
+    $answer = Invoke-Page $page "localStorage.getItem('lcdOverlayLayout.v1')"
+    $have = if ($answer) { $answer | ConvertFrom-Json }
+    $expected = $layout | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 5
+    Check 'back: v1.1.1 has its overlay layout' ($have -and ($have | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 5) -ceq $expected) $have
+    Close-Page $page
+    $task = Wait-For 60 { Get-Task }
+    Check 'back: v1.1.1 has its scheduled task' ($task.Actions[0].Execute -eq $exe) $task.Actions[0].Execute
+    foreach ($place in 'Start menu', 'desktop') {
+      $links = @(Get-Links $place)
+      Check "back: exactly one $place shortcut" ($links.Count -eq 1 -and $links[0].Target -eq $exe) ($links | ForEach-Object { "$($_.Path) to $($_.Target)" })
+    }
+  }
   # Last, as it changes the machine for all others.
   'webview2-missing' = {
     $client = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -217,7 +266,7 @@ $cases = [ordered]@{
       $code = Invoke-Setup $setup.FullName '--uninstall --msedgewebview --system-level --force-uninstall'
       Note "tried to remove WebView2 $before with $($setup.FullName): exit code $code"
     }
-    if ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]') { Note 'WebView2 can''t be removed here, so its installation is not tried'; return }
+    if ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]') { Check 'WebView2 is gone, so that the installer has to get it' $false "$((Get-ItemProperty $client).pv) is still there"; return }
     Write-UserData $true
     $before = Update-ToNew
     Check 'Microsoft''s setup has installed WebView2 for all users' ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]' -and (Read-Log 'install.log') -match 'WebView2 [\d.]+ is there now \(0\)') ((Read-Log 'install.log') -match 'WebView2')

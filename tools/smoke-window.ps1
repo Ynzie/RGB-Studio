@@ -36,8 +36,9 @@ function Read-Page($script, $wanted = '.', [int]$seconds = 30) {
   $answer = Wait-For $seconds { $got = Invoke-Page $page $script; if ($got -match $wanted) { $got } }
   if ($answer) { $answer } else { Invoke-Page $page $script }
 }
+function Get-BadMessages { @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' }) }
 function Test-Messages($when) {
-  $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })
+  $bad = @(Get-BadMessages)
   Check "no error in the page's console, no CSP message: $when" ($bad.Count -eq 0) $(if ($bad) { $bad -join ' / ' } else { "$($page.Messages.Count) messages" })
 }
 
@@ -175,9 +176,14 @@ function Test-Page($app) {
   Check 'the remembered LCD picture is shown' ($answer -eq '64') "width $answer"
   Test-Messages 'after all commands'
 
-  # These two are refused, and the browser says so in the console.
+  # These are refused, and the browser says so in the console. If that didn't
+  # arrive here, the checks for a page without messages would mean nothing.
   $answer = Invoke-Page $page $picture.Replace('{0}', (Join-Path $env:SystemRoot 'Web\Wallpaper\Windows\img0.jpg').Replace('\', '\\'))
   Check 'another picture on the disk is refused' ($answer -eq '"refused"') $answer
+  $answer = Invoke-Page $page $picture.Replace("rgb.fileUrl('{0}')", "'https://example.com/a.png'")
+  Check 'a picture from elsewhere is refused' ($answer -eq '"refused"') $answer
+  $said = Wait-For 10 { [void](Invoke-Page $page '1'); $bad = @(Get-BadMessages); if ($bad -match 'img0' -and $bad -match 'Content Security Policy') { $bad } }
+  Check 'both are errors in the console, so those would be seen' $said $(if ($said) { $said -join ' / ' } else { "only: $($page.Messages -join ' / ')" })
   $answer = Invoke-Page $page "(location.href = 'https://example.com/', new Promise((done) => setTimeout(() => done(location.href), 2000)))"
   Check 'the page can''t go elsewhere' ($answer -match 'tauri\.localhost') $answer
   $page.Messages.Clear()
