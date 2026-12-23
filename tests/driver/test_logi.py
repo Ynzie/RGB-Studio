@@ -750,6 +750,20 @@ class Saving(DriverTest):
                 self.assertTrue((self.restore() if then == "restore" else self.save(cableHz=1000))["ok"])
                 self.assertEqual((self.changed(), self.sim.sectors[2], self.sim.current), ({}, second, 1))
 
+    def test_a_save_that_broke_off_in_a_macro_is_restored_on_its_profile(self):
+        self.full_of_foreign_macros()
+        before = dict(self.sim.sectors)
+        self.sim.current = 2
+        self.save(cableHz=250)
+        second = self.sim.sectors[2]
+        self.sim.current = 1
+        self.once(ONBOARD, 6, lambda sim: setattr(sim, "asleep_until", None), sector=15)
+        self.assertFalse(self.save(buttons=self.buttons(b3=self.MACRO))["ok"])
+        self.sim.asleep_until, self.sim.current = 0, 2
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual(self.sim.sectors, {**before, 2: second})
+        self.assertEqual(self.sim.current, 1)
+
     def test_macros_can_be_changed_for_ever_beside_blank_profiles(self):
         self.sim.sectors.update({k: blank() for k in range(2, 6)})
         for ms in range(1, 30):

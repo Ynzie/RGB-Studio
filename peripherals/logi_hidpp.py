@@ -791,7 +791,7 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
         cur_chunk += code
     chunks.append(cur_chunk)
     if desc["format"] == 7:
-        return _write_macros7(m, i, desc, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix)
+        return _write_macros7(m, i, desc, old, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix)
     # Pick sectors: this profile's old macro sectors / ours first, then blank ones from the top.
     last = max(desc["sectors"], 2) - 1
     picks = []
@@ -823,7 +823,7 @@ def _macro_sector(chunk, size, order):
     return bytes(data)
 
 
-def _write_macros7(m, i, desc, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix):
+def _write_macros7(m, i, desc, old, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix):
     """Format 7: into sectors that nothing uses, so that the profile and its
     macros stay whole until the new profile is written. The ones it uses now are
     taken only when there are no others."""
@@ -843,6 +843,7 @@ def _write_macros7(m, i, desc, cur, chunks, where, mine, reserved, unsure, backu
             raise HidppError("no free space in the mouse's memory for macros")
         picks.append(s)
     # All have their place, so from here on it is written.
+    _unfinished[mouse_id(m, 7), cur] = old
     for s, chunk in zip(picks, chunks):
         data = _macro_sector(chunk, size, ">")
         if held[s] != data:
