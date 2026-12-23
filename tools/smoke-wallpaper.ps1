@@ -30,6 +30,8 @@ public static class Desktop {
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int max);
   [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int how);
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
@@ -69,6 +71,18 @@ public static class Desktop {
   public static string[] Path(IntPtr window) {
     var names = new List<string>();
     for (; window != IntPtr.Zero; window = GetAncestor(window, 1)) names.Add(Name(window)); // GA_PARENT
+    return names.ToArray();
+  }
+  // Hides what is in front of the desktop, and says what that was.
+  public static string[] Clear() {
+    var names = new List<string>();
+    EnumWindows((window, more) => {
+      string name = Name(window);
+      if (IsWindowVisible(window) && name != "Progman" && name != "WorkerW" && name != "Shell_TrayWnd") {
+        names.Add(name); ShowWindowAsync(window, 0); // SW_HIDE
+      }
+      return true;
+    }, IntPtr.Zero);
     return names.ToArray();
   }
 }
@@ -162,8 +176,8 @@ $parts = [ordered]@{
     }
     Check 'its window is in the desktop''s' $window $(if ($window) { [Desktop]::Path($window) -join ' < ' } else { ([Desktop]::WindowsOf($found.Id) | ForEach-Object { [Desktop]::Path($_) -join ' < ' }) -join '; ' })
     if ($window) { Check 'it fills the screen' ("$([Native]::RectOf($window))" -eq "$($screen.X),$($screen.Y) $($screen.Width)x$($screen.Height)") "$([Native]::RectOf($window)), the screen has $($screen.Width)x$($screen.Height)" }
-    # The console of the runner may be in front of it.
-    (New-Object -ComObject Shell.Application).MinimizeAll()
+    # The runner's console, for one.
+    Note "hidden, as they are in front of it: $([Desktop]::Clear() -join '; ')"
     $seen = Wait-For 60 { $part = Get-Pink; if ($part -gt 60) { $part } }
     if (-not $seen) { $seen = Get-Pink }
     Check 'it can be seen' ($seen -gt 60) "$seen% of the screen"
