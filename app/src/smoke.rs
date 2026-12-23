@@ -39,13 +39,12 @@ pub fn monitors() -> Vec<Monitor> {
     let mut all = monitors::list();
     let device = env::var_os("RGB_STUDIO_SECOND_MONITOR");
     let device = device.and_then(|file| fs::read_to_string(file).ok());
-    if let (Some(first), Some(device)) = (all.first(), device) {
+    if let Some(device) = device {
         all.push(Monitor {
             id: "second".into(),
             device,
             name: "Second monitor".into(),
             primary: false,
-            size: first.size,
         });
     }
     all

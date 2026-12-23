@@ -231,6 +231,8 @@ $parts = [ordered]@{
     $shell = [Desktop]::Shell()
     Note "Explorer is process $shell, elevated $([Native]::IsElevated($shell)), integrity level $([Desktop]::Integrity($shell))"
     Stop-Desktop
+    # Its desktop keeps the size it had when it was started, unlike the first one.
+    if ([Desktop]::Screens() -contains '1920x1080') { [void][Desktop]::SetScreen('1920x1080') }
     $shell = Start-Desktop
     Check 'Explorer runs as on an ordinary PC' ([Desktop]::Integrity($shell) -eq 8192 -and -not [Native]::IsElevated($shell)) "integrity level $([Desktop]::Integrity($shell))"
   }
@@ -335,19 +337,19 @@ $parts = [ordered]@{
   }
   'another resolution' = {
     $was = [Desktop]::Screen()
-    $other = [Desktop]::Screens() | Where-Object { $_ -ne $was -and [int]($_ -split 'x')[0] -ge 800 } | Select-Object -Last 1
-    if (-not $other) { Note "this screen only has $([Desktop]::Screens() -join ', ')"; return }
+    # A smaller one, which that desktop has room for.
+    $other = '1280x720'
+    if ($was -ne '1920x1080' -or [Desktop]::Screens() -notcontains $other) { Note "this screen only has $([Desktop]::Screens() -join ', ')"; return }
     $before = Get-Player
     $code = [Desktop]::SetScreen($other)
     if ($code -ne 0) { Note "Windows doesn't change it to $other ($code)"; return }
     foreach ($size in $other, $was) {
       if ($size -eq $was) { [void][Desktop]::SetScreen($was) }
-      Start-Sleep 1
-      foreach ($window in [Desktop]::WindowsOf($before.Id)) { Note "a second later: $([Desktop]::Path($window)[0]) $([Native]::RectOf($window))" }
       $right = Wait-For 30 { $window = Get-WallpaperWindow (Get-Player | Select-Object -First 1).Id; if ($window -and "$([Native]::RectOf($window))" -eq "0,0 $size" -and [Desktop]::Screen() -eq $size) { $window } }
-      Check "with ${size}: it fills the screen" $right "the screen has $([Desktop]::Screen()), process $($before.Id), now $((Get-Player).Id)"
+      Check "with ${size}: it fills the screen" $right "the screen has $([Desktop]::Screen())"
       Test-Seen "with $size" $colors.video 60
     }
+    Check 'it is the same player all the time' ((Get-Player).Id -eq $before.Id) "process $($before.Id), now $((Get-Player).Id)"
   }
   'the page is unloaded' = {
     $before = Get-Player
@@ -585,7 +587,8 @@ $parts = [ordered]@{
     Close-Page $page
     Stop-Process -Id $app.ProcessId -Force
   }
-  'the log' = { Test-AppLog 0 'wallpaper player (started on \S+: \w+|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |no tray icon' }
+  # GitHub answers the runners' shared addresses with 403 now and then.
+  'the log' = { Test-AppLog 0 'wallpaper player (started on \S+: \w+|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$' }
 }
 # The parts of a player's WebView2 that show the page: the browser and those that
 # draw. Others come and go.

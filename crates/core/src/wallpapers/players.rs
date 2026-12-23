@@ -53,8 +53,6 @@ pub struct Monitor {
     pub device: String,
     pub name: String,
     pub primary: bool,
-    /// Its resolution, or zeros if that isn't known.
-    pub size: (u32, u32),
 }
 
 /// What the players need of the system. The calls that aren't async may read
@@ -137,7 +135,6 @@ struct Wish {
     path: PathBuf,
     /// None while the monitor isn't there.
     device: Option<String>,
-    size: (u32, u32),
     choice: Arc<Choice>,
     retries: u64,
 }
@@ -228,7 +225,6 @@ impl Players {
                 .send_replace(choice.monitors.get(id).map(|path| Wish {
                     path: path.clone(),
                     device: monitor.map(|m| m.device.clone()),
-                    size: monitor.map(|m| m.size).unwrap_or_default(),
                     choice: choice.clone(),
                     retries: keeper.retries,
                 }));
@@ -516,7 +512,7 @@ impl Keeper {
                 biased;
                 code = player.wait() => break Some(code),
                 changed = self.wish.changed() => {
-                    if changed.is_err() || !self.still_right(item, engine, wish.size) {
+                    if changed.is_err() || !self.still_right(item, engine) {
                         break None;
                     }
                 }
@@ -545,9 +541,8 @@ impl Keeper {
     }
 
     /// Whether the running player is what is wanted now. Doesn't look at the
-    /// item again: what plays is fine. A video keeps the size it was started
-    /// with, the others follow a new resolution by themselves.
-    fn still_right(&mut self, item: &Wallpaper, engine: Option<&Path>, size: (u32, u32)) -> bool {
+    /// item again: what plays is fine.
+    fn still_right(&mut self, item: &Wallpaper, engine: Option<&Path>) -> bool {
         let wish = self.wish.borrow_and_update();
         let Some(wish) = &*wish else { return false };
         self.retries = wish.retries; // what plays needs no other try
@@ -555,7 +550,6 @@ impl Keeper {
             return false;
         };
         wish.path == self.attempt.path
-            && (item.kind != Kind::Video || wish.size == size)
             && arguments(item, engine, device, &wish.choice).as_ref() == Some(&self.attempt.args)
     }
 
@@ -687,7 +681,6 @@ mod tests {
             device: format!(r"\\.\DISPLAY{device}"),
             name: format!("Monitor {id}"),
             primary: device == 1,
-            size: (1920, 1080),
         }
     }
 
@@ -1612,25 +1605,6 @@ mod tests {
     }
 
     /// The fake host tells if two are on one of them, here as everywhere.
-    #[tokio::test(start_paused = true)]
-    async fn a_video_starts_again_for_another_resolution() {
-        let rig = Rig::new(&["a", "b"]);
-        rig.pick("a", Some(&rig.file("rain.mp4")));
-        rig.pick("b", Some(&rig.item("page", "web", "index.html")));
-        rig.begin().await;
-        rig.apply().await;
-        assert_eq!((rig.starts("a"), rig.starts("b")), (1, 1));
-        for (n, size) in [(2, (3840, 2160)), (3, (1920, 1080))] {
-            lock(&rig.host.monitors)
-                .iter_mut()
-                .for_each(|m| m.size = size);
-            rig.apply().await;
-            rig.apply().await;
-            assert_eq!((rig.starts("a"), rig.starts("b")), (n, 1));
-            assert_eq!(rig.state("a"), "playing");
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn monitors_that_swap_their_names_never_have_two() {
         let rig = Rig::new(&["a", "b"]);

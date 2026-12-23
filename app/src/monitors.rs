@@ -14,7 +14,6 @@ struct Screen {
     /// For people, the best first. Can be empty.
     names: [String; 2],
     primary: bool,
-    size: (u32, u32),
 }
 
 fn monitors(screens: Vec<Screen>) -> Vec<Monitor> {
@@ -37,7 +36,6 @@ fn monitors(screens: Vec<Screen>) -> Vec<Monitor> {
             name: name.into(),
             device: screen.device,
             primary: screen.primary,
-            size: screen.size,
         }
     };
     screens.into_iter().map(one).collect()
@@ -62,9 +60,9 @@ mod windows_list {
     };
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
-        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
-        DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICE_STATE_FLAGS, ENUM_CURRENT_SETTINGS,
+        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
+        DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICE_STATE_FLAGS,
     };
     use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
 
@@ -91,7 +89,6 @@ mod windows_list {
                     monitor.map(|m| text(&m.DeviceString)).unwrap_or_default(),
                 ],
                 primary: is(DISPLAY_DEVICE_PRIMARY_DEVICE),
-                size: size(&device),
                 device,
                 interface,
             });
@@ -120,19 +117,6 @@ mod windows_list {
             found.as_bool().then_some(device)
         };
         (0..).map_while(one).collect()
-    }
-
-    fn size(device: &str) -> (u32, u32) {
-        let mut mode = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        // SAFETY: the text outlives the call, and the structure has its size in
-        // it. If it fails, that still has zeros.
-        let _ = unsafe {
-            EnumDisplaySettingsW(&HSTRING::from(device), ENUM_CURRENT_SETTINGS, &mut mode)
-        };
-        (mode.dmPelsWidth, mode.dmPelsHeight)
     }
 
     /// The names of the models, such as "DELL U2720Q", each with the interface
@@ -209,7 +193,6 @@ mod tests {
             interface: interface.into(),
             names: names.map(String::from),
             primary: device == 2,
-            size: (1920, 1080),
         }
     }
 
@@ -243,7 +226,6 @@ mod tests {
             assert!(monitor.device.starts_with(r"\\.\DISPLAY"));
             assert!(!monitor.id.trim().is_empty() && !monitor.name.trim().is_empty());
             assert_eq!(found.iter().filter(|m| m.id == monitor.id).count(), 1);
-            assert!(monitor.size.0 >= 320 && monitor.size.1 >= 200);
         }
         assert_eq!(found.iter().filter(|m| m.primary).count(), 1);
         assert_eq!(list(), found);
