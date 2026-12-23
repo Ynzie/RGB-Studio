@@ -440,11 +440,15 @@ mod windows_tests {
     use crate::paths;
     use crate::testdir::TestDir;
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::Stdio;
-    use std::time::Duration;
-    use tokio::time::timeout;
+    use std::time::{Duration, Instant};
+    use tokio::time::{sleep, timeout};
     use windows::core::{HSTRING, PWSTR};
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
     use windows::Win32::UI::Shell::CommandLineToArgvW;
 
     const LONG: Duration = Duration::from_secs(30);
@@ -517,5 +521,94 @@ mod windows_tests {
             timeout(LONG, started.wait()).await.expect("still running");
         }
         helper.wait().unwrap();
+    }
+
+    /// A program that has started another one, and that one.
+    struct Family {
+        dir: TestDir,
+        first: Started,
+        child: OwnedHandle,
+    }
+
+    impl Family {
+        async fn start(job: &Job) -> Family {
+            let dir = TestDir::new();
+            let log = dir.0.join("log.txt");
+            let script = format!(
+                "(Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru).Id; \
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 50 }}",
+                dir.0.join("end").display()
+            );
+            let args = args(&["-NoProfile", "-Command", &script]);
+            let first = start(&paths::powershell(), &args, Some(&log), job).unwrap();
+            let end = Instant::now() + LONG;
+            let id = loop {
+                let said = std::fs::read_to_string(&log).unwrap();
+                // Ping writes there too.
+                let id = said.lines().find_map(|line| line.trim().parse().ok());
+                if let (Some(id), true) = (id, said.ends_with('\n')) {
+                    break id;
+                }
+                assert!(Instant::now() < end, "no child: {said}");
+                sleep(Duration::from_millis(50)).await;
+            };
+            // SAFETY: the handle is only ours.
+            let child = unsafe {
+                let child = OpenProcess(PROCESS_SYNCHRONIZE, false, id).unwrap();
+                OwnedHandle::from_raw_handle(child.0)
+            };
+            let family = Family { dir, first, child };
+            assert!(!ends(&family.child, 300), "the child has ended by itself");
+            family
+        }
+    }
+
+    /// Whether a process ends within so many milliseconds.
+    fn ends(process: &OwnedHandle, limit: u32) -> bool {
+        // SAFETY: the handle is open.
+        let waited = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), limit) };
+        assert!(waited == WAIT_OBJECT_0 || waited == WAIT_TIMEOUT);
+        waited == WAIT_OBJECT_0
+    }
+
+    #[tokio::test]
+    async fn what_it_started_ends_when_it_is_killed() {
+        let job = Job::new().unwrap();
+        let mut family = Family::start(&job).await;
+        family.first.kill();
+        timeout(LONG, family.first.wait()).await.unwrap();
+        assert!(ends(&family.child, 10_000), "the child still runs");
+    }
+
+    #[tokio::test]
+    async fn what_it_started_ends_when_it_is_dropped() {
+        let job = Job::new().unwrap();
+        let Family { dir, first, child } = Family::start(&job).await;
+        drop(first);
+        assert!(ends(&child, 10_000), "the child still runs");
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn what_it_started_ends_when_it_ends_by_itself() {
+        let job = Job::new().unwrap();
+        let mut family = Family::start(&job).await;
+        std::fs::write(family.dir.0.join("end"), "").unwrap();
+        let code = timeout(LONG, family.first.wait()).await.unwrap();
+        assert_eq!(code, Some(0));
+        assert!(ends(&family.child, 10_000), "the child still runs");
+    }
+
+    #[tokio::test]
+    async fn how_long_a_command_line_can_be() {
+        let job = Job::new().unwrap();
+        let whoami = paths::system().join("whoami.exe");
+        let short = command_line(&whoami, &[]).len() + 1;
+        for length in [1000, 1022, 1023, 1024, 1025, 1026, 2000, 8000] {
+            let args = args(&["x".repeat(length - short).as_str()]);
+            assert_eq!(command_line(&whoami, &args).len(), length);
+            let started = start(&whoami, &args, None, &job);
+            println!("{length}: {:?}", started.map(|_| ()));
+        }
     }
 }
