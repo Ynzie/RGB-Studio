@@ -80,11 +80,12 @@ pub use object::{Job, Process};
 mod object {
     use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
@@ -108,51 +109,85 @@ mod object {
     /// Clones share one job. What is in it ends with the last of them, or with
     /// our process.
     #[derive(Clone)]
-    pub struct Job(Arc<OwnedHandle>);
+    pub struct Job(Arc<Handles>);
+
+    struct Handles {
+        job: OwnedHandle,
+        /// For what can't be in the job itself. See `add_apart`.
+        apart: Mutex<Vec<OwnedHandle>>,
+    }
 
     impl Job {
         pub fn new() -> windows::core::Result<Job> {
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let from: *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = &limits;
-            // SAFETY: the handle is new and only ours, and the size is that of
-            // the structure.
-            unsafe {
-                let handle = CreateJobObjectW(None, None)?;
-                let job = Job(Arc::new(OwnedHandle::from_raw_handle(handle.0)));
-                SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    from.cast::<c_void>(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )?;
-                Ok(job)
-            }
-        }
-
-        pub fn raw(&self) -> RawHandle {
-            self.0.as_raw_handle()
-        }
-
-        fn handle(&self) -> HANDLE {
-            HANDLE(self.0.as_raw_handle())
+            Ok(Job(Arc::new(Handles {
+                job: new_object()?,
+                apart: Mutex::default(),
+            })))
         }
 
         /// Right after starting it. Fails only for one that has ended already.
         pub fn add(&self, process: &impl Process) {
-            let _ = self.try_add(process);
-        }
-
-        /// For one that may not run at all without it.
-        pub fn try_add(&self, process: &impl Process) -> windows::core::Result<()> {
-            match process.handle() {
-                // SAFETY: both handles are open for as long as they are borrowed.
-                Some(process) => unsafe {
-                    AssignProcessToJobObject(self.handle(), HANDLE(process))
-                },
-                None => Ok(()), // it has ended
+            if let Some(process) = process.handle() {
+                let _ = assign(&self.0.job, process);
             }
         }
+
+        /// For a program that Windows has put into a job itself, as it does with
+        /// one started for another user. Each gets a new job, and ours can't be
+        /// in two of them. So it gets one of its own here, which ends with this.
+        pub fn add_apart(&self, process: &impl Process) -> windows::core::Result<()> {
+            let Some(process) = process.handle() else {
+                return Ok(()); // it has ended
+            };
+            let own = new_object()?;
+            assign(&own, process)?;
+            let mut apart = self.0.apart.lock().unwrap_or_else(PoisonError::into_inner);
+            apart.retain(in_use);
+            apart.push(own);
+            Ok(())
+        }
+    }
+
+    /// A job that ends what is in it when its handle is closed.
+    fn new_object() -> windows::core::Result<OwnedHandle> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let from: *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = &limits;
+        // SAFETY: the handle is new and only ours, and the size is that of the
+        // structure.
+        unsafe {
+            let handle = CreateJobObjectW(None, None)?;
+            let job = OwnedHandle::from_raw_handle(handle.0);
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                from.cast::<c_void>(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            Ok(job)
+        }
+    }
+
+    fn assign(job: &OwnedHandle, process: RawHandle) -> windows::core::Result<()> {
+        // SAFETY: both handles are open for as long as they are borrowed.
+        unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process)) }
+    }
+
+    /// Whether something still runs in it.
+    fn in_use(job: &OwnedHandle) -> bool {
+        let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let into: *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = &mut counts;
+        // SAFETY: the size is that of the structure.
+        let asked = unsafe {
+            QueryInformationJobObject(
+                Some(HANDLE(job.as_raw_handle())),
+                JobObjectBasicAccountingInformation,
+                into.cast::<c_void>(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        };
+        asked.is_err() || counts.ActiveProcesses > 0
     }
 
     #[cfg(test)]
@@ -175,7 +210,7 @@ mod object {
             unsafe {
                 IsProcessInJob(
                     HANDLE(child.as_raw_handle()),
-                    Some(job.handle()),
+                    Some(HANDLE(job.0.job.as_raw_handle())),
                     &mut result,
                 )
             }
@@ -203,6 +238,25 @@ mod object {
             assert!(other.try_wait().unwrap().is_none());
             other.kill().unwrap();
             other.wait().unwrap();
+        }
+
+        #[test]
+        fn jobs_of_ended_programs_are_let_go() {
+            let job = Job::new().unwrap();
+            let apart = || job.0.apart.lock().unwrap().len();
+            let (mut first, mut second) = (sleeper(), sleeper());
+            job.add_apart(&first).unwrap();
+            job.add_apart(&second).unwrap();
+            assert_eq!(apart(), 2);
+            first.kill().unwrap();
+            first.wait().unwrap();
+            let mut third = sleeper();
+            job.add_apart(&third).unwrap();
+            assert_eq!(apart(), 2);
+
+            drop(job);
+            second.wait().unwrap();
+            third.wait().unwrap();
         }
     }
 }

@@ -81,8 +81,8 @@ jobs:
           Get-Item $setup, 'dist\win-unpacked\RGB Studio.exe' | ForEach-Object { '{0}  {1:N0} bytes' -f $_.Name, $_.Length }
           "sha256 $hash"
 
-      # The same app with a debugging port, for smoke-window.ps1. Made last, so
-      # that it can't get into the installer.
+      # The same app with a debugging port, for smoke-window.ps1 and
+      # smoke-wallpaper.ps1. Made last, so that it can't get into the installer.
       - name: Build the exe for the look into the app
         run: |
           cargo build --release --locked -p rgb-studio --features smoke-test || exit /b 1
@@ -175,6 +175,32 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: window-results
+          path: results
+          retention-days: 30
+
+  wallpaper:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RGB-Studio-Setup
+          path: new
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: TEST-BUILD-never-install-or-share
+          path: test-build
+      - name: Play a wallpaper
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 -New new\RGB-Studio-Setup.exe -Smoke test-build\rgb-studio.exe -Out results
+      - name: Keep the logs and pictures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wallpaper-results
           path: results
           retention-days: 30
 

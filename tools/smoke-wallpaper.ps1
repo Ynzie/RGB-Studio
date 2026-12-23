@@ -1,0 +1,203 @@
+# Plays a wallpaper on a real Windows: the bundled player, started by the app as
+# the user at the desktop and not as admin. For a throwaway machine with admin
+# rights only: it refuses to run unless CI is "true".
+#
+#   powershell -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 `
+#     -New <new setup> -Smoke <rgb-studio.exe made with --features smoke-test> -Out <folder for pictures and logs>
+#
+# The app's exe is replaced by the one of the test build (app\src\smoke.rs), which
+# plays the picture in RGB_STUDIO_WALLPAPER.
+param(
+  [Parameter(Mandatory)][string]$New,
+  [Parameter(Mandatory)][string]$Smoke,
+  [Parameter(Mandatory)][string]$Out
+)
+if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class Desktop {
+  delegate bool OnWindow(IntPtr window, IntPtr more);
+  [DllImport("user32.dll")] static extern bool EnumWindows(OnWindow each, IntPtr more);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, OnWindow each, IntPtr more);
+  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int max);
+  [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int what, IntPtr into, int size, out int needed);
+  [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+  [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
+
+  static void Must(bool done) { if (!done) throw new Win32Exception(); }
+  // 8192 is medium, as every program of a user has it, 12288 is high (admin).
+  public static int Integrity(int pid) {
+    IntPtr process = OpenProcess(0x1000, false, pid), token = IntPtr.Zero, into = Marshal.AllocHGlobal(200); // PROCESS_QUERY_LIMITED_INFORMATION
+    try {
+      Must(process != IntPtr.Zero);
+      Must(OpenProcessToken(process, 8, out token)); // TOKEN_QUERY
+      int needed;
+      Must(GetTokenInformation(token, 25, into, 200, out needed)); // TokenIntegrityLevel
+      IntPtr sid = Marshal.ReadIntPtr(into);
+      return Marshal.ReadInt32(GetSidSubAuthority(sid, Marshal.ReadByte(GetSidSubAuthorityCount(sid)) - 1));
+    } finally { Marshal.FreeHGlobal(into); CloseHandle(token); CloseHandle(process); }
+  }
+
+  // The process that has the desktop, or 0.
+  public static int Shell() { int pid; GetWindowThreadProcessId(GetShellWindow(), out pid); return pid; }
+
+  static string Name(IntPtr window) { var text = new StringBuilder(200); GetClassName(window, text, 200); return text.ToString(); }
+  public static IntPtr[] WindowsOf(int pid) {
+    var all = new List<IntPtr>();
+    OnWindow each = (window, more) => {
+      int owner; GetWindowThreadProcessId(window, out owner);
+      if (owner == pid) all.Add(window);
+      return true;
+    };
+    EnumWindows((window, more) => { each(window, more); EnumChildWindows(window, each, IntPtr.Zero); return true; }, IntPtr.Zero);
+    return all.ToArray();
+  }
+  // The classes of a window and of all that it is in, the outermost last.
+  public static string[] Path(IntPtr window) {
+    var names = new List<string>();
+    for (; window != IntPtr.Zero; window = GetAncestor(window, 1)) names.Add(Name(window)); // GA_PARENT
+    return names.ToArray();
+  }
+}
+'@
+
+$New = (Resolve-Path $New).Path
+$Smoke = (Resolve-Path $Smoke).Path
+$Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
+$exe = Join-Path $ownFolder 'RGB Studio.exe'
+$player = Join-Path $ownFolder 'resources\bin\frame-rust\frame-tools.exe'
+$wallpaper = Join-Path $env:PUBLIC 'Pictures\my wallpaper.png'
+$pink = [Drawing.Color]::FromArgb(230, 20, 120)
+
+function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
+# How much of the screen is in the wallpaper's color, in percent.
+function Get-Pink {
+  $file = Join-Path $Out 'wallpaper.png'
+  Save-Screenshot $file
+  $picture = New-Object Drawing.Bitmap $file
+  $count = 0; $all = 0
+  for ($y = 0; $y -lt $picture.Height; $y += 8) {
+    for ($x = 0; $x -lt $picture.Width; $x += 8) {
+      $color = $picture.GetPixel($x, $y); $all++
+      if ([math]::Abs($color.R - $pink.R) + [math]::Abs($color.G - $pink.G) + [math]::Abs($color.B - $pink.B) -lt 12) { $count++ }
+    }
+  }
+  $picture.Dispose()
+  [math]::Round(100 * $count / $all)
+}
+
+# On an ordinary PC Explorer has no admin rights. On the runners it has: their
+# user is an administrator from whom Windows takes nothing away. Windows lets no
+# program put its window into one of a program with more rights, so the player
+# would be refused there. The desktop gets what is left of its rights elsewhere.
+function Stop-Desktop {
+  # Or Windows starts it again by itself, with all its rights.
+  Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
+  Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+  [void](Wait-For 20 { -not (Get-Process explorer -ErrorAction SilentlyContinue) -and [Desktop]::Shell() -eq 0 })
+}
+function Start-Desktop {
+  # The first one may crash, as other parts of the old desktop are still ending.
+  foreach ($try in 1..5) {
+    $id = Start-WithoutAdmin "$env:SystemRoot\explorer.exe"
+    if (Wait-For 20 { [Desktop]::Shell() -eq $id }) {
+      Start-Sleep 5
+      if ([Desktop]::Shell() -eq $id) { return $id }
+    }
+    Note "Explorer didn't stay, try $try"
+    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep 2
+  }
+  throw "Explorer doesn't run without admin rights"
+}
+
+$parts = [ordered]@{
+  'install' = {
+    $code = Invoke-Setup $New '/S'
+    Check 'installed' ($code -eq 0 -and (Test-Path $exe)) "exit code $code, $setupSeconds s"
+    $files = @(Get-ChildItem (Split-Path -Parent $player) -Recurse -File)
+    Check 'the player is there, with its license and notices' ((($files.Name | Sort-Object) -join ' ') -eq 'frame-tools.exe libmpv-2.dll LICENSE.txt THIRD_PARTY_NOTICES.txt') `
+      (($files | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Length }) -join ', ')
+    Check 'the shipped exe can''t be told to play something' (-not (Select-String -LiteralPath $exe -Pattern 'RGB_STUDIO_WALLPAPER' -SimpleMatch -Quiet)) 'searched the exe'
+    Check 'the test build can (so the search works)' (Select-String -LiteralPath $Smoke -Pattern 'RGB_STUDIO_WALLPAPER' -SimpleMatch -Quiet)
+    Copy-Item $Smoke $exe -Force
+  }
+  'before there is a desktop' = {
+    $shell = [Desktop]::Shell()
+    Note "Explorer is process $shell, elevated $([Native]::IsElevated($shell)), integrity level $([Desktop]::Integrity($shell))"
+    Stop-Desktop
+    $env:RGB_STUDIO_WALLPAPER = $wallpaper
+    [void](Start-App $exe '--minimized')
+    $env:RGB_STUDIO_WALLPAPER = $null
+    $script:app = Wait-For 30 { Get-MainApp $exe }
+    Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
+    Check 'the app waits for the desktop' (Wait-For 60 { (Read-Log 'app.log') -match ' wallpaper: waiting for the desktop$' }) ((Read-Log 'app.log') -match 'wallpaper:')
+    Check 'no player runs' (-not (Get-Player))
+  }
+  'a wallpaper' = {
+    $shell = Start-Desktop
+    Check 'Explorer runs as on an ordinary PC' ([Desktop]::Integrity($shell) -eq 8192 -and -not [Native]::IsElevated($shell)) "integrity level $([Desktop]::Integrity($shell))"
+    $found = Wait-For 30 { Get-Player }
+    Check 'the player runs' (@($found).Count -eq 1 -and $found.Path -eq $player) "$($found.Id) $($found.Path)"
+    if (-not $found) { return }
+    Check 'the player is not admin' ([Desktop]::Integrity($found.Id) -eq 8192 -and -not [Native]::IsElevated($found.Id)) "integrity level $([Desktop]::Integrity($found.Id)), elevated $([Native]::IsElevated($found.Id))"
+    $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $window = Wait-For 30 {
+      [Desktop]::WindowsOf($found.Id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
+    }
+    Check 'its window is in the desktop''s' $window $(if ($window) { [Desktop]::Path($window) -join ' < ' } else { ([Desktop]::WindowsOf($found.Id) | ForEach-Object { [Desktop]::Path($_) -join ' < ' }) -join '; ' })
+    if ($window) { Check 'it fills the screen' ("$([Native]::RectOf($window))" -eq "$($screen.X),$($screen.Y) $($screen.Width)x$($screen.Height)") "$([Native]::RectOf($window)), the screen has $($screen.Width)x$($screen.Height)" }
+    # The console of the runner may be in front of it.
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    $seen = Wait-For 60 { $part = Get-Pink; if ($part -gt 60) { $part } }
+    if (-not $seen) { $seen = Get-Pink }
+    Check 'it can be seen' ($seen -gt 60) "$seen% of the screen"
+    Check 'what the player says is kept' ((Read-Log 'wallpaper.log') -match 'wallpaper running') ((Read-Log 'wallpaper.log') -join ' / ')
+    $family = @(Get-Family $found.Id)
+    Show-Memory 'player with a picture' $found.Id
+    $high = @($family | Where-Object { [Desktop]::Integrity($_.ProcessId) -gt 8192 })
+    Check 'nothing that it started is admin' ($high.Count -eq 0) "$($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
+
+    Stop-Process -Id $app.ProcessId -Force
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $gone = Wait-For 20 { -not (Get-Player) }
+    Check 'it is gone when the app was killed' $gone "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+    $left = Wait-For 20 { -not ($family | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) }
+    Check 'and so is all that it started' $left
+  }
+  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started)$|no tray icon' }
+}
+
+$drawing = New-Object Drawing.Bitmap 640, 400
+[Drawing.Graphics]::FromImage($drawing).Clear($pink)
+$drawing.Save($wallpaper)
+$drawing.Dispose()
+
+foreach ($name in $parts.Keys) {
+  Start-Case $name
+  try { & $parts[$name] }
+  catch {
+    Check 'went through to the end' $false "$_ $($_.ScriptStackTrace)"
+    try { Save-Screenshot (Join-Path $Out "failed-$($name -replace ' ', '-').png") } catch { }
+  }
+}
+foreach ($name in 'app.log', 'wallpaper.log') {
+  Write-Host "  ${name}:"
+  Show-Log $name
+}
+Copy-Item (Join-Path $data '*.log') $Out
+Stop-Everything
+Complete-Tests $Out

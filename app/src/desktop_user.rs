@@ -131,7 +131,7 @@ mod process {
                 CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
                 &HSTRING::from(exe),
                 Some(PWSTR(line.as_mut_ptr())),
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | windows::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                 Some(environment.0),
                 &folder,
                 &how,
@@ -147,49 +147,7 @@ mod process {
             process: Arc::new(process),
             ended,
         };
-        unsafe {
-            let mut its = Default::default();
-            let a = windows::Win32::System::JobObjects::IsProcessInJob(HANDLE(started.process.as_raw_handle()), None, &mut its);
-            println!("with breakaway: in a job {a:?} {its:?}");
-        }
-        job.try_add(&started)
-            .inspect_err(|e| {
-                #[repr(C)]
-                #[derive(Default, Debug)]
-                struct Basic { attributes: u32, access: u32, rest: [u32; 12] }
-                #[link(name = "ntdll", kind = "raw-dylib")]
-                extern "system" {
-                    fn NtQueryObject(h: HANDLE, what: i32, into: *mut Basic, size: u32, got: *mut u32) -> i32;
-                }
-                use windows::Win32::System::JobObjects::{IsProcessInJob, AssignProcessToJobObject};
-                use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_ALL_ACCESS};
-                unsafe {
-                    let p = HANDLE(started.process.as_raw_handle());
-                    let mut b = Basic::default();
-                    let mut n = 0;
-                    let s = NtQueryObject(p, 0, &mut b, size_of::<Basic>() as u32, &mut n);
-                    let (mut its, mut ours) = Default::default();
-                    let a = IsProcessInJob(p, None, &mut its);
-                    let o = IsProcessInJob(GetCurrentProcess(), None, &mut ours);
-                    println!("{e}; access {:x} ({s:x}); in a job {a:?} {its:?}; we {o:?} {ours:?}", b.access);
-                    for i in 0..5 {
-                        println!("{i} original, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), p));
-                        println!("{i} GetLastError");
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    match OpenProcess(PROCESS_ALL_ACCESS, false, made.dwProcessId) {
-                        Ok(all) => {
-                            println!("opened, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
-                            let own = crate::job::Job::new().unwrap();
-                            println!("original, own job: {:?}", AssignProcessToJobObject(HANDLE(own.raw()), p));
-                            println!("opened, own job: {:?}", AssignProcessToJobObject(HANDLE(own.raw()), all));
-                            println!("then opened, shared job: {:?}", AssignProcessToJobObject(HANDLE(job.raw()), all));
-                            std::mem::forget(own);
-                        }
-                        Err(e) => println!("open: {e}"),
-                    }
-                }
-            })
+        job.add_apart(&started)
             .map_err(failed("tying it to RGB Studio"))?;
         let process = started.process.clone();
         thread::Builder::new()
