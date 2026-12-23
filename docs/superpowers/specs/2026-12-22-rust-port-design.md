@@ -20,12 +20,13 @@ Wallpapers tab adds a free alternative to Wallpaper Engine in the same app.
 Each step ends in a version that can be used and released on its own.
 
 1. **Swap.** Same app on Rust. Python drivers still run, unchanged.
-2. **Drivers.** Kraken, then keyboard, then mouse, one at a time.
-3. **Bug check.** The whole app; fix what is found.
-4. **Wallpapers tab.**
+2. **Wallpapers tab.** Was last at first; moved up on 2026-12-23. Workshop
+   scenes come first in it.
+3. **Drivers.** Kraken, then keyboard, then mouse, one at a time.
+4. **Bug check.** The whole app; fix what is found.
 
-Each step has its own plan. Step 1's is
-`docs/superpowers/plans/2026-12-22-rust-swap.md`.
+Each step has its own plan in `docs/superpowers/plans/`: step 1's is
+`2026-12-22-rust-swap.md`, the Wallpapers tab's `2026-12-23-wallpapers-tab.md`.
 
 ## Goals
 
@@ -36,7 +37,7 @@ Each step has its own plan. Step 1's is
   LCD overlay layout carry over.
 - Lighting, the LCD overlay and mouse-button actions keep running with the
   window closed to the tray.
-- After step 2, no PC needs Python.
+- After the drivers step, no PC needs Python.
 
 ## Not goals
 
@@ -127,13 +128,13 @@ the real v1.1.1 -> new version upgrade.
 - Each driver is released and tried on the real device before the next starts.
   Its Python file is deleted only after that.
 
-## Step 3: the bug check
+## The bug check
 
 The whole app, Rust and page. Already known:
 - Switching an OpenRGB device off freezes it on its last color, while the pump
   ring and keyboard go dark. They should behave the same.
 
-## Step 4: Wallpapers tab
+## The Wallpapers tab
 
 - frame-rust (GPL-3.0-only) ships its wallpaper player as a separate program.
   RGB Studio bundles a pinned, checksum-verified release of the player and
