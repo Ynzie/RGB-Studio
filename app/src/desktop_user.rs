@@ -53,10 +53,11 @@ mod process {
     use std::sync::Arc;
     use std::thread;
     use tokio::sync::watch;
-    use windows::core::{Error, Result, HSTRING, PWSTR};
+    use windows::core::{Error, Result, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT,
     };
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows::Win32::Security::{
         AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx,
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
@@ -117,10 +118,12 @@ mod process {
             )));
         }
         line.push(0);
-        let _ = env;
+        let ours = env.iter().map(|(name, value)| variable(name, value));
+        let ours = ours.collect::<std::result::Result<Vec<_>, _>>()?;
 
         let (token, lowered) = desktop_token()?;
-        let environment = Environment::of(&token).map_err(failed("the user's environment"))?;
+        let users = users_variables(&token).map_err(failed("the user's environment"))?;
+        let environment = environment_block(users, ours);
         let nothing = shared(File::options().read(true).write(true).open("NUL"));
         let nothing = nothing.map_err(failed("NUL"))?;
         // A program that works matters more than its log.
@@ -152,7 +155,7 @@ mod process {
                 &HSTRING::from(exe),
                 Some(PWSTR(line.as_mut_ptr())),
                 CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                Some(environment.0),
+                Some(environment.as_ptr().cast()),
                 &folder,
                 &how,
                 &mut made,
@@ -273,23 +276,68 @@ mod process {
         Ok(file)
     }
 
-    /// The environment variables of a user.
-    struct Environment(*mut c_void);
+    /// "NAME=value", in UTF-16.
+    type Variable = Vec<u16>;
 
-    impl Environment {
-        fn of(token: &OwnedHandle) -> Result<Environment> {
-            let mut block = std::ptr::null_mut();
-            // SAFETY: the handle is open. The block is freed once, below.
-            unsafe { CreateEnvironmentBlock(&mut block, Some(handle(token)), false)? };
-            Ok(Environment(block))
+    fn variable(name: &OsStr, value: &OsStr) -> std::result::Result<Variable, StartError> {
+        let name_is_fine = !name.is_empty() && !name.encode_wide().any(|c| c == u16::from(b'='));
+        let variable: Variable = name
+            .encode_wide()
+            .chain([u16::from(b'=')])
+            .chain(value.encode_wide())
+            .collect();
+        // A zero would end it, and what follows would be a variable of its own.
+        if !name_is_fine || variable.contains(&0) {
+            let name = name.to_string_lossy();
+            return Err(StartError::Failed(format!("no variable can be {name:?}")));
         }
+        Ok(variable)
     }
 
-    impl Drop for Environment {
-        fn drop(&mut self) {
-            // SAFETY: it is from CreateEnvironmentBlock, and nobody has it any more.
-            let _ = unsafe { DestroyEnvironmentBlock(self.0) };
+    fn name(variable: &Variable) -> &[u16] {
+        // Windows has some that begin with "=", for the folder of each drive.
+        let end = variable.iter().skip(1).position(|&c| c == u16::from(b'='));
+        &variable[..end.map_or(variable.len(), |end| end + 1)]
+    }
+
+    /// The environment variables of a user.
+    fn users_variables(token: &OwnedHandle) -> Result<Vec<Variable>> {
+        let mut block = std::ptr::null_mut();
+        let mut variables = Vec::new();
+        // SAFETY: the handle is open. The block is a row of texts, with an empty
+        // one at its end. They are copied before it is freed.
+        unsafe {
+            CreateEnvironmentBlock(&mut block, Some(handle(token)), false)?;
+            let mut at = PCWSTR(block.cast());
+            while !at.as_wide().is_empty() {
+                variables.push(at.as_wide().to_vec());
+                at = PCWSTR(at.0.add(at.as_wide().len() + 1));
+            }
+            let _ = DestroyEnvironmentBlock(block);
         }
+        Ok(variables)
+    }
+
+    /// What a program is started with: the user's variables, and ours on top of
+    /// them or in their place. Windows takes no notice of upper and lower case in
+    /// a name, and wants them sorted that way.
+    pub(super) fn environment_block(users: Vec<Variable>, ours: Vec<Variable>) -> Vec<u16> {
+        // SAFETY: only compares.
+        let compare =
+            |a: &Variable, b: &Variable| unsafe { CompareStringOrdinal(name(a), name(b), true) };
+        let mut all = users;
+        for variable in ours {
+            all.retain(|other| compare(other, &variable) != CSTR_EQUAL);
+            all.push(variable);
+        }
+        all.sort_by(|a, b| compare(a, b).0.cmp(&CSTR_EQUAL.0));
+        let mut block = Vec::new();
+        for variable in all {
+            block.extend(variable);
+            block.push(0);
+        }
+        block.push(0);
+        block
     }
 
     // ---------- the rights ----------
@@ -558,6 +606,41 @@ mod windows_tests {
         // after the next start.
         assert_eq!(said.matches("S-1-16-8192").count(), 2);
         assert!(!said.contains("S-1-16-12288"));
+    }
+
+    #[test]
+    fn our_variables_are_put_among_the_users() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let block = |users: &[&str], ours: &[&str]| {
+            let list = |all: &[&str]| all.iter().map(|text| wide(text)).collect();
+            String::from_utf16(&process::environment_block(list(users), list(ours))).unwrap()
+        };
+        let users = [
+            r"=C:=C:\x",
+            "AB=1",
+            "a_b=2",
+            "Path=p;q=r",
+            "TEMP=t",
+            "windir=w",
+        ];
+        let same = "=C:=C:\\x\0AB=1\0a_b=2\0Path=p;q=r\0TEMP=t\0windir=w\0\0";
+        assert_eq!(block(&users, &[]), same);
+        assert_eq!(
+            block(&users, &["temp=T", "a=0", "ZULU=", "PATH2=z", "temp=again"]),
+            "=C:=C:\\x\0a=0\0AB=1\0a_b=2\0Path=p;q=r\0PATH2=z\0temp=again\0windir=w\0ZULU=\0\0"
+        );
+    }
+
+    #[test]
+    fn a_variable_that_would_become_another_is_refused() {
+        let job = Job::new().unwrap();
+        let whoami = paths::system().join("whoami.exe");
+        for (name, value) in [("", "x"), ("A=B", "x"), ("A", "x\0PATH=y"), ("A\0B", "x")] {
+            match start(&whoami, &[], &[(name.into(), value.into())], None, &job) {
+                Err(StartError::Failed(e)) => assert!(e.starts_with("no variable can be"), "{e}"),
+                other => panic!("{name:?}: {:?}", other.map(|_| ())),
+            }
+        }
     }
 
     #[tokio::test]

@@ -243,7 +243,7 @@ $parts = [ordered]@{
     Check 'two players run' ($first -and $second) "process $($first.Id), then $($second.Id)"
     if (-not $second) { return }
     foreach ($one in $first, $second) {
-      $folders = @(Get-WebViews $one.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?([^"]+?)"?( --|$)') { $Matches[1] } } | Sort-Object -Unique)
+      $folders = @(Get-WebViews $one.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique)
       $n = if ($one.Id -eq $first.Id) { 1 } else { 2 }
       Check "player $n has a WebView2 of its own" (@(Get-Browser $one.Id).Count -ge 3) "$(@(Get-WebViews $one.Id).Count) processes"
       Check 'in its own folder' ($folders.Count -eq 1 -and $folders[0] -like "$data\wallpaper-$n-webview\*") ($folders -join ', ')
