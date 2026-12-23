@@ -128,6 +128,8 @@ pub fn forget_webview_settings() {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use elevated::has_admin_rights;
 #[cfg(windows)]
 pub use elevated::{hand_off, is_admin, sync_task};
 
@@ -149,13 +151,19 @@ mod elevated {
 
     /// Whether this process has admin rights, by its own token.
     pub fn is_admin() -> bool {
+        // SAFETY: takes nothing. This handle doesn't have to be closed.
+        has_admin_rights(unsafe { GetCurrentProcess() })
+    }
+
+    /// The same for another process. The handle has to be open.
+    pub(crate) fn has_admin_rights(process: HANDLE) -> bool {
         let mut elevation = TOKEN_ELEVATION::default();
         let mut size = size_of::<TOKEN_ELEVATION>() as u32;
         let into: *mut TOKEN_ELEVATION = &mut elevation;
         // SAFETY: the size is that of the structure, and the token is closed.
         let asked = unsafe {
             let mut token = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).and_then(|()| {
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).and_then(|()| {
                 let into = Some(into.cast::<c_void>());
                 let asked = GetTokenInformation(token, TokenElevation, into, size, &mut size);
                 let _ = CloseHandle(token);

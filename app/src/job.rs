@@ -74,19 +74,19 @@ fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 #[cfg(windows)]
-pub use object::{Job, Process};
+pub use object::{Apart, Job, Process};
 
 #[cfg(windows)]
 mod object {
     use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     /// A started process, as std and tokio have it.
@@ -114,7 +114,23 @@ mod object {
     struct Handles {
         job: OwnedHandle,
         /// For what can't be in the job itself. See `add_apart`.
-        apart: Mutex<Vec<OwnedHandle>>,
+        apart: Mutex<Vec<Arc<OwnedHandle>>>,
+    }
+
+    /// The job of one program. It is only borrowed: the `Job` it was made for
+    /// has the handle that keeps it.
+    #[derive(Clone)]
+    pub struct Apart(Weak<OwnedHandle>);
+
+    impl Apart {
+        /// Ends the program and everything it has started, without waiting for
+        /// that.
+        pub fn end(&self) {
+            if let Some(job) = self.0.upgrade() {
+                // SAFETY: the handle is open. An empty job is fine.
+                let _ = unsafe { TerminateJobObject(HANDLE(job.as_raw_handle()), 1) };
+            }
+        }
     }
 
     impl Job {
@@ -135,16 +151,16 @@ mod object {
         /// For a program that Windows has put into a job itself, as it does with
         /// one started for another user. Each gets a new job, and ours can't be
         /// in two of them. So it gets one of its own here, which ends with this.
-        pub fn add_apart(&self, process: &impl Process) -> windows::core::Result<()> {
-            let Some(process) = process.handle() else {
-                return Ok(()); // it has ended
-            };
-            let own = new_object()?;
-            assign(&own, process)?;
-            let mut apart = self.0.apart.lock().unwrap_or_else(PoisonError::into_inner);
-            apart.retain(in_use);
-            apart.push(own);
-            Ok(())
+        pub fn add_apart(&self, process: &impl Process) -> windows::core::Result<Apart> {
+            let own = Arc::new(new_object()?);
+            if let Some(process) = process.handle() {
+                assign(&own, process)?;
+            }
+            let apart = Apart(Arc::downgrade(&own));
+            let mut all = self.0.apart.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|job| in_use(job));
+            all.push(own);
+            Ok(apart)
         }
     }
 

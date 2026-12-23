@@ -1,8 +1,9 @@
 //! What tools\smoke-window.ps1 and tools\smoke-wallpaper.ps1 need to look into
 //! the running app. Only in the build that is made for them (cargo feature
-//! "smoke-test"), never in the one that people get. Any program could drive the page through this port and,
-//! worse, name a program of its own in RGB_STUDIO_SETUP and
-//! RGB_STUDIO_SETUP_SHA256, which the next update would then start as admin.
+//! "smoke-test"), never in the one that people get. Any program could drive the
+//! page through this port and, worse, name a program of its own in
+//! RGB_STUDIO_SETUP and RGB_STUDIO_SETUP_SHA256, which the next update would then
+//! start as admin.
 
 use rgb_core::settings::Shared;
 use rgb_core::updater::Installer;
@@ -62,7 +63,10 @@ pub fn play_wallpaper(shared: &Arc<Shared>, paths: &Paths, job: &Job) {
             let start = start.clone();
             match spawn_blocking(start).await {
                 Ok(Ok(mut player)) => {
-                    log("started");
+                    log(&format!("started, lowered: {}", player.lowered));
+                    if let Some(e) = &player.log_error {
+                        log(&format!("no log: {e}"));
+                    }
                     let code = player.wait().await;
                     log(&format!("ended with {code:?}"));
                 }

@@ -44,7 +44,7 @@ pub use process::{start, StartError, Started};
 #[cfg(windows)]
 mod process {
     use super::*;
-    use crate::job::{Job, Process};
+    use crate::job::{Apart, Job, Process};
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
     use std::io;
@@ -82,6 +82,9 @@ mod process {
     /// A log that has become longer than this is started anew.
     const LOG_LIMIT: u64 = 1024 * 1024;
 
+    /// What CreateProcessWithTokenW takes, in UTF-16 units.
+    const LINE_LIMIT: usize = 1024;
+
     #[derive(Debug)]
     pub enum StartError {
         /// Explorer isn't there (yet), so nobody knows who is at the desktop.
@@ -102,15 +105,28 @@ mod process {
         log: Option<&Path>,
         job: &Job,
     ) -> std::result::Result<Started, StartError> {
-        let token = desktop_token()?;
+        let mut line: Vec<u16> = command_line(exe, args).encode_wide().collect();
+        if line.len() > LINE_LIMIT {
+            return Err(StartError::Failed(format!(
+                "the command line has {} characters, and Windows takes {LINE_LIMIT} here. \
+                 A shorter path would help",
+                line.len()
+            )));
+        }
+        line.push(0);
+
+        let (token, lowered) = desktop_token()?;
         let environment = Environment::of(&token).map_err(failed("the user's environment"))?;
         let nothing = shared(File::options().read(true).write(true).open("NUL"));
         let nothing = nothing.map_err(failed("NUL"))?;
         // A program that works matters more than its log.
-        let log = log.and_then(|log| shared(open_log(log)).ok());
+        let (log, log_error) = match log.map(|log| shared(open_log(log))) {
+            Some(Ok(log)) => (Some(log), None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+            None => (None, None),
+        };
         let output = HANDLE(log.as_ref().unwrap_or(&nothing).as_raw_handle());
 
-        let mut line: Vec<u16> = command_line(exe, args).encode_wide().chain([0]).collect();
         let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
         let how = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -141,21 +157,28 @@ mod process {
             (owned(made.hProcess), owned(made.hThread))
         };
 
-        // From here on it is ended on every way out but the last.
+        // From here on it is ended on every way out but the last. Only if we were
+        // killed ourselves before it is in the job, it would stay, suspended.
+        // This call can't start a program in a job, so there is no way around.
         let (tell, ended) = watch::channel(None);
-        let started = Started {
+        let mut started = Started {
+            lowered,
+            log_error,
             process: Arc::new(process),
+            family: None,
             ended,
         };
-        job.add_apart(&started)
+        let family = job
+            .add_apart(&started)
             .map_err(failed("tying it to RGB Studio"))?;
+        started.family = Some(family.clone());
         let process = started.process.clone();
         thread::Builder::new()
             .name("wait for a program".into())
             .spawn(move || {
-                if let Some(code) = exit_code(&process) {
-                    tell.send_replace(Some(code));
-                }
+                let code = exit_code(&process);
+                family.end(); // what it has left behind
+                tell.send_replace(code);
             })
             .map_err(|e| failed("waiting for it")(e.into()))?;
         // SAFETY: the handle is open.
@@ -176,9 +199,16 @@ mod process {
         Some(code as i32)
     }
 
-    /// A running program. It ends when this is dropped.
+    /// A running program. It ends when this is dropped. Whatever way it ends,
+    /// what it has started ends with it.
     pub struct Started {
+        /// Explorer has admin rights here, and the program got less than that.
+        /// Windows doesn't let it put a window into one of Explorer's then.
+        pub lowered: bool,
+        /// Why nothing is written to the log.
+        pub log_error: Option<String>,
         process: Arc<OwnedHandle>,
+        family: Option<Apart>,
         ended: watch::Receiver<Option<i32>>,
     }
 
@@ -191,8 +221,11 @@ mod process {
 
         /// Ends it, without waiting for that.
         pub fn kill(&mut self) {
-            // SAFETY: the handle is open. Fails only if it has ended already.
-            let _ = unsafe { TerminateProcess(handle(&self.process), 1) };
+            match &self.family {
+                Some(family) => family.end(),
+                // SAFETY: the handle is open. Fails only if it has ended already.
+                None => drop(unsafe { TerminateProcess(handle(&self.process), 1) }),
+            }
         }
     }
 
@@ -258,8 +291,8 @@ mod process {
     // ---------- the rights ----------
 
     /// The rights of the user at the desktop: those of Explorer, never more than
-    /// an ordinary program has.
-    fn desktop_token() -> std::result::Result<OwnedHandle, StartError> {
+    /// an ordinary program has. Also whether some had to be taken away for that.
+    fn desktop_token() -> std::result::Result<(OwnedHandle, bool), StartError> {
         let mut process = 0;
         // SAFETY: only asks. Without such a window the process stays 0.
         unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut process)) };
@@ -268,12 +301,12 @@ mod process {
         }
         let token = token_of(process).map_err(failed("the rights of the desktop's user"))?;
         if is_ordinary(&token).map_err(failed("looking at the desktop's rights"))? {
-            return Ok(token);
+            return Ok((token, false));
         }
         // With UAC switched off, Explorer is admin too.
         let token = lowered(&token).map_err(failed("taking the admin rights away"))?;
         match is_ordinary(&token) {
-            Ok(true) => Ok(token),
+            Ok(true) => Ok((token, true)),
             _ => Err(StartError::Failed("the admin rights didn't go away".into())),
         }
     }
@@ -310,21 +343,29 @@ mod process {
     /// Room for an answer that points to a SID, and for that SID.
     type Answer = [usize; 16];
 
-    /// `T` has to be what Windows answers this with. For some it must have
-    /// exactly the right size.
-    fn ask<T>(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS, answer: &mut T) -> Result<()> {
+    /// For some answers `T` must have exactly the right size.
+    ///
+    /// # Safety
+    /// `T` has to be what Windows answers this with, or an `Answer`.
+    unsafe fn ask<T>(
+        token: &OwnedHandle,
+        what: TOKEN_INFORMATION_CLASS,
+        answer: &mut T,
+    ) -> Result<()> {
         let mut size = size_of::<T>() as u32;
         let into: *mut T = answer;
-        // SAFETY: the size is that of the buffer.
-        unsafe { GetTokenInformation(handle(token), what, Some(into.cast()), size, &mut size) }
+        GetTokenInformation(handle(token), what, Some(into.cast()), size, &mut size)
     }
 
     /// Whether a program with these rights is neither admin nor above others.
     fn is_ordinary(token: &OwnedHandle) -> Result<bool> {
         let mut elevation = TOKEN_ELEVATION::default();
         let mut label = Answer::default();
-        ask(token, TokenElevation, &mut elevation)?;
-        ask(token, TokenIntegrityLevel, &mut label)?;
+        // SAFETY: the first is the structure for that, the second an `Answer`.
+        unsafe {
+            ask(token, TokenElevation, &mut elevation)?;
+            ask(token, TokenIntegrityLevel, &mut label)?;
+        }
         // SAFETY: Windows has put that structure there, and its SID has at least
         // one part.
         let level = unsafe {
@@ -373,7 +414,8 @@ mod process {
         // What it makes belongs to the user, not to the administrators, or it
         // couldn't use its own things.
         let mut answer = Answer::default();
-        ask(&less, TokenUser, &mut answer)?;
+        // SAFETY: it is an `Answer`.
+        unsafe { ask(&less, TokenUser, &mut answer)? };
         // SAFETY: Windows has put that structure there.
         let user = unsafe { (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         let owner = TOKEN_OWNER { Owner: user };
@@ -437,8 +479,8 @@ mod tests {
 mod windows_tests {
     use super::*;
     use crate::job::{quiet, Job};
-    use crate::paths;
     use crate::testdir::TestDir;
+    use crate::{launcher, paths};
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::Stdio;
@@ -447,9 +489,10 @@ mod windows_tests {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::CommandLineToArgvW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
     const LONG: Duration = Duration::from_secs(30);
 
@@ -457,7 +500,17 @@ mod windows_tests {
         args.iter().map(OsString::from).collect()
     }
 
+    /// Not skipped without them: nobody would see that nothing was tested.
+    fn assert_admin() {
+        assert!(
+            launcher::is_admin(),
+            "Only a program with admin rights can start one as another user. \
+             Run this test in a terminal that was opened as administrator."
+        );
+    }
+
     fn sleeper(job: &Job) -> Started {
+        assert_admin();
         let ping = paths::system().join("ping.exe");
         start(&ping, &args(&["-n", "60", "127.0.0.1"]), None, job).unwrap()
     }
@@ -485,6 +538,7 @@ mod windows_tests {
 
     #[tokio::test]
     async fn a_program_started_for_the_user_is_not_admin() {
+        assert_admin();
         let t = TestDir::new();
         let log = t.0.join("groups ü.txt");
         let job = Job::new().unwrap();
@@ -532,6 +586,7 @@ mod windows_tests {
 
     impl Family {
         async fn start(job: &Job) -> Family {
+            assert_admin();
             let dir = TestDir::new();
             let log = dir.0.join("log.txt");
             let script = format!(
@@ -599,16 +654,47 @@ mod windows_tests {
         assert!(ends(&family.child, 10_000), "the child still runs");
     }
 
-    #[tokio::test]
-    async fn how_long_a_command_line_can_be() {
+    #[test]
+    fn a_command_line_that_is_too_long_says_so() {
         let job = Job::new().unwrap();
         let whoami = paths::system().join("whoami.exe");
-        let short = command_line(&whoami, &[]).len() + 1;
-        for length in [1000, 1022, 1023, 1024, 1025, 1026, 2000, 8000] {
-            let args = args(&["x".repeat(length - short).as_str()]);
-            assert_eq!(command_line(&whoami, &args).len(), length);
-            let started = start(&whoami, &args, None, &job);
-            println!("{length}: {:?}", started.map(|_| ()));
+        let start = |length: usize| {
+            let short = command_line(&whoami, &[]).len() + 1;
+            start(&whoami, &args(&[&"x".repeat(length - short)]), None, &job)
+        };
+        assert_admin();
+        start(1024).unwrap();
+        match start(1025) {
+            Err(StartError::Failed(e)) => assert!(e.contains("has 1025 characters"), "{e}"),
+            other => panic!("{:?}", other.map(|_| ())),
         }
+    }
+
+    #[tokio::test]
+    async fn a_log_that_cannot_be_written_is_told() {
+        assert_admin();
+        let t = TestDir::new();
+        let job = Job::new().unwrap();
+        let whoami = paths::system().join("whoami.exe");
+        let start = |log: &Path| start(&whoami, &[], Some(log), &job).unwrap();
+        assert_eq!(start(&t.0.join("log.txt")).log_error, None);
+        let mut started = start(&t.0.join("missing").join("log.txt"));
+        assert!(started.log_error.is_some());
+        assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+    }
+
+    #[test]
+    fn it_tells_whether_explorer_has_admin_rights() {
+        let mut explorer = 0;
+        // SAFETY: only asks, and the handle is only ours.
+        let explorer = unsafe {
+            GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer));
+            let explorer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, explorer);
+            OwnedHandle::from_raw_handle(explorer.unwrap().0)
+        };
+        let admin = launcher::has_admin_rights(HANDLE(explorer.as_raw_handle()));
+        println!("Explorer has admin rights: {admin}");
+        let job = Job::new().unwrap();
+        assert_eq!(sleeper(&job).lowered, admin);
     }
 }

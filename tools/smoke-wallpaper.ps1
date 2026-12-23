@@ -97,6 +97,17 @@ $wallpaper = Join-Path $env:PUBLIC 'Pictures\my wallpaper.png'
 $pink = [Drawing.Color]::FromArgb(230, 20, 120)
 
 function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
+# Its window, once that is in one of the desktop's.
+function Get-WallpaperWindow([int]$id) {
+  [Desktop]::WindowsOf($id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
+}
+# Waits until nothing of a family runs any more, its console hosts included.
+# Gives the names of those that stayed.
+function Wait-Gone($family) {
+  $running = { $family | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } }
+  [void](Wait-For 20 { -not (& $running) })
+  & $running | ForEach-Object { $_.Name }
+}
 # How much of the screen is in the wallpaper's color, in percent.
 function Get-Pink {
   $file = Join-Path $Out 'wallpaper.png'
@@ -171,9 +182,7 @@ $parts = [ordered]@{
     if (-not $found) { return }
     Check 'the player is not admin' ([Desktop]::Integrity($found.Id) -eq 8192 -and -not [Native]::IsElevated($found.Id)) "integrity level $([Desktop]::Integrity($found.Id)), elevated $([Native]::IsElevated($found.Id))"
     $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $window = Wait-For 30 {
-      [Desktop]::WindowsOf($found.Id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
-    }
+    $window = Wait-For 30 { Get-WallpaperWindow $found.Id }
     Check 'its window is in the desktop''s' $window $(if ($window) { [Desktop]::Path($window) -join ' < ' } else { ([Desktop]::WindowsOf($found.Id) | ForEach-Object { [Desktop]::Path($_) -join ' < ' }) -join '; ' })
     if ($window) { Check 'it fills the screen' ("$([Native]::RectOf($window))" -eq "$($screen.X),$($screen.Y) $($screen.Width)x$($screen.Height)") "$([Native]::RectOf($window)), the screen has $($screen.Width)x$($screen.Height)" }
     # The runner's console, for one.
@@ -188,14 +197,32 @@ $parts = [ordered]@{
     Check 'nothing that it started is admin' ($high.Count -eq 0) "$($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
 
     Check 'it is still the same one' (@(Get-Player).Count -eq 1 -and (Get-Player).Id -eq $found.Id) "process $((Get-Player).Id)"
+    $said = @((Read-Log 'app.log') -match ' wallpaper: started')[-1]
+    Check 'it has the rights that Explorer has here' ($said -match ', lowered: false$') $said
+  }
+  'the player is killed' = {
+    $first = Get-Player
+    $family = @(Get-Family $first.Id)
+    Stop-Process -Id $first.Id -Force
+    $next = Wait-For 30 { Get-Player | Where-Object { $_.Id -ne $first.Id } }
+    $left = @(Wait-Gone $family)
+    Check 'all that it had started is gone' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
+    Check 'the app has started it again' (@($next).Count -eq 1) "process $($first.Id), then $($next.Id)"
+    Check 'and it plays, without admin rights' ((Wait-For 30 { Get-WallpaperWindow $next.Id }) -and [Desktop]::Integrity($next.Id) -eq 8192) "integrity level $([Desktop]::Integrity($next.Id))"
+  }
+  'the app is killed' = {
+    $last = Get-Player
+    # Its WebView2 has started its own programs by then.
+    [void](Wait-For 30 { @(Get-Family $last.Id).Count -ge 6 })
+    $family = @(Get-Family $last.Id)
     Stop-Process -Id $app.ProcessId -Force
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $gone = Wait-For 20 { -not (Get-Player) }
-    Check 'it is gone when the app was killed' $gone "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
-    $left = Wait-For 20 { -not ($family | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) }
-    Check 'and so is all that it started' $left
+    Check 'the player is gone' $gone "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+    $left = @(Wait-Gone $family)
+    Check 'and so is all that it had started' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
   }
-  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started|ended with Some\(1\))$|no tray icon' }
+  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started, lowered: false|ended with Some\(-?1\))$|no tray icon' }
 }
 
 $drawing = New-Object Drawing.Bitmap 640, 400
