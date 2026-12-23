@@ -152,8 +152,7 @@ impl Inner {
         }
         // No console: OpenRGB 1.1 prints its log to whatever console it
         // inherits.
-        let mut child = Command::from(job::quiet(exe))
-            .args(args)
+        let mut child = Command::from(command(exe, args))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -288,6 +287,16 @@ fn arguments(config: &Path, headless: bool) -> Vec<String> {
         .to_vec()
 }
 
+fn command(exe: &Path, args: &[String]) -> std::process::Command {
+    let mut command = job::quiet(exe);
+    command.args(args);
+    // Started by the scheduled task, ours is the one of Windows itself.
+    if let Some(folder) = exe.parent() {
+        command.current_dir(folder);
+    }
+    command
+}
+
 /// Turns one device detector on or off in OpenRGB's config, which it reads when
 /// it starts. True if that was a change.
 fn switch_detector(config: &Path, name: &str, on: bool) -> std::io::Result<bool> {
@@ -410,6 +419,15 @@ mod tests {
             json!({"Theme": "dark", "Detectors": {"initial": 1,
                 "detectors": {"A": true, "Kraken": false}}})
         );
+    }
+
+    #[test]
+    fn works_in_its_own_folder() {
+        let exe = Path::new("bin").join("OpenRGB").join("OpenRGB.exe");
+        let command = command(&exe, &["--server".into()]);
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert_eq!(command.get_current_dir(), exe.parent());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--server"]);
     }
 
     #[test]
