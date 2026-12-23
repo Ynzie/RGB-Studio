@@ -14,7 +14,7 @@
 
 - The player runs **as the normal user, never as admin**. If that isn't possible, it doesn't run and the tab says why. There is no fallback to our own rights.
 - RGB Studio and frame-rust stay separate programs. No frame-rust code is copied into this repository. Its `LICENSE` and `THIRD_PARTY_NOTICES.txt` ship beside the player.
-- Pinned: frame-rust `v2.5.1`, `frame-rust-v2.5.1-win64-portable.zip`, SHA-256 `931f03e4e3d58595538a6f61d12c617fbb5056b37596972105a68ae3c0d6c58c`. A mismatch stops the build.
+- Pinned: frame-rust `v3.0.0`, `frame-rust-v3.0.0-win64-portable.zip`, SHA-256 `33f029bc944f90fa8389544b0ff5d8042c7a39c0be4a5b363dd4e70a4ec6367a`. A mismatch stops the build.
 - Wallpapers of the type `application` (programs) are never started, also not through a preset.
 - Titles, paths and pictures of wallpapers come from strangers: escape them in the page, cap what is read (`project.json` 4 MiB, preview 16 MiB), and never leave a wallpaper's folder through its `file` or `preview` (`..`, absolute paths).
 - No wallpaper runs until the user picks one. With none picked, no player process exists.

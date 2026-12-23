@@ -1,22 +1,30 @@
-# Downloads frame-rust's wallpaper player (2.5.1) into bin\frame-rust.
-# "Build RGB Studio.bat" runs this automatically when it is missing.
-# To get it again, quit RGB Studio and run:
+# Downloads frame-rust's wallpaper player (3.0.0) into bin\frame-rust.
+# "Build RGB Studio.bat" runs this with -IfNeeded, which does nothing if exactly
+# this version is there. To get it again, quit RGB Studio and run:
 #   powershell -ExecutionPolicy Bypass -File tools\update-wallpaper-player.ps1
-# then "Build RGB Studio.bat". For another version, change the three lines below.
+# then "Build RGB Studio.bat". For another version, change the four lines below.
 #
 # frame-rust (GPL-3.0-only, https://github.com/aliumutidiz/frame-rust) stays a
 # program of its own. Its license and notices are kept beside it.
+param([switch]$IfNeeded)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'      # much faster downloads in Windows PowerShell
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$version = '2.5.1'
-$url = 'https://github.com/aliumutidiz/frame-rust/releases/download/v2.5.1/frame-rust-v2.5.1-win64-portable.zip'
-$sha256 = '931f03e4e3d58595538a6f61d12c617fbb5056b37596972105a68ae3c0d6c58c'
+$version = '3.0.0'
+$url = 'https://github.com/aliumutidiz/frame-rust/releases/download/v3.0.0/frame-rust-v3.0.0-win64-portable.zip'
+$sha256 = '33f029bc944f90fa8389544b0ff5d8042c7a39c0be4a5b363dd4e70a4ec6367a'
+# Of frame-tools.exe itself, which doesn't say its version.
+$program = 'e3f613472eb5114b91e7cbf864287fea1eefe9e496fdf6e301ad0ae30c0ce7e3'
 
-# Only the player itself: the .bat files run this before they stop RGB Studio.
-if (Get-Process 'frame-tools' -ErrorAction SilentlyContinue) {
+$dest = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\frame-rust'
+$exe = Join-Path $dest 'frame-tools.exe'
+if ($IfNeeded -and (Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -eq $program) { exit 0 }
+
+# Only a player from this folder is in the way: the .bat files run this before
+# they stop RGB Studio, which has its own copy.
+if (Get-Process 'frame-tools' -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path -eq $exe }) {
     throw 'Quit RGB Studio first (tray icon > Quit). If it keeps running, use an admin cmd: taskkill /f /t /im "RGB Studio.exe"'
 }
 
@@ -33,7 +41,9 @@ $tmp = Join-Path $env:TEMP "frame-rust_${version}_extract"
 if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
 Expand-Archive $zip -DestinationPath $tmp -Force
 
-$dest = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\frame-rust'
+$have = (Get-FileHash (Join-Path $tmp 'bin\frame-tools.exe') -Algorithm SHA256).Hash
+if ($have -ne $program) { throw "frame-tools.exe in it has the SHA-256 $have, not $program." }
+
 if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 # Not frame-rust's own app. The program comes last: the build takes it for a

@@ -392,6 +392,7 @@ $parts = [ordered]@{
     $first = Wait-Shown 'before the switch' 'Smoke Video' $colors.video 60
     $line = (Get-CimInstance Win32_Process -Filter "ProcessId = $($first.Id)").CommandLine
     Check 'a video is silent at first' ($line -match 'run-video' -and $line -notmatch '--unmute') $line
+    Check 'and stays on the graphics card that Windows has first' ($line -match ' --adapter "" ') $line
     Push-Tab 'label[for=wpMuted]'
     $line = Wait-For 20 { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -match '--unmute' } }
     Check 'the switch gives it its sound' $line $line

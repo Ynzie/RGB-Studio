@@ -739,9 +739,12 @@ fn arguments(
                 args.extend(["--volume", &volume].map(Into::into));
             }
         }
-        // Silent unless it is told otherwise.
+        // Silent unless it is told otherwise. Without a name of a graphics card
+        // it takes the one that saves power, which often isn't the monitor's;
+        // with an empty one mpv takes Windows' first.
         Kind::Video => {
             args.extend(["run-video".into(), play.into()]);
+            args.extend(["--adapter", ""].map(Into::into));
             if !muted {
                 args.extend(["--volume", &volume, "--unmute"].map(Into::into));
             }
@@ -1160,7 +1163,10 @@ mod tests {
         assert_eq!(rig.running(), 2);
         for (id, path, device) in [("a", &rain, 1), ("b", &snow, 2)] {
             let path = path.to_str().unwrap();
-            assert_eq!(rig.last(id).args, full(&["run-video", path], device));
+            assert_eq!(
+                rig.last(id).args,
+                full(&["run-video", path, "--adapter", ""], device)
+            );
         }
         let status = json!({"monitors": {
             "a": {"path": rain, "state": "playing", "error": null},
@@ -1235,11 +1241,11 @@ mod tests {
                     text(&scene)
                 ),
             ),
-            (&video, &quiet, format!("run-video|{file}")),
+            (&video, &quiet, format!("run-video|{file}|--adapter|")),
             (
                 &video,
                 &loud,
-                format!("run-video|{file}|--volume|70|--unmute"),
+                format!("run-video|{file}|--adapter||--volume|70|--unmute"),
             ),
             (&picture, &quiet, format!("run-video|{}", text(&picture))),
             (&picture, &loud, format!("run-video|{}", text(&picture))),
