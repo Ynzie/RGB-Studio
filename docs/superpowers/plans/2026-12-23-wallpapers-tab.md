@@ -104,6 +104,7 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper;
 
 **Files:**
 - Create: `crates/core/src/wallpapers/choice.rs`, `crates/core/src/wallpapers/players.rs`
+- Modify: `crates/core/src/wallpapers/library.rs` (`pub fn engine(steam: &[PathBuf]) -> Option<PathBuf>`, taken out of `scan`)
 
 **Interfaces:**
 - Consumes: Task 2's `look_at`, `Shared::{settings, update_settings, emit, store}`.
@@ -124,15 +125,23 @@ pub struct Monitor { pub id: String, pub device: String, pub name: String, pub p
 #[async_trait]
 pub trait Host: Send + Sync {
     fn monitors(&self) -> Vec<Monitor>;
+    /// Wallpaper Engine's `assets`, asked before each start.
+    fn engine(&self) -> Option<PathBuf>;
     /// `monitor`: its lasting id. The host keeps a log and a browser folder for each.
     async fn start(&self, monitor: &str, args: Vec<OsString>) -> Result<Box<dyn Player>, HostError>;
 }
 pub enum HostError { NotYet, Failed(String) }
 #[async_trait]
-pub trait Player: Send { async fn wait(&mut self) -> Option<i32>; fn kill(&mut self); }
+pub trait Player: Send {
+    async fn wait(&mut self) -> Option<i32>;
+    fn kill(&mut self);
+    /// After its end: why, for the user, if the host knows.
+    fn why(&self) -> Option<String> { None }
+}
 
 impl Players {
     pub fn new(shared: Arc<Shared>, host: Arc<dyn Host>) -> Players;
+    pub async fn begin(&self);           // once, when the app starts
     pub async fn apply(&self);           // after any change; safe to repeat
     pub fn status(&self) -> Value;       // {monitors: {id: {path, state, error}}}
     pub async fn stop(&self);
@@ -147,6 +156,8 @@ impl Players {
   - A preset of a scene or web page (`play` isn't `path`): also `--preset-dir <path>`.
   - `Application` and `Unknown`, or no `play`: no player at all.
 - Between ending a player and starting the next one on the same monitor: 500 ms, as its browser helpers go a moment later.
+- `begin`: with `at_startup` off it first empties `monitors` and saves that, so nothing comes back later either; then `apply`.
+- `error` of a failure: the `trouble` of `look_at`, the text of `HostError::Failed`, or after three quick ends `why()`, else `The wallpaper player stopped (code <n>).`
 - `state` is `playing`, `waiting` or `failed`. Event: `wallpapers-status`, the same value, on every change.
 
 - [ ] **Step 1: Write the failing tests** with a fake `Host` and paused time: `nothing_picked_starts_nothing`; `one_player_per_monitor`; `arguments_of_each_kind` (the exact lists, muted and not); `a_preset_is_played_through_its_base`; `a_program_never_starts`; `only_what_changed_starts_again`; `a_player_that_ends_is_started_again_later` (after 2, 10, 60 s); `three_quick_ends_in_a_row_are_a_failure` (each under 30 s; then only a new `apply` with a change tries again); `one_monitor_failing_leaves_the_other`; `a_missing_monitor_is_waited_for_and_gets_its_wallpaper_back`; `the_same_monitor_under_another_device_name`; `waits_for_the_desktop` (`NotYet`: again every 2 s, not counted as a failure); `a_deleted_item_is_a_failure_with_its_reason`; `not_at_startup_if_switched_off`; `stop_ends_all_and_nothing_comes_back`; `bad_values_in_the_settings_become_the_defaults`.
@@ -167,7 +178,7 @@ impl Players {
 
 - [ ] **Step 1: Write the failing tests:** in `bridge.test.js` the six calls with their arguments; in `app/src/wallpapers.rs` `pick_takes_only_what_the_library_has` and `one_with_trouble_is_not_picked`; in `monitors.rs` on Windows `every_monitor_has_an_id_and_a_name`.
 - [ ] **Step 2: Run them.** `node --test tests/ui/bridge.test.js` and `cargo test -p rgb-studio --lib` Expected: FAIL.
-- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `apply` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB. Every monitor's player gets its own `WEBVIEW2_USER_DATA_FOLDER` in the user's `%LOCALAPPDATA%\rgb-studio` and its own log file: two players that share a browser folder share its process, and ending one blanks the other. A player that fails and was `lowered` says so: `Windows runs the desktop as administrator here, so the wallpaper can't be put behind the icons.`
+- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `apply` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB. Every monitor's player gets its own `WEBVIEW2_USER_DATA_FOLDER` in the user's `%LOCALAPPDATA%\rgb-studio` and its own log file: two players that share a browser folder share its process, and ending one blanks the other. A player that fails and was `lowered` says so: `Windows runs the desktop as administrator here, so the wallpaper can't be put behind the icons.` Else `why()` is the last line of its log that has `error` in it.
 - [ ] **Step 4: Run them**, and `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS.
 - [ ] **Step 5: Commit** `Let the page pick wallpapers`
 
@@ -180,7 +191,7 @@ impl Players {
 
 - [ ] **Step 1: Write the failing tests** in `page.spec.js`: `the tab lists wallpapers with picture, title and kind`; `a click plays it on the chosen monitor`; `the one that plays is marked, and can be stopped`; `one with trouble can't be clicked and says why`; `search and the kind filter`; `titles are text, not HTML`; `no Wallpaper Engine: says what works without it`; `Wallpaper Engine is running: says to quit it`; `volume, mute, frame rate, pause and startup are sent`; `a failure shows its reason`; `300 items stay quick` (pictures load only when seen).
 - [ ] **Step 2: Run them.** `npx playwright test tests/ui/page.spec.js --trace off -g wallpaper` Expected: FAIL.
-- [ ] **Step 3: Implement.** A nav button `Wallpapers` under `Peripherals`. From top to bottom: monitors as chips (`All monitors` first; hidden with one monitor), what plays now with `Stop`, search and the filter `All / Scenes / Videos / Web / Own files`, `Add file`, `Rescan`, the grid of cards. Below: volume, mute, frame rate `15 / 30 / 60`, `Pause during fullscreen apps`, `Show again when Windows starts`. Cards, chips and switches as on the other pages, in all six themes. The library is read when the tab is first opened.
+- [ ] **Step 3: Implement.** A nav button `Wallpapers` under `Peripherals`. From top to bottom: monitors as chips (`All monitors` first; hidden with one monitor), what plays now with `Stop`, search and the filter `All / Scenes / Videos / Web / Own files`, `Add file`, `Rescan`, the grid of cards. Below: volume, mute, frame rate `15 / 30 / 60`, `Pause during fullscreen apps`, `Show again when RGB Studio starts`. Cards, chips and switches as on the other pages, in all six themes. The library is read when the tab is first opened. A Workshop item counts as the one that plays if its folder's name (its Workshop id) is the same: a copy in another Steam library is the same item.
 - [ ] **Step 4: Run them** and the whole page suite. Expected: PASS. Take pictures of the tab in two themes and at 1280×820 and the smallest window.
 - [ ] **Step 5: Commit** `Add the Wallpapers tab`
 
