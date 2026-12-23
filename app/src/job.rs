@@ -136,9 +136,17 @@ mod object {
 
         /// Right after starting it. Fails only for one that has ended already.
         pub fn add(&self, process: &impl Process) {
-            if let Some(process) = process.handle() {
+            let _ = self.try_add(process);
+        }
+
+        /// For one that may not run at all without it.
+        pub fn try_add(&self, process: &impl Process) -> windows::core::Result<()> {
+            match process.handle() {
                 // SAFETY: both handles are open for as long as they are borrowed.
-                let _ = unsafe { AssignProcessToJobObject(self.handle(), HANDLE(process)) };
+                Some(process) => unsafe {
+                    AssignProcessToJobObject(self.handle(), HANDLE(process))
+                },
+                None => Ok(()), // it has ended
             }
         }
     }

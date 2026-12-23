@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod backend;
 pub mod bounds;
+pub mod desktop_user;
 pub mod hw;
 #[cfg(windows)]
 pub mod installer;

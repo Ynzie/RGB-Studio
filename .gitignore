@@ -9,6 +9,7 @@ app/permissions/
 bin/OpenRGB/
 bin/OpenRGB.*/
 bin/LHM/
+bin/frame-rust/
 
 # Personal: keys, logs, diagnostics, old stuff
 src/local-config.json

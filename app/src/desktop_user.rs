@@ -1,0 +1,523 @@
+//! Starts a program with the rights of the user at the desktop. RGB Studio runs
+//! as admin, and what shows wallpapers must not: they come from strangers.
+
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+
+/// The command line for these arguments, as Windows programs take it apart.
+pub fn command_line(exe: &Path, args: &[OsString]) -> OsString {
+    // A path can't have a quote in it.
+    let mut line = OsString::from("\"");
+    line.push(exe);
+    line.push("\"");
+    for arg in args {
+        line.push(" ");
+        line.push(quote(arg));
+    }
+    line
+}
+
+/// Backslashes only have a meaning in front of a quote. Each is doubled there.
+fn quote(arg: &OsStr) -> OsString {
+    let bytes = arg.as_encoded_bytes();
+    if !bytes.is_empty() && !bytes.iter().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.into();
+    }
+    let mut quoted = vec![b'"'];
+    let mut backslashes = 0;
+    for &byte in bytes {
+        if byte == b'"' {
+            quoted.extend(vec![b'\\'; backslashes + 1]);
+        }
+        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
+        quoted.push(byte);
+    }
+    quoted.extend(vec![b'\\'; backslashes]);
+    quoted.push(b'"');
+    // SAFETY: the bytes of an OsStr, with only ASCII added between characters.
+    unsafe { OsString::from_encoded_bytes_unchecked(quoted) }
+}
+
+#[cfg(windows)]
+pub use process::{start, StartError, Started};
+
+#[cfg(windows)]
+mod process {
+    use super::*;
+    use crate::job::{Job, Process};
+    use std::ffi::c_void;
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::sync::Arc;
+    use std::thread;
+    use tokio::sync::watch;
+    use windows::core::{Error, Result, HSTRING, PWSTR};
+    use windows::Win32::Foundation::{
+        SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT,
+    };
+    use windows::Win32::Security::{
+        AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx,
+        GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        InitializeAcl, SecurityImpersonation, SetTokenInformation, TokenDefaultDacl,
+        TokenElevation, TokenIntegrityLevel, TokenOwner, TokenPrimary, TokenUser,
+        WinLocalSystemSid, WinMediumLabelSid, ACL, ACL_REVISION, LUA_TOKEN, PSID,
+        SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
+        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+    };
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows::Win32::System::SystemServices::{
+        SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken, ResumeThread,
+        TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    /// A log that has become longer than this is started anew.
+    const LOG_LIMIT: u64 = 1024 * 1024;
+
+    #[derive(Debug)]
+    pub enum StartError {
+        /// Explorer isn't there (yet), so nobody knows who is at the desktop.
+        NoDesktop,
+        Failed(String),
+    }
+
+    fn failed(what: &str) -> impl FnOnce(Error) -> StartError + '_ {
+        move |e| StartError::Failed(format!("{what}: {e}"))
+    }
+
+    /// Starts a program as the user whose desktop this is, without admin rights,
+    /// in its own folder and without a console window. What it prints is added
+    /// to `log`. Only works with admin rights, and blocks for a moment.
+    pub fn start(
+        exe: &Path,
+        args: &[OsString],
+        log: Option<&Path>,
+        job: &Job,
+    ) -> std::result::Result<Started, StartError> {
+        let token = desktop_token()?;
+        let environment = Environment::of(&token).map_err(failed("the user's environment"))?;
+        let nothing = shared(File::options().read(true).write(true).open("NUL"));
+        let nothing = nothing.map_err(failed("NUL"))?;
+        // A program that works matters more than its log.
+        let log = log.and_then(|log| shared(open_log(log)).ok());
+        let output = HANDLE(log.as_ref().unwrap_or(&nothing).as_raw_handle());
+
+        let mut line: Vec<u16> = command_line(exe, args).encode_wide().chain([0]).collect();
+        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+        let how = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: HANDLE(nothing.as_raw_handle()),
+            hStdOutput: output,
+            hStdError: output,
+            ..Default::default()
+        };
+        let folder = HSTRING::from(exe.parent().unwrap_or(Path::new("")));
+        let mut made = PROCESS_INFORMATION::default();
+        // SAFETY: all texts and handles outlive the call. The two handles it
+        // makes are only ours.
+        let (process, thread) = unsafe {
+            CreateProcessWithTokenW(
+                handle(&token),
+                CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
+                &HSTRING::from(exe),
+                Some(PWSTR(line.as_mut_ptr())),
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                Some(environment.0),
+                &folder,
+                &how,
+                &mut made,
+            )
+            .map_err(failed("starting it as the desktop's user"))?;
+            (owned(made.hProcess), owned(made.hThread))
+        };
+
+        // From here on it is ended on every way out but the last.
+        let (tell, ended) = watch::channel(None);
+        let started = Started {
+            process: Arc::new(process),
+            ended,
+        };
+        job.try_add(&started)
+            .map_err(failed("tying it to RGB Studio"))?;
+        let process = started.process.clone();
+        thread::Builder::new()
+            .name("wait for a program".into())
+            .spawn(move || {
+                if let Some(code) = exit_code(&process) {
+                    tell.send_replace(Some(code));
+                }
+            })
+            .map_err(|e| failed("waiting for it")(e.into()))?;
+        // SAFETY: the handle is open.
+        if unsafe { ResumeThread(handle(&thread)) } == u32::MAX {
+            return Err(failed("letting it run")(Error::from_thread()));
+        }
+        Ok(started)
+    }
+
+    /// Blocks until it has ended.
+    fn exit_code(process: &OwnedHandle) -> Option<i32> {
+        let mut code = 0;
+        // SAFETY: the handle is open.
+        unsafe {
+            WaitForSingleObject(handle(process), INFINITE);
+            GetExitCodeProcess(handle(process), &mut code).ok()?;
+        }
+        Some(code as i32)
+    }
+
+    /// A running program. It ends when this is dropped.
+    pub struct Started {
+        process: Arc<OwnedHandle>,
+        ended: watch::Receiver<Option<i32>>,
+    }
+
+    impl Started {
+        /// Until it has ended. Its exit code, if Windows tells.
+        pub async fn wait(&mut self) -> Option<i32> {
+            let ended = self.ended.wait_for(Option::is_some).await;
+            ended.ok().and_then(|code| *code)
+        }
+
+        /// Ends it, without waiting for that.
+        pub fn kill(&mut self) {
+            // SAFETY: the handle is open. Fails only if it has ended already.
+            let _ = unsafe { TerminateProcess(handle(&self.process), 1) };
+        }
+    }
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    impl Process for Started {
+        fn handle(&self) -> Option<RawHandle> {
+            Some(self.process.as_raw_handle())
+        }
+    }
+
+    fn handle(owned: &OwnedHandle) -> HANDLE {
+        HANDLE(owned.as_raw_handle())
+    }
+
+    /// # Safety
+    /// The handle must be open, and nobody else may close it.
+    unsafe fn owned(handle: HANDLE) -> OwnedHandle {
+        OwnedHandle::from_raw_handle(handle.0)
+    }
+
+    /// Added to what is there: with a start after a crash, its reason would be
+    /// gone otherwise.
+    fn open_log(path: &Path) -> io::Result<File> {
+        if fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+            File::create(path)?;
+        }
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+
+    /// Lets a program that we start have this file.
+    fn shared(file: io::Result<File>) -> Result<File> {
+        let file = file?;
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: the handle is open.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
+        Ok(file)
+    }
+
+    /// The environment variables of a user.
+    struct Environment(*mut c_void);
+
+    impl Environment {
+        fn of(token: &OwnedHandle) -> Result<Environment> {
+            let mut block = std::ptr::null_mut();
+            // SAFETY: the handle is open. The block is freed once, below.
+            unsafe { CreateEnvironmentBlock(&mut block, Some(handle(token)), false)? };
+            Ok(Environment(block))
+        }
+    }
+
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            // SAFETY: it is from CreateEnvironmentBlock, and nobody has it any more.
+            let _ = unsafe { DestroyEnvironmentBlock(self.0) };
+        }
+    }
+
+    // ---------- the rights ----------
+
+    /// The rights of the user at the desktop: those of Explorer, never more than
+    /// an ordinary program has.
+    fn desktop_token() -> std::result::Result<OwnedHandle, StartError> {
+        let mut process = 0;
+        // SAFETY: only asks. Without such a window the process stays 0.
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut process)) };
+        if process == 0 {
+            return Err(StartError::NoDesktop);
+        }
+        let token = token_of(process).map_err(failed("the rights of the desktop's user"))?;
+        if is_ordinary(&token).map_err(failed("looking at the desktop's rights"))? {
+            return Ok(token);
+        }
+        // With UAC switched off, Explorer is admin too.
+        let token = lowered(&token).map_err(failed("taking the admin rights away"))?;
+        match is_ordinary(&token) {
+            Ok(true) => Ok(token),
+            _ => Err(StartError::Failed("the admin rights didn't go away".into())),
+        }
+    }
+
+    /// A copy of a process's token, to start others with.
+    fn token_of(process: u32) -> Result<OwnedHandle> {
+        // SAFETY: every handle is only ours, and closed when it is dropped.
+        unsafe {
+            let process = owned(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                process,
+            )?);
+            let mut token = HANDLE::default();
+            OpenProcessToken(handle(&process), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)?;
+            let token = owned(token);
+            let mut copy = HANDLE::default();
+            DuplicateTokenEx(
+                handle(&token),
+                TOKEN_QUERY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut copy,
+            )?;
+            Ok(owned(copy))
+        }
+    }
+
+    /// Room for what is asked for here, with the SID that it points to.
+    type Answer = [usize; 16];
+
+    fn ask(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS, answer: &mut Answer) -> Result<()> {
+        let mut size = size_of::<Answer>() as u32;
+        let into = Some(answer.as_mut_ptr().cast::<c_void>());
+        // SAFETY: the size is that of the buffer.
+        unsafe { GetTokenInformation(handle(token), what, into, size, &mut size) }
+    }
+
+    /// Whether a program with these rights is neither admin nor above others.
+    fn is_ordinary(token: &OwnedHandle) -> Result<bool> {
+        let mut elevation = Answer::default();
+        let mut label = Answer::default();
+        ask(token, TokenElevation, &mut elevation)?;
+        ask(token, TokenIntegrityLevel, &mut label)?;
+        // SAFETY: Windows has put these structures there, and the SID beside its
+        // own has at least one part.
+        let (elevated, level) = unsafe {
+            let elevation = &*elevation.as_ptr().cast::<TOKEN_ELEVATION>();
+            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let last = u32::from(*GetSidSubAuthorityCount(sid)) - 1;
+            (
+                elevation.TokenIsElevated != 0,
+                *GetSidSubAuthority(sid, last),
+            )
+        };
+        Ok(!elevated && level <= SECURITY_MANDATORY_MEDIUM_RID as u32)
+    }
+
+    /// Room for a SID of any length.
+    type Sid = [u32; 17];
+
+    fn well_known(kind: WELL_KNOWN_SID_TYPE, sid: &mut Sid) -> Result<PSID> {
+        let mut size = size_of::<Sid>() as u32;
+        let made = PSID(sid.as_mut_ptr().cast());
+        // SAFETY: the size is that of the buffer.
+        unsafe { CreateWellKnownSid(kind, None, Some(made), &mut size)? };
+        Ok(made)
+    }
+
+    /// What Windows itself leaves of an admin's rights for ordinary programs.
+    fn lowered(token: &OwnedHandle) -> Result<OwnedHandle> {
+        let set = |token: &OwnedHandle, what, value: *const c_void, size: usize| {
+            // SAFETY: all callers give a structure of that kind with its size.
+            unsafe { SetTokenInformation(handle(token), what, value, size as u32) }
+        };
+        let mut less = HANDLE::default();
+        // SAFETY: the new handle is only ours.
+        let less = unsafe {
+            CreateRestrictedToken(handle(token), LUA_TOKEN, None, None, None, &mut less)?;
+            owned(less)
+        };
+
+        let mut sid = Sid::default();
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: well_known(WinMediumLabelSid, &mut sid)?,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        // SAFETY: the SID was just made.
+        let size = size_of_val(&label) + unsafe { GetLengthSid(label.Label.Sid) } as usize;
+        set(&less, TokenIntegrityLevel, (&raw const label).cast(), size)?;
+
+        // What it makes belongs to the user, not to the administrators, or it
+        // couldn't use its own things.
+        let mut answer = Answer::default();
+        ask(&less, TokenUser, &mut answer)?;
+        // SAFETY: Windows has put that structure there.
+        let user = unsafe { (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let owner = TOKEN_OWNER { Owner: user };
+        let size = size_of_val(&owner);
+        set(&less, TokenOwner, (&raw const owner).cast(), size)?;
+
+        let mut sid = Sid::default();
+        let system = well_known(WinLocalSystemSid, &mut sid)?;
+        let mut list = [0u32; 64]; // more than two entries need
+        let entries = list.as_mut_ptr().cast::<ACL>();
+        // SAFETY: the size is that of the buffer, and both SIDs are valid.
+        unsafe {
+            InitializeAcl(entries, size_of_val(&list) as u32, ACL_REVISION)?;
+            AddAccessAllowedAce(entries, ACL_REVISION, GENERIC_ALL.0, system)?;
+            AddAccessAllowedAce(entries, ACL_REVISION, GENERIC_ALL.0, user)?;
+        }
+        let access = TOKEN_DEFAULT_DACL {
+            DefaultDacl: entries,
+        };
+        let size = size_of_val(&access);
+        set(&less, TokenDefaultDacl, (&raw const access).cast(), size)?;
+        Ok(less)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(args: &[&str]) -> OsString {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        command_line(Path::new(r"C:\RGB Studio\player.exe"), &args)
+    }
+
+    #[test]
+    fn command_line_quotes_as_windows_reads_it() {
+        for (arg, quoted) in [
+            ("--mute", "--mute"),
+            (r"\\.\DISPLAY1", r"\\.\DISPLAY1"),
+            (r"D:\my wallpapers\a.png", r#""D:\my wallpapers\a.png""#),
+            ("a\tb", "\"a\tb\""),
+            ("", r#""""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+            (r"C:\dir\", r"C:\dir\"),
+            (r"C:\my dir\", r#""C:\my dir\\""#),
+            (r"C:\my dir\\", r#""C:\my dir\\\\""#),
+            ("Grüße 日本", "\"Grüße 日本\""),
+            ("ü", "ü"),
+        ] {
+            let expected = format!(r#""C:\RGB Studio\player.exe" {quoted}"#);
+            assert_eq!(line(&[arg]), *expected, "{arg}");
+        }
+        assert_eq!(line(&[]), r#""C:\RGB Studio\player.exe""#);
+        let expected = r#""C:\RGB Studio\player.exe" a "" "b c""#;
+        assert_eq!(line(&["a", "", "b c"]), expected);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::job::{quiet, Job};
+    use crate::paths;
+    use crate::testdir::TestDir;
+    use std::os::windows::ffi::OsStringExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    fn sleeper(job: &Job) -> Started {
+        let ping = paths::system().join("ping.exe");
+        start(&ping, &args(&["-n", "60", "127.0.0.1"]), None, job).unwrap()
+    }
+
+    #[test]
+    fn windows_reads_the_arguments_as_they_were() {
+        let exe = Path::new(r"C:\RGB Studio\player.exe");
+        let mut given = args(&["", "a b", r#"q"\"#, r"C:\my dir\\", "ü", r#"\\"\ x\"#]);
+        given.push(OsString::from_wide(&[0x61, 0x20, 0xd800])); // not valid Unicode
+        let line = HSTRING::from(command_line(exe, &given).as_os_str());
+        let mut count = 0;
+        // SAFETY: the texts are copied before they are freed.
+        let read: Vec<OsString> = unsafe {
+            let texts = CommandLineToArgvW(&line, &mut count);
+            assert!(!texts.is_null());
+            let all = std::slice::from_raw_parts(texts, count as usize);
+            let copy = |text: &PWSTR| OsString::from_wide(text.as_wide());
+            let read = all.iter().map(copy).collect();
+            LocalFree(Some(HLOCAL(texts.cast())));
+            read
+        };
+        assert_eq!(read[0], exe);
+        assert_eq!(read[1..], given);
+    }
+
+    #[tokio::test]
+    async fn a_program_started_for_the_user_is_not_admin() {
+        let t = TestDir::new();
+        let log = t.0.join("groups ü.txt");
+        let job = Job::new().unwrap();
+        let whoami = paths::system().join("whoami.exe");
+        for _ in 0..2 {
+            let mut started = start(&whoami, &args(&["/groups"]), Some(&log), &job).unwrap();
+            let code = timeout(LONG, started.wait()).await.unwrap();
+            assert_eq!(code, Some(0));
+        }
+        let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+        println!("{said}");
+        // Medium, not high. And both runs are there: a crash can be looked into
+        // after the next start.
+        assert_eq!(said.matches("S-1-16-8192").count(), 2);
+        assert!(!said.contains("S-1-16-12288"));
+    }
+
+    #[tokio::test]
+    async fn it_ends_with_the_job() {
+        let job = Job::new().unwrap();
+        // As in the app, where OpenRGB and others are in it already.
+        let mut helper = quiet(paths::system().join("ping.exe"));
+        helper.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+        let mut helper = helper.spawn().unwrap();
+        job.add(&helper);
+        let (mut one, mut two) = (sleeper(&job), sleeper(&job));
+        for started in [&mut one, &mut two] {
+            let early = timeout(Duration::from_millis(300), started.wait()).await;
+            assert!(early.is_err(), "ended with {early:?}");
+        }
+
+        drop(job);
+        for started in [&mut one, &mut two] {
+            timeout(LONG, started.wait()).await.expect("still running");
+        }
+        helper.wait().unwrap();
+    }
+}
