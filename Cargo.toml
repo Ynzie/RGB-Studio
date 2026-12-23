@@ -2,12 +2,14 @@
 resolver = "2"
 members = ["app", "crates/core"]
 
-# One version for every crate, so the app and the library can't drift apart.
+# The only place with the version: both crates, the exe and the installer take it
+# from here. "Publish Update.bat" raises it.
 [workspace.package]
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.92"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/Ynzie/RGB-Studio"
 
 # Smaller, and nothing here needs symbols: a panic is logged with its place in
 # the code.

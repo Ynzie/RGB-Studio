@@ -23,6 +23,17 @@
     "active": true,
     "targets": ["nsis"],
     "publisher": "Anthony",
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "copyright": "Anthony",
+    "homepage": "https://github.com/Ynzie/RGB-Studio",
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "nsis": {
+        "installMode": "both",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "installer/hooks.nsh"
+      }
+    }
   }
 }

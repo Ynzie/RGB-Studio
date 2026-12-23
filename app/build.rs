@@ -1,7 +1,5 @@
 //! Makes the page's rights and the Windows resources part of the program.
 
-use std::path::Path;
-
 fn main() {
     let key = giphy_key().unwrap_or_default();
     println!("cargo:rustc-env=GIPHY_KEY={key}");
@@ -35,12 +33,9 @@ fn commands() -> &'static [&'static str] {
 /// Personal keys that must not be in the public repo live in local-config.json
 /// (git-ignored, still built into your own builds). Settings can override them.
 fn giphy_key() -> Option<String> {
-    let files = ["local-config.json", "../src/local-config.json"];
-    for file in files {
-        println!("cargo:rerun-if-changed={file}");
-    }
-    let file = files.into_iter().find(|file| Path::new(file).exists())?;
-    let text = std::fs::read_to_string(file).ok()?;
+    const FILE: &str = "local-config.json";
+    println!("cargo:rerun-if-changed={FILE}");
+    let text = std::fs::read_to_string(FILE).ok()?;
     let config: serde_json::Value = serde_json::from_str(&text).ok()?;
     let key = config["giphyKey"].as_str()?.trim();
     // One line of printable characters, or it would be read as something else.
