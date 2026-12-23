@@ -363,10 +363,10 @@ impl Wallpapers {
             }
         })
         .await;
-        self.0.players.apply().await;
+        self.0.players.monitors_changed().await;
     }
 
-    /// Also whether they are others than the page knows.
+    /// Also whether they are others than the last time.
     fn list_monitors(&self) -> (Vec<Monitor>, bool) {
         let mut known = lock(&self.0.monitors);
         let now = self.0.pc.monitors();
@@ -1247,6 +1247,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn changed_monitors_try_a_failed_one_again() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        *lock(&rig.pc.broken) = true;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(rig.playing().await.len(), 0);
+        *lock(&rig.pc.broken) = false;
+        rig.all.monitors_changed().await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.playing().await, ["a"]);
+    }
+
+    #[test]
+    fn every_file_of_the_dialog_can_be_played() {
+        let dir = TestDir::new();
+        let kinds = [Kind::Video, Kind::Image, Kind::Web, Kind::Live2d];
+        for ((name, endings), kind) in FILE_KINDS.iter().zip(kinds) {
+            for ending in *endings {
+                let item = look_at(&dir.file(&format!("a.{ending}")), None);
+                assert_eq!((item.kind, item.trouble), (kind, None), "{name}: {ending}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_good_values_are_set() {
         let rig = Rig::new(&[]);
         let good = json!({"fps": 60, "volume": 0, "muted": false, "pause": false,
@@ -1291,6 +1318,7 @@ mod tests {
         let rig = Rig::new(&["a"]);
         let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
         rig.begin().await;
+        result(&rig.all.set(&json!({"muted": false})).await).unwrap();
         rig.pick(None, Some(&rain)).await.unwrap();
         for volume in 1..=60 {
             let before = Instant::now();

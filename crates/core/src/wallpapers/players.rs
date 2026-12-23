@@ -6,7 +6,7 @@
 //! at a time, so that none is ever forgotten or doubled.
 
 use super::choice::{self, Choice};
-use super::library::{look_at, Kind, Wallpaper, UNSUPPORTED};
+use super::library::{look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
 use crate::settings::Shared;
 use crate::store::blocking;
 use async_trait::async_trait;
@@ -119,6 +119,8 @@ struct Wishes {
     stopped: bool,
     /// By the monitor's id.
     keepers: HashMap<String, Told>,
+    /// How often `monitors_changed` was called.
+    changes: u64,
 }
 
 /// Our end of a keeper, which ends when this is gone.
@@ -136,7 +138,10 @@ struct Wish {
     /// None while the monitor isn't there.
     device: Option<String>,
     choice: Arc<Choice>,
+    /// Another monitor has the sound of this wallpaper.
+    silent: bool,
     retries: u64,
+    changes: u64,
 }
 
 enum State {
@@ -189,6 +194,15 @@ impl Players {
         self.apply_and_retry(None).await;
     }
 
+    /// Like `apply`, when Windows tells of a change of the monitors, or after
+    /// waking up. What has failed gets another try: the cause may be gone. Only
+    /// if that was a while ago: a player that crashes the graphics driver causes
+    /// such a change itself, and would be started for ever.
+    pub async fn monitors_changed(&self) {
+        lock(&self.0.wishes).changes += 1;
+        self.apply().await;
+    }
+
     /// Like `apply`, but if this monitor (its lasting id) has failed, or is in
     /// the pause after an end, it is tried again at once, as if for the first
     /// time. One that plays goes on.
@@ -213,6 +227,8 @@ impl Players {
                 wishes.keepers.insert(id.clone(), keeper);
             }
         }
+        let silent = self.silent_ones(&choice, &monitors, retry);
+        let changes = wishes.changes;
         for (id, keeper) in &mut wishes.keepers {
             if retry == Some(id) {
                 keeper.retries += 1;
@@ -226,9 +242,39 @@ impl Players {
                     path: path.clone(),
                     device: monitor.map(|m| m.device.clone()),
                     choice: choice.clone(),
+                    silent: silent.contains(&id.as_str()),
                     retries: keeper.retries,
+                    changes,
                 }));
         }
+    }
+
+    /// The monitors that show a wallpaper without its sound, as another one has
+    /// it: from two players it would be heard twice, out of step. The primary one
+    /// has it if it shows the wallpaper, but none that has failed as long as there
+    /// is another. `retry` is the one that gets another try now.
+    fn silent_ones<'a>(
+        &self,
+        choice: &Choice,
+        monitors: &'a [Monitor],
+        retry: Option<&str>,
+    ) -> Vec<&'a str> {
+        let status = lock(&self.0.status);
+        let failed = |id: &str, path: &Path| {
+            let state = |now: &Value| {
+                now["state"] == "failed" && now["path"] == path.to_string_lossy().as_ref()
+            };
+            retry != Some(id) && status.get(id).is_some_and(state)
+        };
+        let shown = |m: &'a Monitor| Some((m, choice.monitors.get(&m.id)?));
+        let shown: Vec<_> = monitors.iter().filter_map(shown).collect();
+        let is_silent = |(m, path): &(&Monitor, &PathBuf)| {
+            let same = shown.iter().filter(|(_, other)| same_item(other, path));
+            let first = same.min_by_key(|(m, path)| (failed(&m.id, path), !m.primary));
+            first.is_some_and(|(first, _)| first.id != m.id)
+        };
+        let silent = shown.iter().filter(|one| is_silent(one));
+        silent.map(|(m, _)| m.id.as_str()).collect()
     }
 
     /// `{monitors: {id: {path, state, error}}}`, of those with a wallpaper. The
@@ -255,6 +301,7 @@ impl Players {
             id: id.into(),
             wish: receiver,
             retries: 0,
+            changes: 0,
             attempt: Attempt::nothing(),
             next: Instant::now(),
         };
@@ -332,6 +379,7 @@ struct Keeper {
     wish: watch::Receiver<Option<Wish>>,
     /// Those of the last wish that was looked at.
     retries: u64,
+    changes: u64,
     attempt: Attempt,
     /// Nothing is started before this, whatever it is and whatever device the
     /// monitor has by then: the last player's helpers may still be there.
@@ -357,7 +405,8 @@ impl Drop for Taken<'_> {
 /// What was tried last, and how that went.
 struct Attempt {
     path: PathBuf,
-    /// Empty if the wallpaper can't be played.
+    /// With the sound, also where another monitor has it: which one that is
+    /// makes no new attempt. Empty if the wallpaper can't be played.
     args: Vec<OsString>,
     /// Quick ends in a row.
     quick: u32,
@@ -413,6 +462,12 @@ impl Keeper {
             self.retries = wish.retries;
             self.attempt = Attempt::nothing();
         }
+        if self.changes != wish.changes {
+            self.changes = wish.changes;
+            if self.attempt.is_old_failure() {
+                self.attempt = Attempt::nothing();
+            }
+        }
         let Some(device) = &wish.device else {
             self.show(&wish, State::Waiting);
             let _ = self.wish.changed().await;
@@ -434,7 +489,7 @@ impl Keeper {
             _ = self.wish.changed() => return,
             seen = look => seen,
         };
-        let args = arguments(&item, engine.as_deref(), device, &wish.choice);
+        let args = arguments(&item, engine.as_deref(), device, &wish.choice, false);
         let playable = args.is_some();
         let args = args.unwrap_or_default();
         if self.attempt.path != wish.path || self.attempt.args != args {
@@ -448,6 +503,11 @@ impl Keeper {
             let line = format!("wallpaper on {device} failed: {why}");
             if self.show(&wish, State::Failed(why)) {
                 self.players.log(&line);
+                if !wish.silent && !wish.choice.muted {
+                    // Another monitor may have the sound now.
+                    let players = self.players.clone();
+                    tokio::spawn(async move { players.apply().await });
+                }
             }
             let _ = self.wish.changed().await;
             return;
@@ -486,8 +546,9 @@ impl Keeper {
         engine: Option<&Path>,
     ) {
         let (players, device) = (self.players.clone(), taken.device);
-        let args = self.attempt.args.clone();
-        let started = players.0.host.start(&self.id, args).await;
+        let args = arguments(item, engine, device, &wish.choice, wish.silent);
+        let args = args.unwrap_or_default(); // it was just looked at
+        let started = players.0.host.start(&self.id, args.clone()).await;
         let mut player = match started {
             Ok(player) => player,
             Err(e) => {
@@ -512,7 +573,7 @@ impl Keeper {
                 biased;
                 code = player.wait() => break Some(code),
                 changed = self.wish.changed() => {
-                    if changed.is_err() || !self.still_right(item, engine) {
+                    if changed.is_err() || !self.still_right(item, engine, &args) {
                         break None;
                     }
                 }
@@ -542,15 +603,21 @@ impl Keeper {
 
     /// Whether the running player is what is wanted now. Doesn't look at the
     /// item again: what plays is fine.
-    fn still_right(&mut self, item: &Wallpaper, engine: Option<&Path>) -> bool {
+    fn still_right(
+        &mut self,
+        item: &Wallpaper,
+        engine: Option<&Path>,
+        args: &Vec<OsString>,
+    ) -> bool {
         let wish = self.wish.borrow_and_update();
         let Some(wish) = &*wish else { return false };
-        self.retries = wish.retries; // what plays needs no other try
+        // What plays needs no other try.
+        (self.retries, self.changes) = (wish.retries, wish.changes);
         let Some(device) = &wish.device else {
             return false;
         };
         wish.path == self.attempt.path
-            && arguments(item, engine, device, &wish.choice).as_ref() == Some(&self.attempt.args)
+            && arguments(item, engine, device, &wish.choice, wish.silent).as_ref() == Some(args)
     }
 
     fn show(&self, wish: &Wish, state: State) -> bool {
@@ -573,6 +640,12 @@ impl Attempt {
             next: Instant::now(),
             failure: None,
         }
+    }
+
+    /// Whether it was given up, and that is longer ago than the pause that would
+    /// have followed.
+    fn is_old_failure(&self) -> bool {
+        self.failure.is_some() && !self.args.is_empty() && self.next <= Instant::now()
     }
 
     /// A player has run for so long, whatever ended it.
@@ -600,38 +673,43 @@ impl Attempt {
 
 /// What the player is told, each kind by its own command: `run-wallpaper`
 /// would find out the kind by itself, and also run programs. None if this one
-/// can't be played.
+/// can't be played. The volume is only in it if it is heard: another one starts
+/// the player again.
 fn arguments(
     item: &Wallpaper,
     engine: Option<&Path>,
     device: &str,
     choice: &Choice,
+    silent: bool,
 ) -> Option<Vec<OsString>> {
     let play = item.play.as_ref()?;
+    let muted = choice.muted || silent;
     let (fps, volume) = (choice.fps.to_string(), choice.volume.to_string());
     let mut args: Vec<OsString> = Vec::new();
     match item.kind {
         Kind::Scene => {
             args.extend(["run-scene".into(), play.into()]);
-            args.extend(["--fps", &fps, "--volume", &volume, "--we-assets"].map(Into::into));
+            args.extend(["--fps", &fps, "--we-assets"].map(Into::into));
             args.push(engine?.into());
-            if choice.muted {
+            if muted {
                 args.push("--mute".into());
+            } else {
+                args.extend(["--volume", &volume].map(Into::into));
             }
         }
         // Silent unless it is told otherwise.
-        Kind::Video | Kind::Image => {
+        Kind::Video => {
             args.extend(["run-video".into(), play.into()]);
-            args.extend(["--volume", &volume].map(Into::into));
-            if !choice.muted {
-                args.push("--unmute".into());
+            if !muted {
+                args.extend(["--volume", &volume, "--unmute"].map(Into::into));
             }
         }
+        Kind::Image => args.extend(["run-video".into(), play.into()]),
         Kind::Web => {
             args.extend(["run-web".into(), play.into()]);
             args.extend(["--fps", &fps].map(Into::into));
             // It knows no volume.
-            if choice.muted || choice.volume == 0 {
+            if muted || choice.volume == 0 {
                 args.push("--mute".into());
             }
         }
@@ -1040,8 +1118,7 @@ mod tests {
         assert_eq!(rig.running(), 2);
         for (id, path, device) in [("a", &rain, 1), ("b", &snow, 2)] {
             let path = path.to_str().unwrap();
-            let own = ["run-video", path, "--volume", "50"];
-            assert_eq!(rig.last(id).args, full(&own, device));
+            assert_eq!(rig.last(id).args, full(&["run-video", path], device));
         }
         let status = json!({"monitors": {
             "a": {"path": rain, "state": "playing", "error": null},
@@ -1096,7 +1173,7 @@ mod tests {
                 &scene,
                 &quiet,
                 format!(
-                    "run-scene|{}|--fps|30|--volume|50|--we-assets|{engine}|--mute",
+                    "run-scene|{}|--fps|30|--we-assets|{engine}|--mute",
                     text(&scene)
                 ),
             ),
@@ -1104,7 +1181,7 @@ mod tests {
                 &scene,
                 &loud,
                 format!(
-                    "run-scene|{}|--fps|60|--volume|70|--we-assets|{engine}",
+                    "run-scene|{}|--fps|60|--we-assets|{engine}|--volume|70",
                     text(&scene)
                 ),
             ),
@@ -1112,26 +1189,18 @@ mod tests {
                 &scene,
                 &at_zero,
                 format!(
-                    "run-scene|{}|--fps|15|--volume|0|--we-assets|{engine}",
+                    "run-scene|{}|--fps|15|--we-assets|{engine}|--volume|0",
                     text(&scene)
                 ),
             ),
-            (&video, &quiet, format!("run-video|{file}|--volume|50")),
+            (&video, &quiet, format!("run-video|{file}")),
             (
                 &video,
                 &loud,
                 format!("run-video|{file}|--volume|70|--unmute"),
             ),
-            (
-                &picture,
-                &quiet,
-                format!("run-video|{}|--volume|50", text(&picture)),
-            ),
-            (
-                &picture,
-                &loud,
-                format!("run-video|{}|--volume|70|--unmute", text(&picture)),
-            ),
+            (&picture, &quiet, format!("run-video|{}", text(&picture))),
+            (&picture, &loud, format!("run-video|{}", text(&picture))),
             (
                 &web,
                 &quiet,
@@ -1241,12 +1310,102 @@ mod tests {
         assert_eq!(starts(), (1, 1));
         rig.change(|c| c.fps = 60).await; // no matter to a video
         assert_eq!(starts(), (2, 1));
-        rig.change(|c| c.volume = 80).await; // no matter to a web page
-        assert_eq!(starts(), (2, 2));
+        rig.change(|c| c.volume = 80).await; // no matter without sound
+        assert_eq!(starts(), (2, 1));
+        rig.change(|c| c.muted = false).await;
+        assert_eq!(starts(), (3, 2));
+        rig.change(|c| c.volume = 60).await; // no matter to a web page
+        assert_eq!(starts(), (3, 3));
         rig.pick("b", Some(&rig.file("snow.mp4")));
         rig.apply().await;
-        assert_eq!(starts(), (2, 3));
+        assert_eq!(starts(), (3, 4));
+        rig.pick("b", Some(&rig.file("sea.png")));
+        rig.apply().await;
+        rig.change(|c| c.volume = 40).await; // nor to a picture
+        rig.change(|c| c.muted = true).await;
+        assert_eq!(starts(), (4, 5));
         assert_eq!(rig.running(), 2);
+    }
+
+    /// The monitors whose player has sound.
+    fn heard(rig: &Rig) -> Vec<String> {
+        let lives = lock(&rig.host.lives);
+        let heard = lives.iter().filter(|l| l.runs());
+        let heard = heard.filter(|l| l.args.iter().any(|a| a == "--unmute"));
+        let mut heard: Vec<_> = heard.map(|l| l.monitor.clone()).collect();
+        heard.sort();
+        heard
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_wallpaper_on_two_monitors_is_heard_once() {
+        let rig = Rig::new(&["b", "a", "c"]);
+        let all = lock(&rig.host.monitors).clone();
+        // The same Workshop item in two Steam libraries is the same one too.
+        let item = |library: &str| {
+            let id = format!("{library}/steamapps/workshop/content/431960/1");
+            rig.item(&id, "video", "rain.mp4")
+        };
+        rig.pick("a", Some(&item("One")));
+        rig.pick("b", Some(&item("Two")));
+        rig.pick("c", Some(&item("One")));
+        rig.set(|c| c.muted = false);
+        rig.begin().await;
+        // The primary one, wherever it is in the list.
+        assert_eq!((heard(&rig), rig.running()), (vec!["b".into()], 3));
+        rig.apply().await;
+        let starts = |id| rig.starts(id);
+        assert_eq!((starts("a"), starts("b"), starts("c")), (1, 1, 1));
+
+        // It is unplugged, and comes back.
+        *lock(&rig.host.monitors) = all[1..].to_vec();
+        rig.apply().await;
+        assert_eq!((heard(&rig), rig.running()), (vec!["a".into()], 2));
+        assert_eq!((starts("a"), starts("c")), (2, 1));
+        *lock(&rig.host.monitors) = all;
+        rig.apply().await;
+        assert_eq!((heard(&rig), rig.running()), (vec!["b".into()], 3));
+
+        // Another wallpaper there: both have their sound.
+        rig.pick("b", Some(&rig.file("snow.mp4")));
+        rig.apply().await;
+        assert_eq!(heard(&rig), ["a", "b"]);
+        rig.change(|c| c.muted = true).await;
+        assert_eq!((heard(&rig).len(), rig.running()), (0, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_one_with_the_sound_fails_another_has_it() {
+        let rig = Rig::new(&["a", "b"]);
+        let rain = rig.file("rain.mp4");
+        rig.pick("a", Some(&rain));
+        rig.pick("b", Some(&rain));
+        rig.set(|c| c.muted = false);
+        rig.begin().await;
+        assert_eq!(heard(&rig), ["a"]);
+        while rig.comes_back("a", 7).await.is_some() {}
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
+        assert_eq!((heard(&rig), rig.starts("b")), (vec!["b".into()], 2));
+        rig.apply().await;
+        assert_eq!((rig.starts("a"), rig.starts("b")), (3, 2));
+        // Tried again, it is the primary one that has it.
+        rig.players.retry("a").await;
+        sleep(secs(1)).await;
+        assert_eq!((heard(&rig), rig.running()), (vec!["a".into()], 2));
+
+        // Both fail, one after the other. Nothing goes round in circles then.
+        while rig.comes_back("a", 7).await.is_some() {}
+        while rig.comes_back("b", 7).await.is_some() {}
+        let starts = (rig.starts("a"), rig.starts("b"));
+        for _ in 0..5 {
+            rig.apply().await;
+            sleep(HOUR).await;
+        }
+        assert_eq!((rig.starts("a"), rig.starts("b")), starts);
+        assert_eq!(
+            (rig.state("a"), rig.state("b")),
+            ("failed".into(), "failed".into())
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1257,7 +1416,7 @@ mod tests {
         rig.begin().await;
         let first = rig.last("a");
         let change = Instant::now();
-        rig.change(|c| c.volume = 80).await;
+        rig.change(|c| c.pause = false).await;
         let ended = lock(&first.ended_at).unwrap();
         assert_eq!((ended - change).as_millis() / 10, 30);
         assert_eq!((rig.last("a").started - ended).as_millis() / 10, 50);
@@ -1312,7 +1471,7 @@ mod tests {
         assert_eq!((rig.state("a").as_str(), rig.running()), ("playing", 1));
         // A change does: it is another try.
         rig.last("a").end(Some(0));
-        rig.change(|c| c.volume = 1).await;
+        rig.change(|c| c.pause = false).await;
         assert_eq!(rig.running(), 1);
     }
 
@@ -1346,7 +1505,7 @@ mod tests {
 
         // With a change it has three tries again.
         *lock(&rig.host.why) = Some("It has no codec for this.".into());
-        rig.change(|c| c.volume = 80).await;
+        rig.change(|c| c.pause = false).await;
         assert_eq!(rig.state("a"), "playing");
         assert_eq!(rig.comes_back("a", 7).await, Some(2));
         assert_eq!(rig.comes_back("a", 7).await, Some(10));
@@ -1402,7 +1561,7 @@ mod tests {
         assert!(rig
             .log()
             .contains(r"wallpaper player on \\.\DISPLAY1 didn't start: one"));
-        rig.change(|c| c.volume = 80).await;
+        rig.change(|c| c.pause = false).await;
         assert_eq!(rig.state("a"), "playing");
     }
 
@@ -1445,6 +1604,68 @@ mod tests {
         sleep(secs(1)).await;
         assert_eq!(rig.error("a"), "This one is gone, or its drive is.");
         assert_eq!((rig.state("b").as_str(), rig.running()), ("none", 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_monitors_give_a_failed_one_another_try() {
+        let rig = Rig::new(&["a", "b"]);
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        rig.pick("b", Some(&rig.file("snow.mp4")));
+        rig.begin().await;
+        let fail = async || {
+            assert_eq!(rig.comes_back("a", 7).await, Some(2));
+            assert_eq!(rig.comes_back("a", 7).await, Some(10));
+            rig.last("a").end(Some(7));
+            sleep(secs(1)).await;
+            assert_eq!(rig.state("a"), "failed");
+        };
+        fail().await;
+        // The player itself may have caused that, as by a crash of the graphics
+        // driver.
+        for _ in 0..5 {
+            rig.players.monitors_changed().await;
+            sleep(secs(10)).await;
+        }
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
+        sleep(HOUR).await;
+        assert_eq!(rig.starts("a"), 3);
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        assert_eq!(rig.state("a"), "playing");
+
+        // The same when it was unplugged and is back.
+        fail().await;
+        let last = lock(&rig.host.monitors).remove(0);
+        rig.players.monitors_changed().await;
+        sleep(HOUR).await;
+        assert_eq!(rig.state("a"), "waiting");
+        lock(&rig.host.monitors).push(last);
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        assert_eq!(rig.state("a"), "playing");
+        // What plays goes on.
+        assert_eq!(rig.starts("b"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_player_that_changes_the_monitors_is_given_up_too() {
+        let rig = Rig::new(&["a"]);
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        rig.begin().await;
+        let begin = Instant::now();
+        while begin.elapsed() < HOUR {
+            let last = rig.last("a");
+            if last.runs() {
+                last.end(Some(7));
+                let players = rig.players.clone();
+                tokio::spawn(async move {
+                    sleep(secs(2)).await;
+                    players.monitors_changed().await;
+                });
+            }
+            sleep(ms(500)).await;
+        }
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1496,6 +1717,7 @@ mod tests {
         for place in ["engine", "start", "wait", "kill"] {
             let rig = Rig::new(&["a", "b"]);
             rig.pick("b", Some(&rig.item("1", "web", "index.html")));
+            rig.set(|c| c.muted = false);
             rig.begin().await;
             *lock(&rig.host.panics) = Some(place);
             rig.pick("a", Some(&rig.file("rain.mp4")));
@@ -1544,7 +1766,7 @@ mod tests {
             let (answer, looking) = mpsc::channel();
             *lock(&rig.host.looking) = Some(looking);
             if how == "changed" {
-                rig.set(|c| c.volume = 80);
+                rig.set(|c| c.pause = false);
                 rig.players.apply().await;
             } else {
                 rig.last("a").end(Some(7));
