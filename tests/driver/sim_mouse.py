@@ -90,9 +90,11 @@ class SimMouse:
         self.live = 1600
         self.asleep_until = 0       # by the clock; None: for good
         self.log = []               # (feature, function, parameters)
-        self.on_call = None         # called before each answer
+        self.on_call = None         # called before each answer; a number is an error to answer
+        self.late = 0               # the next answer comes this many seconds late
         self.on_store = None        # changes what is stored
         self.writing = None
+        self.read_error = None      # (sector, offset) that fails once
 
     @property
     def writes(self):
@@ -138,6 +140,8 @@ class SimMouse:
             words = [ends[0]]
             for end, step in zip(ends[1:], steps):
                 words += [0xE000 | step, end]
+            if p[1] == 1:           # so that the two directions can be told apart
+                words[-1] = 43000
             data = struct.pack(f">{len(words)}H", *words) + bytes(16)
             return bytes(p[:3]) + data[13 * p[2]:13 * p[2] + 13]
         if fn == 5:
@@ -163,6 +167,9 @@ class SimMouse:
             return struct.pack(">H", self.current)
         if fn == 5:
             offset = (p[2] << 8) | p[3]
+            if self.read_error == (sector, offset):
+                self.read_error = None
+                raise OSError("read error")
             data = self.sectors.get(sector)
             return 2 if data is None or offset > SIZE - 16 else data[offset:offset + 16]
         if fn == 6:
@@ -252,27 +259,36 @@ class Handle:
         for _path, _pid, at, mouse in ports:
             if at is not None and at != idx:
                 continue
-            if mouse.on_call:
-                mouse.on_call(mouse, mouse.features.get(index), fn, data[4:])
+            error = mouse.on_call and mouse.on_call(mouse, mouse.features.get(index), fn, data[4:])
             if mouse.asleep_until is None or self.hid.clock.now < mouse.asleep_until:
                 if at is None:
                     return 20
                 break               # the receiver answers for it
-            got = mouse.answer(index, fn, data[4:])
+            try:
+                got = error or mouse.answer(index, fn, data[4:])
+            except OSError as e:
+                self.queue.append((0, e))
+                return 20
             if isinstance(got, int):
                 reply = bytes([0x11, idx, 0xFF, index, data[3], got])
             else:
                 reply = bytes([0x11, idx, index, data[3]]) + got[:16]
-            self.queue.append(list(reply + bytes(20 - len(reply))))
+            self.queue.append((self.hid.clock.now + mouse.late, list(reply + bytes(20 - len(reply)))))
+            mouse.late = 0
             return 20
-        self.queue.append([0x10, idx, 0x8F, index, data[3], 0x09, 0])
+        self.queue.append((0, [0x10, idx, 0x8F, index, data[3], 0x09, 0]))
         return 20
 
     def read(self, _size, timeout_ms=0):
         if not any(p[0] == self.path for p in self.hid.plugged):
             raise OSError("read error")
-        if self.queue:
-            return self.queue.pop(0)
+        now = next((q for q in self.queue if q[0] <= self.hid.clock.now), None)
+        if now:
+            self.queue.remove(now)
+            got = now[1]
+            if isinstance(got, OSError):
+                raise got
+            return got
         self.hid.clock.now += timeout_ms / 1000
         return []
 

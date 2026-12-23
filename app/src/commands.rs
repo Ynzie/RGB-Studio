@@ -70,6 +70,7 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             periph_kb_save,
             periph_kb_scan,
             periph_live_dpi,
+            periph_mouse_battery,
             periph_pick_app,
             periph_restore_mouse,
             periph_run_action,
@@ -371,12 +372,20 @@ async fn periph_save_mouse(app: AppHandle, id: Value, cfg: Option<Value>) -> Val
 async fn periph_restore_mouse(app: AppHandle, id: Value) -> Value {
     let studio = ready(&app).await;
     let msg = json!({"cmd": "restore", "id": id, "backupDir": backups(&studio)});
-    answered(studio.mouse.request(msg, MOUSE_LIMIT).await)
+    answered(studio.mouse.request(msg, SAVE_MOUSE_LIMIT).await)
 }
 
 #[command]
 async fn periph_live_dpi(app: AppHandle, id: Value, dpi: Value) -> Value {
     answered(ready(&app).await.set_live_dpi(id, dpi).await)
+}
+
+/// Only reads. The page asks now and then.
+#[command]
+async fn periph_mouse_battery(app: AppHandle, id: Value) -> Value {
+    let studio = ready(&app).await;
+    let msg = json!({"cmd": "battery", "id": id});
+    answered(studio.mouse.request(msg, MOUSE_LIMIT).await)
 }
 
 #[command]

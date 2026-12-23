@@ -111,6 +111,7 @@
       saveMouse: (id, cfg) => tell('periph_save_mouse', { id, cfg }),
       restoreMouse: (id) => tell('periph_restore_mouse', { id }),
       liveDpi: (id, dpi) => tell('periph_live_dpi', { id, dpi }),
+      battery: (id) => tell('periph_mouse_battery', { id }),
       integrations: () => ask('periph_integrations'),
       kbScan: () => tell('periph_kb_scan'),
       kbSave: (want) => tell('periph_kb_save', { want }),

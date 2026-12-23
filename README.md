@@ -126,6 +126,7 @@ app\installer\         what the installer does besides copying files
 crates\core\           effects engine, OpenRGB connection, settings, LCD pictures
 ui\                    the page in the window
 tests\ui\              tests of the page
+tests\driver\          tests of the mouse driver, with simulated mice
 bin\OpenRGB\           OpenRGB backend (bundled, runs hidden)
 bin\frame-rust\        the wallpaper player (bundled, runs without admin rights)
 bin\sensors.ps1 + LHM  CPU/GPU temps for the LCD overlay
@@ -142,6 +143,7 @@ _archive\              old scripts/backups, no longer used (safe to delete)
 cargo test --workspace --locked
 node --test tests/ui/bridge.test.js
 node --test tests/ui/page.spec.js
+python3 -m unittest discover -s tests/driver
 ```
 
 The last two need Node.js, and `page.spec.js` needs Playwright with Chromium as
@@ -184,6 +186,12 @@ has the installer it made.
   blank, already this profile's, or tagged `RGBS` (ours) - never another
   profile's. Macro names are kept in RGB Studio's settings (the mouse only
   stores the key sequence).
+- The PRO X SUPERLIGHT 2c (onboard profile format 7) also has separate DPI for
+  left-right and up-down, the polling rate for wireless and for the cable, and
+  its battery level there. It is one mouse to RGB Studio by cable and by
+  receiver, with one backup (`logi-u<hash>-sector1.bin`). Lift-off distance
+  isn't offered until it is certain which stored value means what. G HUB's bunny
+  hopping and click settings stay as they are.
 - Button actions: Windows shortcuts, media keys, ClipVault (its hotkeys are
   read from `%APPDATA%\ClipVault\settings.json`), Discord/OBS (the button
   presses Ctrl+F13-F19; link it once in their keybind settings) are all plain

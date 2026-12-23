@@ -243,6 +243,8 @@
   .pm-hero svg.mouse { width: min(230px, 60%); height: auto; filter: drop-shadow(0 18px 40px var(--accent-soft)); }
   .pm-hero .big { font-size: 56px; font-weight: 800; line-height: 1; letter-spacing: -1px; }
   .pm-hero .big small { font-size: 18px; font-weight: 600; color: var(--muted); margin-left: 6px; letter-spacing: 0; }
+  .pm-hero.tall { justify-content: flex-start; } /* beside a long column the middle is out of sight */
+  .pm-hero .big.two { font-size: 36px; }
   .pm-hero .stat { color: var(--muted); font-size: 14px; }
   .pm-hero .ok-note { color: var(--muted); font-size: 12.5px; max-width: 300px; }
   .pm-right { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
@@ -264,6 +266,10 @@
   .dpi-editor .presets button { padding: 7px 12px; }
   .dpi-editor input[type=range] { margin: 18px 0 6px; height: 26px; }
   .dpi-editor .scale { display: flex; justify-content: space-between; color: var(--faint); font-size: 11px; }
+  .dpi-editor .top.second { margin-top: 14px; }
+  .dpi-editor .axis { min-width: 76px; color: var(--muted); font-size: 13px; }
+  .dpi-editor .lift.on { background: var(--glass-sheen), var(--accent-soft); box-shadow: 0 0 0 2px var(--accent); }
+  .rate-kind { margin: 14px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
   .dpi-editor .acts { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
   .rates-big { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
   .rate-btn { padding: 16px 10px; border-radius: 14px; cursor: pointer; text-align: center; font: inherit; color: var(--text);
@@ -2099,11 +2105,52 @@ function resolveBinding(b) {
   if (b && b.kind === 'macro') { const mc = macroById(b.id); return { kind: 'macro', steps: mc ? mc.steps : [] }; }
   return b;
 }
+const buttonSig = (m) => (m.edit.buttons || []).map((b) => (b && b.kind === 'macro' ? 'M:' + stepsKey(resolveBinding(b).steps) : b));
 function periphSig(m) {
   const e = m.edit;
-  return JSON.stringify({ d: e.dpis, a: e.active, r: e.rate, s: e.shift,
-    b: (e.buttons || []).map((b) => (b && b.kind === 'macro' ? 'M:' + stepsKey(resolveBinding(b).steps) : b)) });
+  return JSON.stringify({ d: e.dpis, y: e.dpiY, l: e.lifts, a: e.active, r: e.rate, w: e.wireless, s: e.shift, b: buttonSig(m) });
 }
+// What is on the mouse now, for the next comparison.
+function markSaved(m) {
+  m.orig = periphSig(m);
+  m.savedButtons = JSON.stringify(buttonSig(m));
+  m.savedShift = m.edit.shift;
+  m.edit.shiftPicked = false;
+}
+// A mouse of the newer kind (profile format 7): Y, lift-off and both polling
+// rates are its own.
+const isNewer = (m) => !!(m.profile && m.profile.speeds);
+function mouseCfg(m) {
+  const e = m.edit;
+  if (!isNewer(m)) {
+    const cfg = { dpis: e.dpis, defaultIndex: e.active, shiftIndex: e.shift, rateHz: e.rate };
+    if (e.buttons) cfg.buttons = e.buttons.map(resolveBinding);
+    return cfg;
+  }
+  const cfg = { speeds: e.dpis.map((x, k) => ({ x, y: e.dpiY[k], lift: e.lifts[k] })), defaultIndex: e.active,
+    wirelessHz: e.wireless, cableHz: e.rate };
+  if (e.shiftPicked || e.shift !== m.savedShift) cfg.shiftIndex = e.shift;
+  if (e.buttons && JSON.stringify(buttonSig(m)) !== m.savedButtons) cfg.buttons = e.buttons.map(resolveBinding);
+  return cfg;
+}
+
+// The battery, in the tab and beside the mouse. It is asked for now and then
+// while the page is shown; only its text changes, so nothing being edited is lost.
+const batteryText = (b) => (b ? `${b.percent}%${b.full ? ' \u00b7 full' : b.charging ? ' \u00b7 charging' : ''}` : '');
+let batteryAsked = false;
+async function renewBatteries() {
+  if (batteryAsked || document.hidden || !$('#page-periph').classList.contains('visible')) return;
+  batteryAsked = true;
+  try {
+    for (const m of periphMice.filter((x) => x.battery)) {
+      const r = await window.rgb.periph.battery(m.id);
+      if (!r.ok || !r.battery) continue; // asleep: the last one stays
+      m.battery = r.battery;
+      document.querySelectorAll('.pbat').forEach((el) => { if (el.dataset.id === m.id) el.textContent = batteryText(m.battery); });
+    }
+  } finally { batteryAsked = false; }
+}
+setInterval(renewBatteries, 60000);
 
 async function periphScan() {
   stopRecording();
@@ -2138,13 +2185,19 @@ async function periphScan() {
         dpis: [...m.profile.dpis],
         active: Math.min(m.profile.defaultIndex, Math.max(0, m.profile.dpis.length - 1)),
         shift: m.profile.shiftIndex < m.profile.dpis.length ? m.profile.shiftIndex : 0,
-        rate: m.profile.rateHz || 1000,
+        rate: m.profile.rateHz || m.profile.cableHz || 1000,
         buttons: m.buttons ? m.buttons.map((b, k) => importBinding(b, out, k)) : null,
       };
+      if (isNewer(m)) {
+        out.edit.wireless = m.profile.wirelessHz;
+        out.edit.dpiY = m.profile.speeds.map((s) => s.y);
+        out.edit.lifts = m.profile.speeds.map((s) => s.lift);
+        out.edit.split = m.profile.speeds.map((s) => s.x !== s.y);
+      }
       if (out.newMacros) added = true;
       const side = (m.buttons || []).findIndex((b) => /^Side/.test(b.label));
       out.bsel = side >= 0 ? side : 0;
-      out.orig = periphSig(out);
+      markSaved(out);
     }
     return out;
   });
@@ -2196,7 +2249,8 @@ function renderPeriph() {
     t.className = 'pdev-tab' + (k === periphSel ? ' on' : '');
     t.innerHTML = m.kind === 'keyboard'
       ? `${KEYBOARD_ICON}<div><b>${esc(m.name)}</b><small>${m.error ? 'Keyboard \u00b7 couldn\u2019t read it' : 'Keyboard \u00b7 saved on the device'}</small></div>`
-      : `${MOUSE_ICON}<div><b>${esc(m.name)}</b><small>${m.writable ? 'Mouse \u00b7 saved on the device' : 'Mouse \u00b7 read-only'}</small></div>`;
+      : `${MOUSE_ICON}<div><b>${esc(m.name)}</b><small>${m.writable ? 'Mouse \u00b7 saved on the device' : 'Mouse \u00b7 read-only'}${
+        m.battery ? ` \u00b7 <span class="pbat" data-id="${esc(m.id)}">${batteryText(m.battery)}</span>` : ''}</small></div>`;
     t.onclick = () => { stopRecording(); periphSel = k; renderPeriph(); };
     tabs.appendChild(t);
   });
@@ -2214,7 +2268,7 @@ function renderPeriph() {
     // still set the sensor DPI live via feature 0x2201. Offer that instead of
     // a dead-end message.
     const rng = m.dpi;
-    if (rng && m.id) {
+    if (rng && m.id && m.live !== false) {
       const step = rng.step || 50;
       const start = Math.max(rng.min, Math.min(rng.max, 1600));
       const presets = [400, 800, 1600, 3200].filter((v) => v >= rng.min && v <= rng.max);
@@ -2249,7 +2303,9 @@ function renderPeriph() {
       };
       return;
     }
-    grid.innerHTML = `<div class="card"><h2>${esc(m.name)}</h2><div class="msg hint">${esc(m.why || 'This mouse can’t be edited.')}</div></div>`;
+    grid.innerHTML = `<div class="card"><h2>${esc(m.name)}</h2><div class="msg hint">${esc(m.why || 'This mouse can’t be edited.')}</div>
+      ${m.restorable ? '<div class="acts"><button class="btn secondary restore">Restore original</button><span class="msg pmsg" style="margin:0"></span></div>' : ''}</div>`;
+    if (m.restorable) grid.querySelector('.restore').onclick = () => restoreMouse(m, grid.querySelector('.pmsg'));
     return;
   }
   if (periphView !== 'macros') stopRecording();
@@ -2284,10 +2340,9 @@ function renderPeriph() {
       return;
     }
     msg.className = 'msg pmsg'; msg.textContent = 'Saving…';
-    const cfg = { dpis: e.dpis, defaultIndex: e.active, shiftIndex: e.shift, rateHz: e.rate };
-    if (e.buttons) cfg.buttons = e.buttons.map(resolveBinding);
-    const r = await window.rgb.periph.saveMouse(m.id, cfg);
-    if (r.ok) { m.orig = periphSig(m); renderPeriph(); const n = $('#periphGrid .pmsg'); if (n) { n.className = 'msg pmsg ok'; n.textContent = 'Saved to the mouse.'; } }
+    const r = await window.rgb.periph.saveMouse(m.id, mouseCfg(m));
+    if (r.ok) { markSaved(m); renderPeriph(); const n = $('#periphGrid .pmsg'); if (n) { n.className = 'msg pmsg ok'; n.textContent = 'Saved to the mouse.'; } }
+    else if (m.live === false) { msg.className = 'msg pmsg err'; msg.textContent = r.error; }
     else {
       // Onboard write refused (mouse in host mode / on its factory profile).
       // Fall back to a live DPI set so the speed at least changes right now.
@@ -2301,31 +2356,53 @@ function renderPeriph() {
       }
     }
   };
-  wrap.querySelector('.restore').onclick = async () => {
-    stopRecording();
-    msg.className = 'msg pmsg'; msg.textContent = 'Restoring…';
-    const r = await window.rgb.periph.restoreMouse(m.id);
-    if (r.ok) { await periphScan(); const n = $('#periphGrid .pmsg'); if (n) { n.className = 'msg pmsg ok'; n.textContent = 'Original settings restored.'; } }
-    else { msg.className = 'msg pmsg err'; msg.textContent = r.error; }
-  };
+  wrap.querySelector('.restore').onclick = () => restoreMouse(m, msg);
   fillRanges();
+}
+async function restoreMouse(m, msg) {
+  stopRecording();
+  msg.className = 'msg pmsg'; msg.textContent = 'Restoring…';
+  const r = await window.rgb.periph.restoreMouse(m.id);
+  if (r.ok) { await periphScan(); const n = $('#periphGrid .pmsg'); if (n) { n.className = 'msg pmsg ok'; n.textContent = 'Original settings restored.'; } }
+  else { msg.className = 'msg pmsg err'; msg.textContent = r.error; }
 }
 
 // ---- Sensitivity & polling --------------------------------------------------
+// The nearest DPI the mouse can take. `rng.parts`, if there, lists [from, to, step].
+function snapDpi(rng, v) {
+  const step = Math.max(1, rng.step || 50);
+  const near = (from, to, by) => Math.min(to, from + Math.round((Math.max(from, Math.min(to, v)) - from) / by) * by);
+  if (!rng.parts) return Math.max(rng.min, Math.min(rng.max, Math.round(v / step) * step));
+  return rng.parts.map((p) => near(...p)).reduce((a, b) => (Math.abs(b - v) < Math.abs(a - v) ? b : a));
+}
+// How far one click goes from there. The finest steps would take forever.
+function dpiStep(rng, v, up) {
+  if (!rng.parts) return Math.max(1, rng.step || 50);
+  const part = rng.parts.find((p) => (up ? v >= p[0] && v < p[1] : v > p[0] && v <= p[1]));
+  return Math.max(10, part ? part[2] : 10);
+}
+
 function renderPerfView(view, m) {
   const e = m.edit;
   const rng = m.dpi || { min: 100, max: 25600, step: 50 };
   const step = Math.max(1, rng.step || 50);
+  const newer = isNewer(m);
   if (e.sel == null || e.sel >= e.dpis.length) e.sel = e.active;
-  const snap = (v) => Math.max(rng.min, Math.min(rng.max, Math.round((+v || rng.min) / step) * step));
+  const rngY = m.dpiY || rng;
+  const snap = (v) => snapDpi(rng, +v || rng.min);
+  const split = newer && e.split[e.sel];
+  const shown = (k) => (newer && e.dpiY[k] !== e.dpis[k] ? `${e.dpis[k]} × ${e.dpiY[k]}` : e.dpis[k]);
   const rateMs = (hz) => (1000 / hz).toString().replace(/\.0+$/, '') + ' ms';
+  const rateButtons = (all, on, which) => all.map((hz) =>
+    `<button class="rate-btn ${hz === on ? 'on' : ''}" data-hz="${hz}" data-which="${which}"><b>${hz} Hz</b><small>${rateMs(hz)}</small></button>`).join('');
   const hasCycle = (e.buttons || []).some((b) => b && b.kind === 'special' && [3, 4, 5].includes(b.code));
   view.innerHTML = `
     <div class="pmouse">
-      <div class="card pm-hero">
+      <div class="card pm-hero${newer ? ' tall' : ''}">
         ${mouseArt()}
-        <div class="big">${e.dpis[e.active]}<small>DPI</small></div>
-        <div class="stat">${e.rate} Hz polling · ${e.dpis.length} speed${e.dpis.length > 1 ? 's' : ''}</div>
+        <div class="big${shown(e.active) === e.dpis[e.active] ? '' : ' two'}">${shown(e.active)}<small>DPI</small></div>
+        ${m.battery ? `<div class="stat">Battery <span class="pbat" data-id="${esc(m.id)}">${batteryText(m.battery)}</span></div>` : ''}
+        <div class="stat">${newer ? `${e.wireless} Hz wireless · ${e.rate} Hz by cable` : `${e.rate} Hz polling`} · ${e.dpis.length} speed${e.dpis.length > 1 ? 's' : ''}</div>
         <div class="ok-note">Stored in the mouse itself — it keeps these with RGB Studio closed, without G HUB, and on any PC.</div>
       </div>
       <div class="pm-right">
@@ -2336,14 +2413,15 @@ function renderPerfView(view, m) {
             : 'One speed. Add more if you want a button to switch between them.'}</div>
           <div class="chips">
             ${e.dpis.map((v, k) => `<button class="chip-dpi ${k === e.sel ? 'sel' : ''} ${k === e.active ? 'start' : ''}" data-k="${k}">
-              <span class="v">${v}</span><span class="l">${k === e.active ? 'START' : 'SPEED ' + (k + 1)}</span></button>`).join('')}
+              <span class="v">${shown(k)}</span><span class="l">${k === e.active ? 'START' : 'SPEED ' + (k + 1)}</span></button>`).join('')}
             ${e.dpis.length < 5 ? '<button class="chip-add">+ Add speed</button>' : ''}
           </div>
           <div class="dpi-editor">
             <div class="top">
-              <button class="btn secondary stepbtn minus" title="-${step}">−</button>
+              ${split ? '<span class="axis">Left-right</span>' : ''}
+              <button class="btn secondary stepbtn minus" title="-${dpiStep(rng, e.dpis[e.sel], false)}">−</button>
               <input class="dval" type="number" min="${rng.min}" max="${rng.max}" step="${step}" value="${e.dpis[e.sel]}">
-              <button class="btn secondary stepbtn plus" title="+${step}">+</button>
+              <button class="btn secondary stepbtn plus" title="+${dpiStep(rng, e.dpis[e.sel], true)}">+</button>
               <div class="presets">${[400, 800, 1600, 3200].filter((p) => p >= rng.min && p <= rng.max)
                 .map((p) => `<button class="btn secondary preset" data-p="${p}">${p}</button>`).join('')}</div>
             </div>
@@ -2356,28 +2434,56 @@ function renderPerfView(view, m) {
                   return `<span style="position:absolute; ${pos}">${v}</span>`;
                 }).join(''); })()
             }</div>
+            ${newer && m.dpiY ? `
+            <div class="top second">
+              ${split ? `<span class="axis">Up-down</span>
+              <button class="btn secondary stepbtn minusy" title="-${dpiStep(rngY, e.dpiY[e.sel], false)}">−</button>
+              <input class="dval dvaly" type="number" aria-label="Up-down DPI" min="${rngY.min}" max="${rngY.max}" step="${step}" value="${e.dpiY[e.sel]}">
+              <button class="btn secondary stepbtn plusy" title="+${dpiStep(rngY, e.dpiY[e.sel], true)}">+</button>` : ''}
+              <button class="btn secondary splitxy">${split ? 'Use one value for both directions' : 'Set left-right and up-down apart'}</button>
+            </div>` : ''}
+            ${newer && (m.liftNames || []).length ? `
+            <div class="top second">
+              <span class="axis">Lift-off</span>
+              ${m.liftNames.map(([v, name]) => `<button class="btn secondary lift ${v === e.lifts[e.sel] ? 'on' : ''}" data-v="${v}" aria-pressed="${v === e.lifts[e.sel]}">${esc(name)}</button>`).join('')}
+              <span class="msg" style="margin:0">How high this speed keeps tracking when you lift the mouse.</span>
+            </div>` : ''}
             <div class="acts">
               ${e.sel !== e.active ? '<button class="btn secondary mkstart">Start on this speed</button>' : ''}
               ${e.dpis.length > 1 ? '<button class="btn secondary rmspeed">Remove this speed</button>' : ''}
-              <span class="msg" style="margin:0; align-self:center">${rng.min}–${rng.max} DPI in steps of ${step}. Type any value above 6400.</span>
+              <span class="msg" style="margin:0; align-self:center">${rng.min}–${rng.max} DPI${rng.parts ? '' : ` in steps of ${step}`}. Type any value above 6400.</span>
             </div>
           </div>
         </div>
         <div class="card">
           <h2>Polling rate</h2>
           <div class="msg" style="margin:-6px 0 14px">How often the mouse reports to the PC. Higher = smoother and more responsive.</div>
-          <div class="rates-big">
-            ${(m.rates || [1000]).map((hz) => `<button class="rate-btn ${hz === e.rate ? 'on' : ''}" data-hz="${hz}"><b>${hz} Hz</b><small>${rateMs(hz)}</small></button>`).join('')}
-          </div>
+          ${newer ? `<h3 class="rate-kind">Wireless</h3>
+          <div class="rates-big">${rateButtons(m.wirelessRates, e.wireless, 'wireless')}</div>
+          <h3 class="rate-kind">By cable</h3>` : ''}
+          <div class="rates-big">${rateButtons(m.rates || [1000], e.rate, 'rate')}</div>
+          ${newer ? '<div class="msg" style="margin:12px 0 0">Faster than 1000 Hz uses up the battery sooner.</div>' : ''}
         </div>
       </div>
     </div>`;
-  const setVal = (v) => { e.dpis[e.sel] = snap(v); renderPeriph(); };
+  const setVal = (v) => { e.dpis[e.sel] = snap(v); if (newer && !split) e.dpiY[e.sel] = snapDpi(rngY, e.dpis[e.sel]); renderPeriph(); };
+  const setY = (v) => { e.dpiY[e.sel] = snapDpi(rngY, +v || rngY.min); renderPeriph(); };
   view.querySelectorAll('.chip-dpi').forEach((c) => { c.onclick = () => { e.sel = +c.dataset.k; renderPeriph(); }; });
   const add = view.querySelector('.chip-add');
-  if (add) add.onclick = () => { e.dpis.push(snap(Math.min(rng.max, (e.dpis[e.dpis.length - 1] || 800) * 2))); e.sel = e.dpis.length - 1; renderPeriph(); };
-  view.querySelector('.minus').onclick = () => setVal(e.dpis[e.sel] - step);
-  view.querySelector('.plus').onclick = () => setVal(e.dpis[e.sel] + step);
+  if (add) add.onclick = () => { e.dpis.push(snap(Math.min(rng.max, (e.dpis[e.dpis.length - 1] || 800) * 2)));
+    if (newer) { e.dpiY.push(e.dpis[e.dpis.length - 1]); e.lifts.push(e.lifts[e.lifts.length - 1]); e.split.push(false); }
+    e.sel = e.dpis.length - 1; renderPeriph(); };
+  view.querySelector('.minus').onclick = () => setVal(e.dpis[e.sel] - dpiStep(rng, e.dpis[e.sel], false));
+  view.querySelector('.plus').onclick = () => setVal(e.dpis[e.sel] + dpiStep(rng, e.dpis[e.sel], true));
+  if (split) {
+    view.querySelector('.minusy').onclick = () => setY(e.dpiY[e.sel] - dpiStep(rngY, e.dpiY[e.sel], false));
+    view.querySelector('.plusy').onclick = () => setY(e.dpiY[e.sel] + dpiStep(rngY, e.dpiY[e.sel], true));
+    view.querySelector('.dvaly').onchange = (ev) => setY(ev.target.value);
+    view.querySelector('.dvaly').onkeydown = (ev) => { if (ev.key === 'Enter') ev.target.blur(); };
+  }
+  const apart = view.querySelector('.splitxy');
+  if (apart) apart.onclick = () => { e.split[e.sel] = !split; if (split) e.dpiY[e.sel] = snapDpi(rngY, e.dpis[e.sel]); renderPeriph(); };
+  view.querySelectorAll('.lift').forEach((b) => { b.onclick = () => { e.lifts[e.sel] = +b.dataset.v; renderPeriph(); }; });
   view.querySelector('.dval').onchange = (ev) => setVal(ev.target.value);
   view.querySelector('.dval').onkeydown = (ev) => { if (ev.key === 'Enter') ev.target.blur(); };
   const slide = view.querySelector('.dslide');
@@ -2389,14 +2495,14 @@ function renderPerfView(view, m) {
   const rm = view.querySelector('.rmspeed');
   if (rm) rm.onclick = () => {
     const gone = e.sel;
-    e.dpis.splice(gone, 1);
+    for (const list of newer ? [e.dpis, e.dpiY, e.lifts, e.split] : [e.dpis]) list.splice(gone, 1);
     const fix = (i) => (i > gone ? i - 1 : i === gone ? 0 : i);
     e.active = Math.min(fix(e.active), e.dpis.length - 1);
     e.shift = Math.min(fix(e.shift), e.dpis.length - 1);
     e.sel = Math.min(gone, e.dpis.length - 1);
     renderPeriph();
   };
-  view.querySelectorAll('.rate-btn').forEach((b) => { b.onclick = () => { e.rate = +b.dataset.hz; renderPeriph(); }; });
+  view.querySelectorAll('.rate-btn').forEach((b) => { b.onclick = () => { e[b.dataset.which] = +b.dataset.hz; renderPeriph(); }; });
 }
 
 // ---- Buttons ----------------------------------------------------------------
@@ -2426,7 +2532,7 @@ function renderButtonsView(view, m) {
   if (!m.bcat) m.bcat = catOf(cur);
   const set = (b) => { e.buttons[k] = b; renderPeriph(); };
   const o = { device: 'mouse', dpis: e.dpis, shift: e.shift,
-    onShift: (i) => { e.shift = i; renderPeriph(); },
+    onShift: (i) => { e.shift = i; e.shiftPicked = true; renderPeriph(); },
     onNewMacro: (mc) => { e.buttons[k] = { kind: 'macro', id: mc.id }; periphView = 'macros'; renderPeriph(); } };
   const leftGone = !e.buttons.some((b) => b && b.kind === 'mouse' && b.btn === 1);
 

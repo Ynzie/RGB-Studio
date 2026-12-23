@@ -39,6 +39,8 @@ An unused speed is written as 0, as in the older formats (inferred: all five wer
 - **Lift-off names.** Solaar has both 0 to 2 and 1 to 3 for low, medium, high. Until that is settled the driver has no names, the page shows no choice, and the stored values stay.
 - **Rounding.** The mouse lists its DPI as ranges with their own steps. The page and the driver round to them. A value that is on the mouse already is left alone.
 - **A mouse that falls asleep during a save.** It is waited for, and the sector is written once more. If that fails too, the driver keeps what was there, so that Save works again; after a restart "Restore original" is offered.
-- **No answer isn't "blank".** While saving, a macro sector that couldn't be read stops the save. It used to count as free.
-- **Macros.** All of 112 to 207 is searched for links to macro sectors, so that none is overwritten. Buttons are only sent when one changed.
+- **No answer isn't "blank".** While saving, a macro sector that couldn't be read stops the save. It used to count as free. (Older mice may answer with an error where there is nothing; for them only silence stops it.)
+- **Late answers.** Each request has its own number, so that a late answer to an earlier one isn't taken for the next.
+- **Another profile after a broken save.** If the mouse went on to another one, Save and Restore still go to the one that broke, and select it again.
+- **Macros.** All of 112 to 207 is searched for links to macro sectors, so that none is overwritten. A macro goes into a sector nothing uses, so the old profile stays whole until the new one is written. Buttons are only sent when one changed.
 - **The battery** is asked once a minute while the page is shown, with a command that only reads.

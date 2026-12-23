@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { chromium } = require('playwright');
-const { serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
+const { newMouse, serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
 
 const UI = path.join(__dirname, '../../ui');
 let server, browser;
@@ -850,6 +850,145 @@ test('a save that fails, and a macro that is on a button, are unsaved changes', 
   await until(page, () => app.kept === false);
   await page.click('.add-delay'); // the button on the mouse still has the old steps
   await until(page, () => app.kept === true);
+});
+
+describe('a mouse with profile format 7', () => {
+  const tab = async (t, alter = () => {}, options = {}) => {
+    const page = await open(t, { change: (d) => { d.mice = [newMouse()]; alter(d.mice[0], d); }, ...options });
+    await label(page, CONNECTED);
+    await go(page, 'periph');
+    await page.waitForSelector('.pdev-tab');
+    return page;
+  };
+  const save = async (page) => {
+    await page.click('.savebar .save');
+    await until(page, () => $('#periphGrid .pmsg').textContent === 'Saved to the mouse.');
+    return (await calls(page, 'periph_save_mouse')).at(-1);
+  };
+  const speeds = (...list) => list.map(([x, y = x, lift = 2]) => ({ x, y, lift }));
+  const type = async (page, selector, value) => { await page.fill(selector, String(value)); await page.press(selector, 'Enter'); };
+  const chips = (page) => page.locator('.chip-dpi .v').allTextContents();
+
+  test('both polling rates, and only what changed besides the speeds', async (t) => {
+    const page = await tab(t);
+    assert.equal(await page.isEnabled('.savebar .save'), false);
+    assert.match(await text(page, '.pm-hero'), /8000 Hz wireless · 1000 Hz by cable · 5 speeds/);
+    assert.equal(await page.locator('.rate-btn[data-which="wireless"]').count(), 7);
+    assert.equal(await page.locator('.rate-btn[data-which="rate"]').count(), 4);
+    await page.click('.rate-btn[data-which="wireless"][data-hz="4000"]');
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    assert.deepEqual(await save(page), { id: 'u0123456789ab', cfg: {
+      speeds: speeds([800], [1200], [1600], [2400], [3200]), defaultIndex: 2, wirelessHz: 4000, cableHz: 500 } });
+    assert.equal(await page.isEnabled('.savebar .save'), false);
+  });
+
+  test('one DPI value for both directions, or two', async (t) => {
+    const page = await tab(t);
+    await type(page, '.dval', 43950);
+    assert.deepEqual(await chips(page), ['800', '1200', '44000', '2400', '3200']);
+    await page.click('.minus');
+    assert.equal((await chips(page))[2], '43800');
+    await page.click('.splitxy');
+    await type(page, '.dvaly', 203);
+    assert.equal((await chips(page))[2], '43800 × 204');
+    await page.click('.plusy');
+    assert.equal((await chips(page))[2], '43800 × 214');
+    await page.click('.chip-dpi[data-k="0"]');
+    assert.equal(await page.locator('.dvaly').count(), 0);
+    assert.deepEqual((await save(page)).cfg.speeds, speeds([800], [1200], [43800, 214], [2400], [3200]));
+    await page.click('.chip-dpi[data-k="2"]');
+    await page.click('.splitxy');
+    assert.deepEqual((await save(page)).cfg.speeds, speeds([800], [1200], [43800], [2400], [3200]));
+  });
+
+  test('a removed speed takes its own values along, an added one gets some', async (t) => {
+    const page = await tab(t, (m) => { m.profile.speeds = speeds([800, 900, 1], [1200, 1200, 2], [1600, 1700, 3]); m.profile.dpis = [800, 1200, 1600]; });
+    await page.click('.chip-dpi[data-k="0"]');
+    await page.click('.rmspeed');
+    await page.click('.chip-add');
+    const { cfg } = await save(page);
+    assert.deepEqual(cfg.speeds, speeds([1200, 1200, 2], [1600, 1700, 3], [3200, 3200, 3]));
+    assert.equal(cfg.defaultIndex, 1);
+  });
+
+  test('lift-off can be chosen only if the driver has names for it', async (t) => {
+    const without = await tab(t);
+    assert.equal(await without.locator('.lift').count(), 0);
+    const page = await tab(t, (m) => { m.liftNames = [[1, 'Low'], [2, 'Medium'], [3, 'High']]; });
+    assert.deepEqual(await page.locator('.lift').allTextContents(), ['Low', 'Medium', 'High']);
+    assert.equal(await text(page, '.lift.on'), 'Medium');
+    await page.click('.lift[data-v="1"]');
+    assert.equal(await text(page, '.lift.on'), 'Low');
+    assert.deepEqual((await save(page)).cfg.speeds, speeds([800], [1200], [1600, 1600, 1], [2400], [3200]));
+  });
+
+  test('buttons and the shift speed are sent when they changed', async (t) => {
+    const page = await tab(t);
+    await page.locator('.psub-btn').nth(1).click();
+    assert.equal(await page.locator('.btn-row').count(), 5);
+    await page.click('.act-tile:has-text("Sniper")');
+    await page.click('.snp[data-i="1"]');
+    let { cfg } = await save(page);
+    assert.deepEqual(cfg.buttons, [1, 2, 3].map((btn) => ({ kind: 'mouse', btn })).concat({ kind: 'special', code: 7 }, { kind: 'mouse', btn: 5 }));
+    assert.equal(cfg.shiftIndex, 1);
+    await page.locator('.psub-btn').nth(0).click();
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    ({ cfg } = await save(page));
+    assert.ok(!('buttons' in cfg) && !('shiftIndex' in cfg));
+  });
+
+  test('the battery is renewed without touching what is being typed', async (t) => {
+    const page = await open(t, { change: (d) => { d.mice = [newMouse()]; } });
+    await page.clock.install();
+    await page.reload();
+    await label(page, CONNECTED);
+    await page.clock.fastForward(61000);
+    assert.equal(await count(page, 'periph_mouse_battery'), 0); // the page isn't shown
+    await go(page, 'periph');
+    await page.waitForSelector('.pdev-tab');
+    assert.deepEqual(await page.locator('.pbat').allTextContents(), ['84%', '84%']);
+    await page.fill('.dval', '12');
+    await page.evaluate(() => { app.data.mice[0].battery = { percent: 85, charging: true, full: false }; });
+    await page.clock.fastForward(61000);
+    await until(page, () => [...document.querySelectorAll('.pbat')].every((e) => e.textContent === '85% · charging'));
+    assert.equal(await page.inputValue('.dval'), '12');
+    await page.evaluate(() => { app.rejects.periph_mouse_battery = 'asleep'; });
+    await page.clock.fastForward(61000);
+    await until(page, () => app.count('periph_mouse_battery') === 2);
+    assert.deepEqual(await page.locator('.pbat').allTextContents(), ['85% · charging', '85% · charging']);
+  });
+
+  test('a save that failed says so, without a live DPI instead', async (t) => {
+    const page = await tab(t);
+    await page.evaluate(() => { app.rejects.periph_save_mouse = 'the mouse stopped answering'; });
+    await page.click('.rate-btn[data-which="rate"][data-hz="500"]');
+    await page.click('.savebar .save');
+    await until(page, () => $('#periphGrid .pmsg').textContent === 'the mouse stopped answering');
+    assert.equal(await page.getAttribute('#periphGrid .pmsg', 'class'), 'msg pmsg err');
+    assert.equal(await count(page, 'periph_live_dpi'), 0);
+    assert.equal(await page.isEnabled('.savebar .save'), true);
+  });
+
+  test('a broken profile can be put back', async (t) => {
+    const page = await tab(t, (m) => { delete m.profile; delete m.buttons; m.writable = false; m.restorable = true; m.why = 'the checksum is wrong'; });
+    assert.equal(await page.locator('.ld-apply').count(), 0);
+    assert.match(await text(page, '#periphGrid'), /the checksum is wrong/);
+    await page.click('#periphGrid .restore');
+    await until(page, () => app.count('periph_scan') === 2);
+    assert.deepEqual(await calls(page, 'periph_restore_mouse'), [{ id: 'u0123456789ab' }]);
+  });
+
+  for (const width of [1280, 760]) {
+    test(`nothing sticks out at ${width}`, async (t) => {
+      const page = await tab(t, (m) => { m.liftNames = [[1, 'Low'], [2, 'Medium'], [3, 'High']]; m.profile.speeds[2].y = 32000; },
+        { viewport: { width, height: 800 } });
+      const out = await page.evaluate(() => [...document.querySelectorAll('#periphGrid .card *')]
+        .filter((e) => e.getBoundingClientRect().right > e.closest('.card').getBoundingClientRect().right + 1).map((e) => e.className));
+      assert.deepEqual(out, []);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/mouse-${width}.png`, fullPage: false });
+      if (process.env.SHOTS) { await page.locator('.rates-big').last().scrollIntoViewIfNeeded(); await page.screenshot({ path: `${process.env.SHOTS}/mouse-${width}-b.png` }); }
+    });
+  }
 });
 
 test('the theme is there at the first paint, and the app is told', async (t) => {

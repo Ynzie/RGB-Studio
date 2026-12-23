@@ -60,7 +60,6 @@ def _load_hid():
 
 
 LOGI_VID = 0x046D
-SWID = 0x0B
 F_ROOT, F_FEATURESET, F_NAME = 0x0000, 0x0001, 0x0005
 F_DPI, F_RATE, F_ONBOARD = 0x2201, 0x8060, 0x8100
 F_INFO, F_BATTERY, F_EXT_DPI, F_EXT_RATE = 0x0003, 0x1004, 0x2202, 0x8061
@@ -93,6 +92,7 @@ class Mouse:
         self.pid = pid
         self.feat = {}
         self._unit = None
+        self._tag = 7
 
     def close(self):
         try:
@@ -101,14 +101,18 @@ class Mouse:
             pass
 
     def call(self, index, fn, params=b"", timeout=1.0):
-        msg = bytes([0x11, self.idx, index, (fn << 4) | SWID]) + bytes(params)
+        # Each request has another number than the ones before (8 to 15), or a
+        # late answer to one that was given up would count for the next.
+        self._tag = self._tag + 1 if self._tag < 15 else 8
+        what = (fn << 4) | self._tag
+        msg = bytes([0x11, self.idx, index, what]) + bytes(params)
         try:
             self.h.write(msg + bytes(20 - len(msg)))
-            return self._reply(index, fn, timeout)
+            return self._reply(index, fn, what, timeout)
         except OSError:                                     # unplugged
             raise NoAnswer("the connection to the mouse was lost")
 
-    def _reply(self, index, fn, timeout):
+    def _reply(self, index, fn, what, timeout):
         end = time.time() + timeout
         while time.time() < end:
             r = self.h.read(64, 100)
@@ -117,11 +121,11 @@ class Mouse:
             r = bytes(r)
             if r[0] not in (0x10, 0x11) or r[1] != self.idx:
                 continue
-            if r[2] == 0xFF and r[3] == index:
+            if r[2] == 0xFF and r[3] == index and r[4] == what:
                 raise HidppError(f"error {r[5]:#x} (feature {index} fn {fn})")
             if r[2] == 0x8F:
                 raise NoAnswer(f"device unreachable ({r[4]:#x})")
-            if r[2] == index and (r[3] & 0x0F) == SWID and (r[3] >> 4) == fn:
+            if r[2] == index and r[3] == what:
                 return r[4:]
         raise NoAnswer("no reply (mouse asleep?)")
 
@@ -279,6 +283,8 @@ class Mouse:
         return bytes(data)
 
     def write_sector(self, i, sector, data):
+        if not 0 < sector < 0x0100:         # the directory, and what is built in
+            raise HidppError("this part of the mouse's memory is never written")
         n = len(data)
         self.call(i, 6, bytes([sector >> 8, sector & 255, 0, 0, n >> 8, n & 255]))
         for o in range(0, n, 16):
@@ -321,7 +327,7 @@ def mouse_id(m, fmt):
 def scan(hidmod):
     """Every mouse once. If it answers by receiver and by cable, the cable counts."""
     found = list(find_mice(hidmod))
-    best = {}
+    best, units = {}, {}
     for n, target in enumerate(found):
         m = Mouse(hidmod, *target)
         try:
@@ -330,12 +336,14 @@ def scan(hidmod):
             key = n
         finally:
             m.close()
+        units[target] = m._unit
         if key not in best or target[1] == DIRECT:
             best[key] = target
     mice = []
     for target in found:
         if target in best.values():
             m = Mouse(hidmod, *target)
+            m._unit = units[target]
             try:
                 mice.append(describe(m))
             finally:
@@ -347,10 +355,12 @@ def open_mouse(hidmod, wanted):
     """The mouse with this id, by whichever connection it answers."""
     for path, idx, pid in find_mice(hidmod):
         # By cable the index means nothing: it used to be any of seven.
-        known = wanted == f"{pid:04x}-{idx}" or (idx == DIRECT and str(wanted).rpartition("-")[0] == f"{pid:04x}")
+        named = wanted == f"{pid:04x}-{idx}" or (idx == DIRECT and str(wanted).rpartition("-")[0] == f"{pid:04x}")
         m = Mouse(hidmod, path, idx, pid)
         try:
-            if known or m.unit() == wanted:
+            if named and m.f(F_EXT_DPI) and m.unit() and m.onboard()[1]["format"] == 7:
+                named = False                    # it goes by its own id: this isn't the one that is meant
+            if named or m.unit() == wanted:
                 return m
         except HidppError:
             pass
@@ -550,14 +560,15 @@ def _try_read(m, i, sector, size):
         return None
 
 
-def _read_for_save(m, i, sector, size):
+def _read_for_save(m, i, desc, sector):
     """Like _try_read. But when a decision to write depends on it, a mouse that
-    doesn't answer is no "nothing there"."""
+    doesn't answer is no "nothing there". Older ones may answer with an error
+    where there is nothing."""
     try:
-        return m.read_sector(i, sector, size)
-    except NoAnswer:
-        raise
-    except HidppError:
+        return m.read_sector(i, sector, desc["size"])
+    except HidppError as e:
+        if desc["format"] == 7 or isinstance(e, NoAnswer):
+            raise
         return None
 
 
@@ -571,7 +582,7 @@ def _ours(sec, size):
 
 def directory(m, i, desc):
     """User profile sectors listed in the profile directory (sector 0)."""
-    d = _read_for_save(m, i, 0x0000, desc["size"])
+    d = _read_for_save(m, i, desc, 0x0000)
     out = []
     if d and crc_order(d):
         for k in range(desc["profiles"]):
@@ -579,6 +590,8 @@ def directory(m, i, desc):
             if addr == 0xFFFF:
                 break
             out.append(addr)
+    if desc["format"] == 7 and not out:
+        raise HidppError("the mouse's list of profiles is damaged - not touching it")
     return out or [desc["current"]]
 
 
@@ -620,6 +633,8 @@ def _describe7(m, out):
 def describe(m):
     out = {"id": f"{m.pid:04x}-{m.idx}", "name": m.name(), "dpi": m.dpi_range(), "rates": m.rates()}
     try:
+        if m.f(F_EXT_DPI):                 # no older one has it, so it's known before it can fall asleep
+            out["id"] = m.unit() or out["id"]
         i, desc = m.onboard()
         fmt = desc["format"]
         out["id"] = mouse_id(m, fmt)
@@ -630,6 +645,8 @@ def describe(m):
             out["why"] = f"unsupported profile format {fmt}"
         elif desc["current"] >= 0x0100:
             out["why"] = "the mouse is still on its factory (read-only) profile"
+            if _broken_profiles(m, i, desc):
+                out.update(why="a save to this mouse broke off - press Restore original", restorable=True)
         else:
             _describe_profile(m, i, desc, out)
     except HidppError as e:
@@ -641,9 +658,12 @@ def _describe_profile(m, i, desc, out):
     sec = m.read_sector(i, desc["current"], desc["size"])
     order = crc_order(sec)
     base = btn_off(desc["format"])
+    flog(f"read {out['name']} sector {desc['current']:#06x} fmt {desc['format']} crc {order} desc {desc}: "
+         f"{sec[:29].hex()} btns {sec[base:base + 4 * min(desc['buttons'], 16)].hex()}")
     if not order:
         out["why"] = "the profile's checksum didn't match (unknown layout) - not touching it"
-        out["restorable"] = True
+        if desc["format"] == 7:
+            out["restorable"] = True
         return
     profile = parse_profile7(sec) if desc["format"] == 7 else parse_profile(sec)
     if not profile:
@@ -657,6 +677,8 @@ def _describe_profile(m, i, desc, out):
             pg = b["page"]
             if pg not in cache:
                 cache[pg] = _try_read(m, i, pg, desc["size"])
+                if desc["format"] == 7 and cache[pg] and cache[pg][-6:-2] == MARK and not crc_order(cache[pg]):
+                    cache[pg] = None              # one of ours, but not all of it
             st = decode_macro(cache[pg], b["offset"]) if cache[pg] else None
             if st is None:
                 b = {"kind": "raw", "raw": b["raw"], "note": "macro made by another app"}
@@ -666,10 +688,11 @@ def _describe_profile(m, i, desc, out):
         b["present"] = present[k] or b["kind"] not in ("disabled",)
         b["factory"] = factory[k]
         buttons.append(b)
+    for w, s in list(_unfinished):                # the page shows this profile now, so it's what it means
+        if desc["format"] == 7 and w == out["id"] and s != desc["current"]:
+            del _unfinished[w, s]
     out.update(profile=profile, writable=True, buttons=buttons, canMacro=desc["macro"] == 1,
                macroRoom=desc["size"] - 7)       # minus END, marker and CRC
-    flog(f"read {out['name']} sector {desc['current']:#06x} fmt {desc['format']} "
-         f"crc {order} desc {desc}: {sec[:29].hex()} btns {sec[base:base + 4 * len(labels)].hex()}")
 
 
 def _backup_prefix(m, fmt):
@@ -696,9 +719,9 @@ def _write_verified(m, i, sector, data):
             m.write_sector(i, sector, data)
             if m.read_sector(i, sector, len(data)) == data:
                 return
-            why = "the mouse didn't store it correctly - press Save again, or Restore original"
+            why = "the mouse didn't store it correctly - try again, or press Restore original"
         except NoAnswer:
-            why = "the mouse stopped answering while saving - move it and press Save again"
+            why = "the mouse stopped answering while saving - move it and try again"
         except HidppError as e:
             why = str(e)
         flog(f"writing sector {sector:#06x}: {why}")
@@ -726,9 +749,11 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
     base = btn_off(desc["format"])
     n = min(desc["buttons"], 16)
     reserved = set(profiles) | {0}
+    unsure = False                        # whose macros are whose
     for p in profiles:
-        sec = old if p == cur else _read_for_save(m, i, p, size)
+        sec = old if p == cur else _read_for_save(m, i, desc, p)
         if not sec or not crc_order(sec):
+            unsure = True
             continue
         if desc["format"] == 7:           # all that may be a binding, but our own buttons
             links = range(base + 4 * n if p == cur else base, END7_OFF, 4)
@@ -755,6 +780,8 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
             where[k] = (len(chunks), len(cur_chunk))
         cur_chunk += code
     chunks.append(cur_chunk)
+    if desc["format"] == 7:
+        return _write_macros7(m, i, desc, chunks, where, mine, reserved, unsure, backup_dir, prefix)
     # Pick sectors: this profile's old macro sectors / ours first, then blank ones from the top.
     last = max(desc["sectors"], 2) - 1
     picks = []
@@ -763,7 +790,7 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
             break
         if s in reserved or s in picks or not (0 < s <= last) or s in profiles:
             continue
-        sec = _read_for_save(m, i, s, size)
+        sec = _read_for_save(m, i, desc, s)
         if s in mine or _ours(sec, size) or _blank(sec):
             picks.append(s)
             if sec and crc_order(sec) and not _ours(sec, size):   # someone else's data
@@ -771,14 +798,48 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
     if len(picks) < len(chunks):
         raise HidppError("no free space in the mouse's memory for macros")
     for c, chunk in enumerate(chunks):
-        data = bytearray(b"\xff" * size)
-        data[:len(chunk)] = chunk
-        data[size - 6:size - 2] = MARK
-        data[-2:] = struct.pack(order + "H", crc16(bytes(data[:-2])))
-        data = bytes(data)
-        if _read_for_save(m, i, picks[c], size) != data:
+        data = _macro_sector(chunk, size, order)
+        if _read_for_save(m, i, desc, picks[c]) != data:
             _write_verified(m, i, picks[c], data)
         flog(f"macro sector {picks[c]:#06x}: {chunk.hex()}")
+    return {k: (picks[c], off) for k, (c, off) in where.items()}
+
+
+def _macro_sector(chunk, size, order):
+    data = bytearray(b"\xff" * size)
+    data[:len(chunk)] = chunk
+    data[size - 6:size - 2] = MARK
+    data[-2:] = struct.pack(order + "H", crc16(bytes(data[:-2])))
+    return bytes(data)
+
+
+def _write_macros7(m, i, desc, chunks, where, mine, reserved, unsure, backup_dir, prefix):
+    """Format 7: into sectors that nothing uses, so that the profile and its
+    macros stay whole until the new profile is written. The ones it uses now are
+    taken only when there are no others."""
+    size, last = desc["size"], desc["sectors"] - 1
+    held = {s: _read_for_save(m, i, desc, s) for s in range(last, 0, -1) if s not in reserved}
+    mine = [s for s in mine if s in held]
+    # With a profile that can't be read, even our own could be in use.
+    free = [s for s, sec in held.items() if s not in mine and (_blank(sec) or (_ours(sec, size) and not unsure))]
+    spare = [] if unsure else list(dict.fromkeys(mine))
+    picks = []
+    for chunk in chunks:
+        data = _macro_sector(chunk, size, ">")
+        s = next((s for s, sec in held.items() if sec == data and (s in mine or s in free) and s not in picks), None)
+        if s is None:
+            s = next((s for s in free + spare if s not in picks), None)
+        if s is None:
+            raise HidppError("no free space in the mouse's memory for macros")
+        picks.append(s)
+    # All have their place, so from here on it is written.
+    for s, chunk in zip(picks, chunks):
+        data = _macro_sector(chunk, size, ">")
+        if held[s] != data:
+            if not _blank(held[s]) and not _ours(held[s], size):
+                _backup(backup_dir, prefix, s, held[s])
+            _write_verified(m, i, s, data)
+        flog(f"macro sector {s:#06x}: {chunk.hex()}")
     return {k: (picks[c], off) for k, (c, off) in where.items()}
 
 
@@ -814,14 +875,14 @@ def _fill7(m, new, req):
         can = m.call(m.need(F_EXT_DPI), 1, b"\x00")[2]
         rx = m.ext_dpi_range(0)
         ry = m.ext_dpi_range(1) if can & 1 else rx
-        kept = {(s["x"], s["y"]) for s in now["speeds"]}
+        xs, ys = ({s[axis] for s in now["speeds"]} for axis in "xy")
         lifts = {s["lift"] for s in now["speeds"]} | {v for v, _ in LIFT_NAMES if can & 2}
         out = []
         for k, s in enumerate(speeds):
             x = int(s["x"])
             y = int(s.get("y") or x)
-            if (x, y) not in kept:
-                x, y = _snap(x, rx), _snap(y, ry)
+            x = x if x in xs else _snap(x, rx)
+            y = y if y in ys else _snap(y, ry)
             lift = s.get("lift")
             if lift is None:
                 lift = now["speeds"][min(k, count - 1)]["lift"]
@@ -838,7 +899,7 @@ def _fill7(m, new, req):
         new[2] = int(req["defaultIndex"])
     if not 0 <= new[2] < count:
         raise HidppError("the mouse can't start with a speed that isn't there")
-    if req.get("shiftIndex") is not None:
+    if req.get("shiftIndex") not in (None, new[3]):
         if not 0 <= int(req["shiftIndex"]) < count:
             raise HidppError("the DPI shift needs a speed that is there")
         new[3] = int(req["shiftIndex"])
@@ -867,13 +928,38 @@ def _fill_older(m, new, req):
         struct.pack_into("<H", new, 3 + k * 2, dpis[k] if k < len(dpis) else 0)
 
 
+def _broken_profiles(m, i, desc):
+    """Format 7: the profiles with a wrong checksum, as a save that broke off
+    leaves them. The mouse may have gone on to another one."""
+    if desc["format"] != 7:
+        return []
+    return [p for p in directory(m, i, desc) if 0 < p < 0x0100 and not crc_order(_read_for_save(m, i, desc, p))]
+
+
+def _reload(m, i, desc, sector):
+    """Has the mouse take up the profile."""
+    for again in (True, False):
+        try:
+            m.call(i, 3, bytes([sector >> 8, sector & 255]))
+            return
+        except HidppError as e:
+            flog(f"loading profile {sector:#06x}: {e}")
+            if desc["format"] != 7 or not isinstance(e, NoAnswer):
+                return
+            if not again or not m.awake():
+                raise HidppError("it is saved, but the mouse fell asleep before using it - move it and try again")
+
+
 def save(m, req, backup_dir):
     i, desc = m.onboard()
-    if not supported(desc) or desc["current"] >= 0x0100:
-        raise HidppError("this mouse's profile can't be edited safely")
     size, sector, fmt = desc["size"], desc["current"], desc["format"]
+    who = mouse_id(m, fmt)
+    if fmt == 7:                                       # finish what broke off, whatever is in use now
+        sector = next((s for w, s in _unfinished if w == who), sector)
+    if not supported(desc) or not 0 < sector < 0x0100:
+        raise HidppError("this mouse's profile can't be edited safely")
     base = btn_off(fmt)
-    here = (mouse_id(m, fmt), sector)
+    here = (who, sector)
     old = there = m.read_sector(i, sector, size)
     if not crc_order(old):
         old = _unfinished.get(here, old)               # our own save broke off
@@ -898,18 +984,16 @@ def save(m, req, backup_dir):
             if spec.get("kind") == "macro":
                 pg, off = spots[k]
                 new[o:o + 4] = bytes([0x00, pg, 0x00, off])
-            elif not _is_already(spec, old[o:o + 4]):
+            elif fmt != 7 or not _is_already(spec, old[o:o + 4]):
                 new[o:o + 4] = encode_binding(spec, bytes(old[o:o + 4]))
     new[-2:] = struct.pack(order + "H", crc16(bytes(new[:-2])))
-    if bytes(new) == there:
+    if bytes(new) == there and here not in _unfinished:
         return {"changed": False}
-    _unfinished[here] = old
-    _write_verified(m, i, sector, bytes(new))
+    if bytes(new) != there:
+        _unfinished[here] = old
+        _write_verified(m, i, sector, bytes(new))
+    _reload(m, i, desc, sector)
     _unfinished.pop(here, None)
-    try:
-        m.call(i, 3, bytes([sector >> 8, sector & 255]))  # reload the profile
-    except HidppError:
-        pass
     flog(f"saved sector {sector:#06x}: {bytes(new[:29]).hex()} "
          f"btns {bytes(new[base:base + 4 * min(desc['buttons'], 16)]).hex()}")
     return {"changed": True, "backup": bk}
@@ -923,22 +1007,46 @@ def _is_already(spec, raw):
 
 def restore(m, backup_dir):
     i, desc = m.onboard()
-    sector = desc["current"]
-    prefix = _backup_prefix(m, desc["format"])
-    bk = os.path.join(backup_dir, f"{prefix}{sector}.bin")
-    if not os.path.exists(bk):
+    sector, fmt = desc["current"], desc["format"]
+    if not supported(desc):
+        raise HidppError("this mouse's profile can't be edited safely")
+    prefix = _backup_prefix(m, fmt)
+
+    def file(s):
+        return os.path.join(backup_dir, f"{prefix}{s}.bin")
+
+    if not os.path.exists(file(sector)):
+        sector = next((s for s in _broken_profiles(m, i, desc) if os.path.exists(file(s))), None)
+    if sector is None:
         raise HidppError("no backup for this mouse yet (nothing was changed)")
-    with open(bk, "rb") as f:
+    with open(file(sector), "rb") as f:
         data = f.read()
-    if len(data) != desc["size"] or not crc_order(data):
+    if len(data) != desc["size"] or not crc_order(data) or (fmt == 7 and not parse_profile7(data)):
         raise HidppError("the backup file is damaged")
     _write_verified(m, i, sector, data)                # profile first: drops our macro links
-    _unfinished.pop((mouse_id(m, desc["format"]), sector), None)
-    try:
-        m.call(i, 3, bytes([sector >> 8, sector & 255]))
-    except HidppError:
-        pass
-    # Put back macro sectors that held something before (blank ones can stay).
+    if fmt == 7:
+        _restore_macros7(m, i, desc, data, file)
+    _reload(m, i, desc, sector)
+    _unfinished.pop((mouse_id(m, fmt), sector), None)
+    if fmt != 7:
+        _restore_macros(m, i, desc, sector, backup_dir, prefix)
+    return {"restored": True}
+
+
+def _restore_macros7(m, i, desc, profile, file):
+    """Puts back the macros that the profile links to, if we had to take their
+    sectors. Fails if one can't be: it can be pressed again."""
+    taken = set(directory(m, i, desc)) | {0}
+    for s in sorted({profile[o + 1] for o in range(BTN7_OFF, END7_OFF, 4) if profile[o] == 0x00} - taken):
+        if s < desc["sectors"] and os.path.exists(file(s)):
+            with open(file(s), "rb") as f:
+                data = f.read()
+            if len(data) == desc["size"] and _read_for_save(m, i, desc, s) != data:
+                _write_verified(m, i, s, data)
+
+
+def _restore_macros(m, i, desc, sector, backup_dir, prefix):
+    """Puts back macro sectors that held something before (blank ones can stay)."""
     for f in os.listdir(backup_dir):
         if not f.startswith(prefix) or not f.endswith(".bin"):
             continue
@@ -955,7 +1063,6 @@ def restore(m, backup_dir):
                 _write_verified(m, i, s, d)
             except HidppError as e:
                 flog(f"restore sector {s}: {e}")
-    return {"restored": True}
 
 
 def serve():
