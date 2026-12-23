@@ -138,7 +138,7 @@ function Read-Tab {
   return {
     rows: [...document.querySelectorAll('.wp-now-row')].map((r) => ({ title: text(r, 'b'), said: text(r, '.wp-said'), state: r.querySelector('.status-dot').className.replace('status-dot', '').trim(), again: !!r.querySelector('.wp-again') })),
     message: text(document, '#wpMsg'),
-    notes: ['wpNoPlayer', 'wpEngineRuns', 'wpNoEngine', 'wpEmpty'].filter((id) => !document.getElementById(id).hidden).join(' '),
+    notes: ['wpNoPlayer', 'wpEngineRuns', 'wpNoEngine', 'wbNoEngine', 'wpEmpty'].filter((id) => !document.getElementById(id).hidden).join(' '),
     monitors: [...document.querySelectorAll('#wpMonitors:not([hidden]) button')].map((b) => b.textContent),
   } })()
 '@ | ConvertFrom-Json
@@ -232,8 +232,10 @@ function Watch-Answers {
   [void](Invoke-Page $page @'
 (() => { const all = rgb.wallpapers, browse = all.browse;
   window.smokeAnswers = [];
+  window.smokePictures = {};
   all.browse = async (query) => {
     const start = performance.now(), r = await browse(query);
+    for (const one of r.items || []) window.smokePictures[one.id] = one.picture;
     window.smokeAnswers.push({ search: query.search, page: query.page, ok: r.ok, error: r.error || '', unreadable: !!r.unreadable, items: (r.items || []).length, pages: r.pages, count: r.count, ms: Math.round(performance.now() - start) });
     return r;
   };
@@ -241,12 +243,16 @@ function Watch-Answers {
 '@)
 }
 # What the view shows. A picture counts as drawn once it is loaded and decoded.
+# `missing` are the addresses of those in view that aren't, though Steam's list has
+# them.
 function Read-Browse {
   Invoke-Page $page @'
 (() => { const grid = document.querySelector('#wbGrid'), box = grid.getBoundingClientRect(), cards = [...grid.querySelectorAll('.wp-card')];
   const drawn = (c) => { const i = c.querySelector('img'); return !!i && i.complete && i.naturalWidth > 0; };
   const inView = cards.filter((c) => { const r = c.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; });
+  const listed = window.smokePictures || {}, has = inView.filter((c) => listed[c.dataset.id]);
   return { hidden: document.hidden, focus: document.hasFocus(), ids: cards.map((c) => c.dataset.id), inView: inView.length, drawn: inView.filter(drawn).length,
+    have: has.length, missing: has.filter((c) => !drawn(c)).map((c) => listed[c.dataset.id]),
     loading: inView.filter((c) => { const i = c.querySelector('img'); return i && !i.complete; }).length,
     pictures: grid.querySelectorAll('img').length, last: cards.indexOf(inView[inView.length - 1]) + 1,
     foot: document.querySelector('#wbFoot').textContent, error: !!document.querySelector('#wbFoot .err'),
@@ -288,13 +294,13 @@ function Use-MadeUpList {
   Push-Tab '#wbFoot button'
   Check 'a made-up list is shown in its place' (Wait-For 10 { @((Read-Browse).ids).Count -eq 3 }) (Read-Browse).foot
 }
-# The pictures in view, on the screen: how many of them have more colors than an
-# empty place, which is almost of one color.
+# The pictures in view that are drawn, on the screen: how many of them have more
+# colors than an empty place, which is almost of one color.
 function Measure-Pictures {
   $rect = [Native]::RectOf((Get-Window $app.ProcessId))
   $places = Invoke-Page $page @'
 (() => { const box = document.querySelector('#wbGrid').getBoundingClientRect(), d = devicePixelRatio;
-  return [...document.querySelectorAll('#wbGrid .wp-pic')].map((p) => p.getBoundingClientRect()).filter((r) => r.top >= box.top && r.bottom <= box.bottom)
+  return [...document.querySelectorAll('#wbGrid .wp-pic')].filter((p) => { const i = p.querySelector('img'); return i && i.complete && i.naturalWidth > 0; }).map((p) => p.getBoundingClientRect()).filter((r) => r.top >= box.top && r.bottom <= box.bottom)
     .map((r) => [r.left * d + 4, r.top * d + 4, r.width * d - 8, r.height * d - 8].map(Math.round));
 })()
 '@ | ConvertFrom-Json
@@ -302,24 +308,51 @@ function Measure-Pictures {
   [pscustomobject]@{ Full = @($counts | Where-Object { $_ -gt 100 }).Count; All = $counts.Count; Text = "colors of each: $($counts -join ', ')" }
 }
 # Waits until the pictures in view are there, or failed. Gives what the view shows.
+# If there is none at all, that is so once nothing has changed for two seconds.
 function Wait-Pictures([int]$seconds = 60) {
   Start-Sleep -Milliseconds 500
-  [void](Wait-For $seconds { $now = Read-Browse; $now.pictures -and -not $now.loading })
+  $none = @{ looks = 0 }
+  [void](Wait-For $seconds {
+    $now = Read-Browse
+    if ($now.loading) { $none.looks = 0 } elseif ($now.pictures) { $true } else { $none.looks++; $none.looks -gt 10 }
+  })
   Read-Browse
 }
+# Asks Steam's picture host from here, as the page's browser would. Gives why there is
+# no picture, or nothing if there is one.
+$pictureTrouble = @{}
+function Get-PictureTrouble($address) {
+  if (-not $script:agent) { $script:agent = Invoke-Page $page 'navigator.userAgent' | ConvertFrom-Json }
+  if ($pictureTrouble[$address]) { return $pictureTrouble[$address] }
+  try {
+    $type = "$((Invoke-WebRequest $address -UseBasicParsing -TimeoutSec 10 -UserAgent $agent).Headers['Content-Type'])"
+    if ($type -like 'image/*') { return }
+    $why = "it is $type"
+  } catch { $why = $_.Exception.Message }
+  $pictureTrouble[$address] = $why
+  $why
+}
+# How many pictures the page owes in this view: those that Steam's list has, without
+# those that the host doesn't give to this machine at all. That says nothing about the
+# app, so it only warns. One that the page doesn't show though the host gives it stays
+# owed.
+function Get-Owed($what, $now) {
+  $refused = @($now.missing | ForEach-Object { Get-PictureTrouble $_ })
+  if ($refused) { Write-Host "::warning title=Steam::Steam's picture host refused this machine $($refused.Count) of $($now.have) pictures, so those weren't tried ($what): $($refused[0])" }
+  $now.have - $refused.Count
+}
+# Whether the page has pictures, or can't have any.
+function Test-HasPictures($what, $now) { $now.pictures -gt 0 -or (Get-Owed $what $now) -eq 0 }
 # Some items have no picture, and one or the other may not load.
 function Test-Pictures($what) {
-  $enough = { param($now) $now.inView -gt 0 -and $now.drawn -ge 0.75 * $now.inView }
   $now = Wait-Pictures
-  if ($now.drawn -eq 0) {
-    $address = Invoke-Page $page "rgb.wallpapers.browse({ search: '', sort: 'trend', kind: null, adult: false, page: 1 }).then((r) => r.items.find((x) => x.picture).picture)" | ConvertFrom-Json
-    try { [void](Invoke-WebRequest $address -UseBasicParsing -TimeoutSec 30) }
-    catch { Write-Host "::warning title=Steam::Steam gave this machine no pictures, so they weren't tried: $($_.Exception.Message)"; return }
-  }
-  Check "${what}: the pictures are drawn" (& $enough $now) "$($now.drawn) of $($now.inView) in view, $($now.pictures) loaded in all"
+  $owed = Get-Owed $what $now
+  if ($now.inView -and $owed -le 0) { Note "${what}: no picture to look at, $($now.have) of $($now.inView) in view have one"; return }
+  Check "${what}: the pictures are drawn" ($now.inView -gt 0 -and $now.drawn -ge 0.75 * $owed) "$($now.drawn) of $owed, $($now.inView) wallpapers in view, $($now.have) of them with a picture, $($now.pictures) loaded in all"
+  if (-not $now.drawn) { return }
   Start-Sleep 1
   $seen = Measure-Pictures
-  Check "${what}: and can be seen on the screen" ($seen.All -gt 0 -and $seen.Full -ge 0.75 * $seen.All) "$($seen.Full) of $($seen.All), $($seen.Text)"
+  Check "${what}: and can be seen on the screen" ($seen.Full -ge 0.75 * $seen.All -and ($seen.All -gt 0 -or $owed -lt $now.inView)) "$($seen.Full) of $($seen.All), $($seen.Text)"
 }
 # What the page's own WebView2 takes, by what its processes are for.
 function Show-Browser($when) {
@@ -1000,14 +1033,23 @@ $parts = [ordered]@{
     if (-not $list) { Use-MadeUpList; return }
     $now = Read-Browse
     Check 'at least 20 wallpapers are shown' (@($now.ids).Count -ge 20) "$(@($now.ids).Count), the first are $($now.ids[0..2] -join ', ')"
+    $pictures = @(Invoke-Page $page 'Object.values(smokePictures)' | ConvertFrom-Json | ForEach-Object { $_ })
+    Check 'most of them have a picture' (@($pictures | Where-Object { $_ }).Count -gt 0.5 * @($now.ids).Count) "$(@($pictures | Where-Object { $_ }).Count) of $(@($now.ids).Count)"
     Test-Pictures 'the first page'
+    # Else what is asked from here would excuse a picture that the page could have.
+    $shown = Invoke-Page $page "[...document.querySelectorAll('#wbGrid img')].filter((i) => i.complete && i.naturalWidth).map((i) => i.src)[0] || null" | ConvertFrom-Json
+    if ($shown) {
+      $why = Get-PictureTrouble $shown
+      if ($why) { Write-Host "::warning title=Steam::Steam's picture host answers the app, but not this script, so a missing picture would go unnoticed: $why" }
+      else { Note 'the picture host gives this script the same picture' }
+    }
     Save-Screenshot (Join-Path $Out 'browse.png')
     # So that the look at the screen means something.
     [void](Invoke-Page $page "document.querySelectorAll('#wbGrid img').forEach((i) => { i.style.visibility = 'hidden' })")
     Start-Sleep 1
     $seen = Measure-Pictures
     [void](Invoke-Page $page "document.querySelectorAll('#wbGrid img').forEach((i) => { i.style.visibility = '' })")
-    Check 'without its picture a place would be found empty' ($seen.All -gt 0 -and $seen.Full -eq 0) $seen.Text
+    if ($shown) { Check 'without its picture a place would be found empty' ($seen.All -gt 0 -and $seen.Full -eq 0) $seen.Text }
     Show-Browser 'Browse Workshop, first page'
   }
   'searching and scrolling' = {
@@ -1043,7 +1085,7 @@ $parts = [ordered]@{
     } else { Check 'scrolling brings at least 100 wallpapers' (@($now.ids).Count -ge 100 -and $now.last -ge 100) "$(@($now.ids).Count) after $steps views, the last one seen is number $($now.last), $undrawn places without a picture" }
     Check 'each page is asked for once, and in order' ($pages.Count -gt 1 -and ($pages.page -join ' ') -eq ((1..$pages.Count) -join ' ')) "pages $($pages.page -join ', '), after $($pages.ms -join ', ') ms, with $($pages.items -join ', ') items"
     Check 'no wallpaper is there twice' (@($now.ids | Sort-Object -Unique).Count -eq @($now.ids).Count) "$(@($now.ids).Count) wallpapers"
-    Check 'only the pictures near the view are kept' ($most -gt 0 -and $most -le 3 * $widest) "at most $most at once, up to $widest in view"
+    Check 'only the pictures near the view are kept' (($most -gt 0 -or (Test-HasPictures 'scrolling' $now)) -and $most -le 3 * $widest) "at most $most at once, up to $widest in view"
     Show-Browser "Browse Workshop, $(@($now.ids).Count) wallpapers scrolled through, $($now.pictures) pictures"
     Save-Screenshot (Join-Path $Out 'browse-scrolled.png')
   }
@@ -1059,7 +1101,7 @@ $parts = [ordered]@{
       [void](Wait-For 10 { $one = Read-Browse; $one.hidden -and $one.pictures -eq 0 })
       $now = Read-Browse
       Check "${button}: the page knows that it can't be seen" ($now.hidden -and -not [Native]::IsWindowVisible($window)) "window visible $([Native]::IsWindowVisible($window)), document.hidden $($now.hidden)"
-      if ($list) { Check "${button}: it has given its pictures back" ($before.pictures -gt 0 -and $now.pictures -eq 0) "$($before.pictures) before, $($now.pictures) now" }
+      if ($list) { Check "${button}: it has given its pictures back" ((Test-HasPictures "$button, before" $before) -and $now.pictures -eq 0) "$($before.pictures) before, $($now.pictures) now" }
       if ($button -eq 'winClose') {
         foreach ($seconds in 5, 25) { Start-Sleep $seconds; Show-Browser "in the tray, $seconds s more" }
         Check "${button}: nothing is asked meanwhile" (@((Read-Browse).answers).Count -eq @($before.answers).Count) "$(@($before.answers).Count) answers before, $(@((Read-Browse).answers).Count) now"
@@ -1121,6 +1163,31 @@ $parts = [ordered]@{
     Check 'Steam was opened only once for all that' ((Get-SteamStarts).Count -eq 1) (Get-SteamStarts)
     Push-Tab '#wpStop'
     [void](Wait-For 20 { -not (Get-Player) })
+
+    # One that Steam has finished, but that is made of another one that isn't there.
+    $odd = @((Read-Browse).ids | Where-Object { $_ -notin $id, $other -and (Get-Badge $_).badge -eq '' })[0]
+    $say = { $one = Get-Badge $odd; "badge '$($one.badge)', reason '$($one.why)'" }
+    Push-Card $odd
+    [void](Wait-For 5 { (Get-Badge $odd).badge -eq 'Waiting for Steam' })
+    [void](New-WorkshopItem $steam $odd @{ title = "From Steam $odd"; dependency = '2999999999' })
+    Write-SteamItems $id, $other, $odd -Installed
+    $why = 'The wallpaper this preset is based on isn''t installed.'
+    Check 'finished, but it can''t be played: its card says why' (Wait-For 20 { $one = Get-Badge $odd; $one.why -eq $why -and $one.badge -eq '' }) (& $say)
+    Check 'and can still be clicked' (Wait-For 5 { (Invoke-Page $page "document.querySelector('#wbGrid .wp-card[data-id=`"$odd`"] .wp-play').getAttribute('aria-disabled')") -eq 'null' }) (& $say)
+    Save-Screenshot (Join-Path $Out 'browse-why.png')
+    $again = { Show-View 'mine'; Update-Library; Show-View 'browse' }
+    & $again
+    Check 'My wallpapers says the same' (@(Get-Cards | Where-Object { $_.title -eq "From Steam $odd" -and -not $_.can -and $_.why -eq $why }).Count -eq 1 -and (Get-Badge $odd).why -eq $why) (& $say)
+    Write-Text (Join-Path (New-WorkshopItem $steam '2999999999' @{ title = 'Smoke Base'; type = 'web'; file = 'index.html' }) 'index.html') '<!doctype html><title>Smoke</title>'
+    & $again
+    Check 'the other one is there too: it says Play, and no reason any more' (Wait-For 10 { $one = Get-Badge $odd; $one.why -eq '' -and $one.badge -eq 'Play' }) (& $say)
+
+    $notes = { (Read-Tab).notes }
+    Check 'with Wallpaper Engine nothing is said about it' ((& $notes) -eq '') (& $notes)
+    Rename-Item "$engine\assets" 'assets-away'
+    & $again
+    Check 'without it Browse Workshop says so' ((Wait-For 10 { (& $notes) -eq 'wbNoEngine' })) "$(& $notes): $(Invoke-Page $page "document.querySelector('#wbNoEngine').textContent")"
+    Rename-Item "$engine\assets-away" 'assets'
     # A picture that Steam doesn't have any more is no error of ours.
     $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' -and $_ -notmatch '^error: Failed to load resource: .* https://(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)/' })
     Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
