@@ -300,10 +300,11 @@ function Get-Colors($window) {
 }
 # The window is there before its page has drawn anything, most of all with a
 # WebView2 that runs for the first time. So this says how long that took.
+# An empty window has about 180 colors with its edges, a drawn page over 800.
 function Test-Colors($what, $window) {
   $watch = [Diagnostics.Stopwatch]::StartNew()
   $first = Get-Colors $window
-  $drawn = Wait-For 60 { $now = Get-Colors $window; if ($now.Count -gt 40 -and $now.Most -lt 95) { $now } }
+  $drawn = Wait-For 60 { $now = Get-Colors $window; if ($now.Count -gt 400 -and $now.Most -lt 80) { $now } }
   $last = if ($drawn) { $drawn } else { Get-Colors $window }
   $found = "$($last.Count) colors, $($last.Most)% in one"
   if ($watch.Elapsed.TotalSeconds -gt 3) { $found += ", after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; at first $($first.Count) colors, $($first.Most)% in one" }
