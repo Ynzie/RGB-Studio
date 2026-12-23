@@ -2070,7 +2070,7 @@ describe('wallpapers', () => {
 
     test('typing asks once, 400 ms after the last letter', async (t) => {
       const page = await browse(t);
-      await scroll(page, 300);
+      await scroll(page, 60);
       await stopClock(page);
       await page.focus('#wbSearch');
       for (const letter of 'ITEM 103') { await page.keyboard.press(letter === ' ' ? 'Space' : letter); await page.clock.fastForward(200); }
@@ -2084,6 +2084,33 @@ describe('wallpapers', () => {
       assert.equal(await page.evaluate(() => document.activeElement.id), 'wbSearch');
       await page.clock.fastForward(5000);
       assert.equal(await count(page, 'workshop_browse'), 2);
+    });
+
+    test('a space more or less is the same search, and keeps the place', async (t) => {
+      const page = await browse(t);
+      await page.fill('#wbSearch', 'item');
+      await until(page, () => app.count('workshop_browse') === 2);
+      await cards(page, 30);
+      await scroll(page, 60);
+      await stopClock(page);
+      await page.focus('#wbSearch');
+      await page.keyboard.press('End');
+      await page.keyboard.press('Space');
+      await page.clock.runFor(1000);
+      await page.fill('#wbSearch', '  item');
+      await page.clock.runFor(1000);
+      assert.equal(await count(page, 'workshop_browse'), 2);
+      assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 60);
+      await scroll(page, END); // it goes on as before
+      await until(page, () => app.count('workshop_browse') === 3);
+      assert.deepEqual((await asked(page))[2], { ...FIRST, search: 'item', page: 2 });
+      // Typed and taken back before the 400 ms are over: the search of before.
+      await page.fill('#wbSearch', 'items');
+      await page.clock.runFor(200);
+      await page.fill('#wbSearch', 'item');
+      await page.clock.runFor(400);
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 30);
+      assert.deepEqual((await asked(page)).slice(3), [{ ...FIRST, search: 'item' }]);
     });
 
     test('an old answer never shows under a new search', async (t) => {
@@ -2280,6 +2307,31 @@ describe('wallpapers', () => {
       assert.equal((await found(page)).length, 30);
     });
 
+    test('one whose first wait ends while it is opened again goes on waiting', async (t) => {
+      const page = await browse(t);
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      await stopClock(page);
+      await one.click();
+      await page.clock.runFor(1000);
+      await page.evaluate(() => app.hold('workshop_open'));
+      await one.click();
+      await page.evaluate(() => app.arrived('5005', false)); // the 15 minutes are over
+      await badgeIs(page, 'Item 1005', null);
+      await page.evaluate(() => app.release('workshop_open'));
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await page.evaluate(() => app.arrived('5005', false));
+      await badgeIs(page, 'Item 1005', null);
+      // Or it arrives just then: that stays, also under another search.
+      await page.clock.runFor(1000);
+      await page.evaluate(() => app.hold('workshop_open'));
+      await one.click();
+      await page.evaluate(() => { app.arrived('5005'); app.release('workshop_open'); });
+      await page.clock.runFor(1000);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await page.evaluate(() => { app.download('5005', false); app.data.wallpapers.age = 0; window.dispatchEvent(new Event('focus')); });
+      await badgeIs(page, 'Item 1005', null); // it isn't waited for any more, so the library counts
+    });
+
     test('an answer from before an arrival does not take it back', async (t) => {
       const page = await browse(t);
       await item(page, 'Item 1005').locator('.wp-play').click();
@@ -2444,7 +2496,7 @@ describe('wallpapers', () => {
       await page.fill('#wbSearch', 'item');
       await until(page, () => app.count('workshop_browse') === 2);
       await cards(page, 30);
-      await scroll(page, 400);
+      await scroll(page, 60);
       await until(page, () => document.querySelectorAll('#wbGrid img').length > 5);
       const there = () => page.evaluate(() => [document.querySelector('#wbGrid').scrollTop, $('#wbSearch').value, document.querySelectorAll('#wbGrid .wp-card').length]);
       for (const [leave, back] of [[() => view(page, 'mine'), () => view(page, 'browse')], [() => go(page, 'devices'), () => go(page, 'wallpapers')],
@@ -2453,7 +2505,7 @@ describe('wallpapers', () => {
         await until(page, () => !document.querySelector('#wbGrid img'));
         await back();
         await until(page, () => document.querySelectorAll('#wbGrid img').length > 5);
-        assert.deepEqual(await there(), [400, 'item', 30]);
+        assert.deepEqual(await there(), [60, 'item', 30]);
       }
       assert.equal(await count(page, 'workshop_browse'), 2);
       // An answer that comes while it is away is kept, but nothing more is asked.
@@ -2561,6 +2613,53 @@ describe('wallpapers', () => {
       await badgeIs(page, 'Item 1006', 'Play');
     });
 
+    test('a card that was made during a look at the library gets what that has found', async (t) => {
+      const page = await browse(t);
+      // The app begins to look, and only tells later what it has found. Until then
+      // the answers for the list go by the library before that.
+      const during = async (found, meanwhile) => {
+        await page.evaluate((change) => {
+          const w = app.data.wallpapers, before = w.items;
+          app.delay('wallpapers_scan');
+          for (const [id, finished] of change) app.download(id, finished);
+          w.found = w.items;
+          w.items = window.beforeIt = before;
+          w.age = 60;
+          window.dispatchEvent(new Event('focus'));
+        }, found);
+        await until(page, () => app.late.wallpapers_scan && app.late.wallpapers_scan.length === 1);
+        const asked = await count(page, 'workshop_browse');
+        await page.evaluate((change) => {
+          app.data.wallpapers.items = window.beforeIt;
+          for (const [id, finished] of change) app.download(id, finished);
+        }, meanwhile);
+        await page.selectOption('#wbSort', asked % 2 ? 'topRated' : 'trend');
+        await until(page, (n) => app.count('workshop_browse') > n && document.querySelector('#wbGrid .wp-card'), asked);
+        await cards(page, 30);
+        await page.evaluate(() => app.arrive('wallpapers_scan'));
+        await settled(page);
+      };
+      // Subscribed to in Steam itself, before the look began.
+      await during([['5005', true], ['5006', false]], []);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await badgeIs(page, 'Item 1006', null); // and this one is still half there
+      // Steam has finished this one since the look, and the list's answer knows.
+      await during([['5006', false]], [['5006', true]]);
+      await badgeIs(page, 'Item 1006', 'Play');
+    });
+
+    test('a list in a low window goes on in time', async (t) => {
+      const page = await browse(t, null, { viewport: { width: 760, height: 640 } });
+      const high = await page.evaluate(() => document.querySelector('#wbGrid').clientHeight);
+      assert.ok(high < 300, `${high} high`);
+      const left = (n) => page.evaluate((m) => { const g = document.querySelector('#wbGrid'); g.scrollTop = g.scrollHeight - g.clientHeight - m; }, n);
+      await left(620);
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await left(580); // almost three rows
+      await cards(page, 60);
+    });
+
     test('only the pictures near the view are loaded, however far one scrolls', async (t) => {
       const page = await browse(t, (steam) => { steam.items = manyFound(300); });
       const seen = () => page.evaluate(() => {
@@ -2593,6 +2692,13 @@ describe('wallpapers', () => {
       assert.ok(ready && loaded <= 3 * inView, `${loaded} loaded, ${inView} in view`);
       assert.ok(most >= inView && most <= 3 * inView, `at most ${most}, ${inView} in view`);
       assert.equal(await high(), before); // no card has another height without its picture
+    });
+
+    test('pictures come from both places where Steam keeps them', async (t) => {
+      const OTHER = 'https://steamuserimages-a.akamaihd.net/ugc/1/A/';
+      const page = await browse(t, (steam) => { steam.items[1].picture = OTHER; }, { expected: ['failed: https://images.steamusercontent.com/', 'failed: ' + OTHER] });
+      await until(page, () => [0, 1].every((n) => { const i = document.querySelectorAll('#wbGrid .wp-card')[n].querySelector('img'); return i && i.complete && i.naturalWidth > 0; }));
+      assert.equal(await item(page, 'Forest Rain').locator('img').getAttribute('src'), OTHER);
     });
 
     test('a picture that fails gives way to its kind', async (t) => {

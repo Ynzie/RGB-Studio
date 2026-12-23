@@ -492,6 +492,8 @@ mod tests {
         /// Never stops, and doesn't say so before.
         GoesOn,
         BreaksOff,
+        /// After the first part.
+        GoesSilent,
     }
 
     #[derive(Default)]
@@ -515,6 +517,19 @@ mod tests {
                 (None, Some(e)) => Err(e.into()),
                 (part, _) => Ok(part),
             }
+        }
+    }
+
+    /// Parts of an answer, of which the end never comes.
+    struct Silent(VecDeque<Vec<u8>>);
+
+    #[async_trait]
+    impl Body for Silent {
+        async fn chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+            if self.0.is_empty() {
+                sleep(Duration::from_secs(1000)).await;
+            }
+            Ok(self.0.pop_front())
         }
     }
 
@@ -549,6 +564,7 @@ mod tests {
                 Does::BreaksOff => {
                     answer.body = Box::new(Parts(parts("<html>"), Some("cut"), false));
                 }
+                Does::GoesSilent => answer.body = Box::new(Silent(parts("<html>"))),
             }
             Ok(answer)
         }
@@ -1097,6 +1113,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_item_that_is_also_in_another_library_arrives() {
+        let mut rig = Rig::new();
+        // An old copy, of which Steam knows nothing any more.
+        rig.item("11", RAIN);
+        let other = rig.dir.0.join("Other");
+        let list = rig.dir.file("Steam/steamapps/libraryfolders.vdf");
+        let path = other.to_str().unwrap().replace('\\', "\\\\");
+        let list_text = format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{path}\" }} }}");
+        std::fs::write(list, list_text).unwrap();
+        rig.next([Does::Says(page_with(&json!([item("11", "Rain")])))]);
+        assert_eq!(rig.search("", 1).await["items"][0]["path"], json!(null));
+        rig.open("11").await;
+        seconds(10).await;
+        assert!(rig.arrived().is_empty());
+
+        let workshop = other.join("steamapps").join("workshop");
+        let folder = workshop.join("content").join("431960").join("11");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("project.json"), RAIN).unwrap();
+        std::fs::write(folder.join("rain.mp4"), "x").unwrap();
+        let manifest = "\"AppWorkshop\" { \"WorkshopItemsInstalled\" { \"11\" { } } }";
+        std::fs::write(workshop.join("appworkshop_431960.acf"), manifest).unwrap();
+        seconds(4).await;
+        let path = folder.to_str().unwrap().to_string();
+        assert_eq!(rig.arrived(), [("11".to_string(), Some(path.clone()))]);
+        assert_eq!(rig.search("", 1).await["items"][0]["path"], json!(path));
+        // My wallpapers has the same copy, so that is what a click plays.
+        let library = rig.all.0.wallpapers.get().await;
+        assert_eq!(library["items"].as_array().unwrap().len(), 1);
+        assert_eq!(library["items"][0]["path"], json!(path));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn what_cant_be_played_arrives_without_a_path() {
         let mut rig = Rig::new();
         rig.item("11", r#"{"type": "application", "file": "x.exe"}"#);
@@ -1145,7 +1194,6 @@ mod tests {
     // ---------- the real Steam ----------
 
     /// Prints what tells how an answer looks, for the day it looks different.
-    #[cfg(windows)]
     fn describe(text: &str) {
         let print = |mark: &str, before: usize, after: usize| {
             let count = text.matches(mark).count();
@@ -1166,31 +1214,22 @@ mod tests {
         }
     }
 
-    /// One question to the real Steam. None if it doesn't answer it.
-    #[cfg(windows)]
-    async fn ask_steam(web: &dyn Web, name: &str, query: Query) -> Option<Result<Page, Trouble>> {
-        let ask = query.ask();
-        let (Ask::List(first) | Ask::Item(first, _)) = &ask;
-        let form = match &ask {
+    /// The answer to one question, or None if there is none.
+    async fn text_from(web: &dyn Web, ask: &Ask) -> Option<Vec<u8>> {
+        let (Ask::List(first) | Ask::Item(first, _)) = ask;
+        let form = match ask {
             Ask::Item(_, form) => Some(form.as_str()),
             Ask::List(_) => None,
         };
         let mut url = first.clone();
-        println!("\n{name}: {url}");
-        let mut text = Vec::new();
         for _ in 0..5 {
             sleep(PAUSE).await;
             let start = Instant::now();
-            let mut answer = match web.send(&url, form).await {
-                Ok(answer) => answer,
-                Err(e) => {
-                    println!("  no answer: {e}");
-                    return None;
-                }
-            };
+            let no_answer = |e: String| println!("  no answer: {e}");
+            let mut answer = web.send(&url, form).await.map_err(no_answer).ok()?;
             let (status, length) = (answer.status, answer.content_length);
-            text.clear();
-            while let Ok(Some(part)) = answer.body.chunk().await {
+            let mut text = Vec::new();
+            while let Some(part) = answer.body.chunk().await.map_err(no_answer).ok()? {
                 text.extend(part);
             }
             let (host, took) = (url.host_str().unwrap(), start.elapsed());
@@ -1201,7 +1240,7 @@ mod tests {
             );
             match answer.location.and_then(|to| url.join(&to).ok()) {
                 Some(to) => url = to,
-                None if status == 200 => break,
+                None if status == 200 => return Some(text),
                 None => {
                     println!(
                         "  {}",
@@ -1211,6 +1250,20 @@ mod tests {
                 }
             }
         }
+        println!("  it leads from one address to the next");
+        None
+    }
+
+    /// One question to Steam. None if it doesn't answer it, or not in time.
+    async fn ask_steam(web: &dyn Web, name: &str, query: Query) -> Option<Result<Page, Trouble>> {
+        let ask = query.ask();
+        let (Ask::List(url) | Ask::Item(url, _)) = &ask;
+        println!("\n{name}: {url}");
+        let Ok(text) = timeout(ANSWER_WITHIN, text_from(web, &ask)).await else {
+            println!("  no answer within {ANSWER_WITHIN:?}");
+            return None;
+        };
+        let text = text?;
         describe(&String::from_utf8_lossy(&text));
         let page = read(&ask, query.page, text).await;
         match &page {
@@ -1226,6 +1279,29 @@ mod tests {
             Err(trouble) => println!("  read: {trouble:?}"),
         }
         Some(page)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_steam_that_breaks_off_or_is_silent_has_not_answered() {
+        let steam = FakeSteam::default();
+        for does in [
+            Does::IsAway,
+            Does::BreaksOff,
+            Does::IsSilent,
+            Does::GoesSilent,
+            Does::Status(429),
+        ] {
+            lock(&steam.next).push_back(does);
+            let start = Instant::now();
+            let ask = ask_steam(&steam, "rain", query_of(&json!({})));
+            assert_eq!(ask.await, None);
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        lock(&steam.next).push_back(Does::Says("<form>Sign in</form>".into()));
+        let sign_in = ask_steam(&steam, "rain", query_of(&json!({}))).await;
+        assert!(sign_in.unwrap().unwrap_err().unreadable);
+        let page = ask_steam(&steam, "rain", query_of(&json!({}))).await;
+        assert_eq!(page.unwrap().unwrap().items.len(), 1);
     }
 
     /// Only this one asks Steam. The list isn't there for programs, so one day it
@@ -1253,11 +1329,21 @@ mod tests {
                 "new videos for all ages",
                 json!({"kind": "video", "sort": "newest", "adult": true}),
             ),
-            ("one item", json!({"search": "1081733658"})),
             ("nothing", json!({"search": "qzxjvkwqzxjvkwqzxjvkw"})),
         ] {
             all.push(ask_steam(&web, name, query_of(&query)).await);
         }
+        // One that is there for sure: whoever made it could take down any other.
+        let first = all[0].as_ref().and_then(|page| page.as_ref().ok());
+        let listed = first.and_then(|page| page.items.first()).cloned();
+        let one = match &listed {
+            Some(item) => {
+                let query = query_of(&json!({"search": item.id}));
+                ask_steam(&web, "one item", query).await
+            }
+            None => None,
+        };
+        all.push(one);
         if all.iter().any(Option::is_none) {
             println!(
                 "\n::warning title=Steam::Steam didn't answer everything, so nobody knows \
@@ -1267,11 +1353,20 @@ mod tests {
 
         let read = all.into_iter().map(|page| page.map(Result::unwrap));
         let read: Vec<_> = read.collect();
-        let nothing = read.last().unwrap();
+        let [lists @ .., nothing, one] = &read[..] else {
+            unreachable!();
+        };
         assert!(nothing.as_ref().is_none_or(|page| page.items.is_empty()));
-        let pages: Vec<_> = read[..read.len() - 1].iter().flatten().collect();
+        if let Some(one) = one {
+            let [item] = &one.items[..] else {
+                panic!("not one item: {:?}", one.items);
+            };
+            let listed = listed.unwrap();
+            assert_eq!((&item.id, item.kind), (&listed.id, listed.kind));
+        }
+        let pages: Vec<_> = lists.iter().flatten().collect();
         for page in &pages {
-            assert!(page.items.len() == 1 || page.items.len() > 10);
+            assert!(page.items.len() > 10);
             assert!(page.pages > 0 && page.count >= page.items.len() as u64);
             // Single ones may lack something.
             for has in [

@@ -446,7 +446,7 @@ const SQUARE = Buffer.from(
 // Pictures and the GIF search, for a page or a whole browser context.
 async function outside(target) {
   await target.route('http://asset.localhost/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
-  await target.route('https://images.steamusercontent.com/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
+  await target.route(/^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//, (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
   await target.route('https://media.giphy.com/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
   await target.route('https://api.giphy.com/**', (r) => {
     const one = (id) => ({ id, title: 'GIF ' + id, images: Object.fromEntries(['original', 'fixed_width_small', 'fixed_width_downsampled']

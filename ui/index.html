@@ -3330,7 +3330,7 @@ let wpTime = 0, wpShown = 0;       // now, and when the newest answer shown was 
 const wpNews = {};                 // when each part last changed; Infinity: on its way to the app
 
 async function wpAsk(anew, quietly) {
-  const asked = ++wpTime;
+  const asked = ++wpTime, began = performance.now();
   const r = anew ? await window.rgb.wallpapers.scan() : await window.rgb.wallpapers.get();
   if (!r.ok) {
     if (quietly || (!anew && asked < wpShown)) return; // a newer one has answered
@@ -3353,7 +3353,7 @@ async function wpAsk(anew, quietly) {
   if (anew || !stays('library')) {
     // Whether Steam is done with one is only for Browse. A card here stays as it is.
     wpLibrary = { items: r.items.map(({ finished, ...item }) => item), engine: r.engine, installed: r.installed };
-    wbTakeLibrary(r.items, performance.now() - r.age * 1000);
+    wbTakeLibrary(r.items, anew ? began : performance.now() - r.age * 1000, anew);
   }
   if (anew) wpNews.library = ++wpTime;
   if (!stays('engineRuns')) wpEngineRuns = r.engineRunning;
@@ -3778,6 +3778,7 @@ document.querySelectorAll('#wpFps button').forEach((b) => { b.onclick = () => wp
 const WB_MOST = 1000;              // cards
 const WB_TYPING = 400;             // ms after the last letter
 const WB_CLICKED = 1000;           // ms that a card stays off after Steam was opened
+const WB_AHEAD = 600;              // px below the view, or as many as it is high: with fewer the next page is asked for
 const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them
 const WB_PICTURES = /^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//;
 const WB_REPLACED = 'Something else was searched for since.'; // the app dropped a question for a newer one
@@ -3826,7 +3827,7 @@ function wbAnew() {
 async function wbMore() {
   const grid = $('#wbGrid');
   if (!wbQuery || !wbShown() || wbTyping || wbBusy || wbStop) return;
-  if (grid.scrollHeight - grid.scrollTop - grid.clientHeight > grid.clientHeight) return;
+  if (grid.scrollHeight - grid.scrollTop - grid.clientHeight > Math.max(grid.clientHeight, WB_AHEAD)) return;
   const turn = wbTurn;
   wbBusy = true;
   wbArrived.clear();
@@ -3930,7 +3931,11 @@ async function wbClick(card) {
   wbMark();
   const r = await window.rgb.wallpapers.openInSteam(id);
   setTimeout(() => { wbClicked.delete(id); wbMark(); }, WB_CLICKED);
-  if (r.ok) return;
+  if (r.ok) {
+    // The wait since the time before may have ended meanwhile. This is a new one.
+    if (!(wbCards.get(id) || card).item.path && !wbArrived.has(id)) wbWaiting.add(id);
+    return wbMark();
+  }
   if (!waited) wbWaiting.delete(id); // else the app still waits, since the time before
   (wbCards.get(id) || card).trouble = r.error;
   wbMark();
@@ -3949,11 +3954,15 @@ window.rgb.wallpapers.onArrived(({ id, path }) => {
 });
 // Something was subscribed to, or not any more, without this page. A library that
 // was read before a card was made has no news for it: the app has looked at both
-// for that one. Those it waits for it tells by itself.
-function wbTakeLibrary(items, read) {
+// for that one. But a card made during a look (`anew`) was still looked up in the
+// library of before, so that look may have found what the card doesn't know yet.
+// Those the app waits for it tells by itself.
+function wbTakeLibrary(items, read, anew) {
   const there = new Map(items.filter((x) => x.finished && !x.trouble).map((x) => [wpKey(x.path), x.path]));
   for (const { item, since } of wbCards.values()) {
-    if (since <= read && !wbWaiting.has(item.id)) item.path = there.get('workshop ' + item.id) || null;
+    if (wbWaiting.has(item.id)) continue;
+    const path = there.get('workshop ' + item.id) || null;
+    if (since <= read) item.path = path; else if (anew) item.path = item.path || path;
   }
 }
 
@@ -4028,6 +4037,7 @@ document.addEventListener('visibilitychange', () => {
 $('#wbGrid').addEventListener('scroll', wbMore);
 new ResizeObserver(wbMore).observe($('#wbGrid'));
 $('#wbSearch').addEventListener('input', () => {
+  if (!wbTyping && wbQuery && $('#wbSearch').value.trim() === wbQuery.search) return; // only a space
   clearTimeout(wbTyping);
   wbTyping = setTimeout(wbAnew, WB_TYPING);
   wbTurn++; // what is on its way is of the old list

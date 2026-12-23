@@ -131,16 +131,21 @@ fn engine_in(libraries: &[PathBuf]) -> Option<PathBuf> {
         .find(|assets| assets.is_dir())
 }
 
-/// Moving an item to another library may leave a part of it behind. Only one
-/// of the two is kept: the first that can be played, or else the first.
+/// Moving an item to another library may leave a part of it behind, or all of
+/// it. Only one of the two is kept: the first that can be played and that Steam
+/// has finished, or else the first that can be played, or else the first.
 fn without_copies(all: impl Iterator<Item = Wallpaper>) -> Vec<Wallpaper> {
+    let worth = |item: &Wallpaper| {
+        let plays = item.trouble.is_none();
+        (plays, plays && item.finished)
+    };
     let mut kept: Vec<Wallpaper> = Vec::new();
     let mut places: HashMap<OsString, usize> = HashMap::new();
     for item in all {
         let id = item.path.file_name().filter(|_| item.workshop);
         if let Some(id) = id {
             if let Some(&place) = places.get(id) {
-                if kept[place].trouble.is_some() && item.trouble.is_none() {
+                if worth(&item) > worth(&kept[place]) {
                     kept[place] = item;
                 }
                 continue;
@@ -1238,6 +1243,44 @@ mod tests {
         let found = scan(&[d.at("One"), d.at("Two")], &own);
         assert_eq!(found.items.last().unwrap().path, own[0]);
         assert_eq!(found.items.last().unwrap().trouble, None);
+    }
+
+    #[test]
+    fn of_two_copies_the_finished_one_is_kept() {
+        let d = Disk::new();
+        let good = |library: &str, id: &str| {
+            let project = r#"{"title": "a", "type": "video", "file": "a.mp4"}"#;
+            d.item(library, id, project, &["a.mp4"])
+        };
+        // Steam says nothing about what was left behind when it moved an item.
+        good("One", "1");
+        let first = good("Two", "1");
+        let second = good("One", "2");
+        good("Two", "2");
+        // Both are finished, and neither is.
+        let third = good("One", "3");
+        good("Two", "3");
+        let fourth = good("One", "4");
+        good("Two", "4");
+        // Finished, but it can't be played.
+        let fifth = good("One", "5");
+        d.item("Two", "5", r#"{"type": "video", "file": "b.mp4"}"#, &[]);
+        d.installed("One", &["2", "3"]);
+        d.installed("Two", &["1", "3", "5"]);
+
+        let found = scan(&[d.at("One"), d.at("Two")], &[]);
+        let by_id = |id: &str| {
+            let mut all = found.items.iter();
+            let item = all.find(|item| item.path.ends_with(id)).unwrap();
+            assert_eq!(item.play, Some(item.path.join("a.mp4")));
+            (item.path.clone(), item.finished)
+        };
+        assert_eq!(found.items.len(), 5);
+        assert_eq!(by_id("1"), (first, true));
+        assert_eq!(by_id("2"), (second, true));
+        assert_eq!(by_id("3"), (third, true));
+        assert_eq!(by_id("4"), (fourth, false));
+        assert_eq!(by_id("5"), (fifth, false));
     }
 
     #[test]
