@@ -197,6 +197,15 @@ impl Shared {
     /// Merges and saves under one lock, so that two callers can't undo each
     /// other's change. Returns the previous settings.
     pub fn update_settings(&self, partial: &Map<String, Value>) -> Map<String, Value> {
+        self.merge_and_save(partial).0
+    }
+
+    /// Saves what has been merged already. False if that failed.
+    pub fn save_settings(&self) -> bool {
+        self.merge_and_save(&Map::new()).1
+    }
+
+    fn merge_and_save(&self, partial: &Map<String, Value>) -> (Map<String, Value>, bool) {
         let (previous, (note, saved)) = {
             let mut settings = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
             let previous = settings.merge(partial);
@@ -205,10 +214,10 @@ impl Shared {
         if let Some(note) = note {
             self.store.log(&note);
         }
-        if let Err(e) = saved {
+        if let Err(e) = &saved {
             self.store.log(&format!("could not save settings: {e}"));
         }
-        previous
+        (previous, saved.is_ok())
     }
 }
 

@@ -1383,6 +1383,27 @@ async fn apply_all_updates_absent_devices_and_last_look() {
     );
 }
 
+#[tokio::test]
+async fn the_last_look_is_saved_later_if_it_could_not_be_at_once() {
+    // Either settings.json can't be written or it could never be read.
+    for blocked in ["settings.json.tmp", "settings.json"] {
+        let dir = DataDir::new();
+        let blocker = dir.0.join(blocked);
+        std::fs::create_dir(&blocker).unwrap();
+        let rig = Rig::connected(dir, vec![strip("Fan", "a", 1)]).await;
+        ok(rig.engine.apply_all(&json!({"effectId": "comet"})));
+        until("saved", || {
+            rig.dir.json("state.json")["a"]["effectId"] == "comet"
+        })
+        .await;
+        sleep(ms(50)).await; // for the settings, which come next
+        std::fs::remove_dir(&blocker).unwrap();
+        rig.engine.shutdown().await;
+        let saved = rig.dir.json("settings.json");
+        assert_eq!(saved["lastLook"]["effectId"], "comet", "{blocked}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn apply_all_before_the_first_connection_still_reaches_saved_devices() {
     let dir = DataDir::new();

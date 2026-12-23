@@ -304,9 +304,8 @@ impl Engine {
                 Err(e) => self.log(&format!("could not save device states: {e}")),
             }
         }
-        if last_look {
-            // Merged already; this writes it.
-            self.0.shared.update_settings(&Map::new());
+        if last_look && !self.0.shared.save_settings() {
+            lock(&self.0.core).looks.last_look_unsaved = true;
         }
     }
 
