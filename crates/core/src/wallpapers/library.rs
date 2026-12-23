@@ -52,6 +52,9 @@ pub struct Wallpaper {
     pub workshop: bool,
     /// Why it can't be played, for the user.
     pub trouble: Option<String>,
+    /// What the player is given. None if there is trouble. A video's or
+    /// picture's file; else the item's folder, of a preset that of its base.
+    pub play: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +89,9 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
     Library { engine, items }
 }
 
+/// What the player is given, or why it can't play this one.
+type Play = Result<PathBuf, &'static str>;
+
 /// One of them again, right before it starts.
 pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
     let mut found = Wallpaper {
@@ -95,9 +101,10 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
         preview: None,
         workshop: in_workshop(path),
         trouble: None,
+        play: None,
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let trouble = if path.is_dir() {
+    let play = if path.is_dir() {
         found.title = name.into_owned();
         look_at_folder(&mut found, engine)
     } else {
@@ -105,26 +112,27 @@ pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
         found.title = title_of_file(&name).to_string();
         look_at_file(&mut found)
     };
-    found.trouble = trouble.map(str::to_string);
+    match play {
+        Ok(play) => found.play = Some(play),
+        Err(trouble) => found.trouble = Some(trouble.to_string()),
+    }
     found
 }
 
-fn look_at_file(found: &mut Wallpaper) -> Option<&'static str> {
-    let Ok(file) = fs::metadata(&found.path) else {
-        return Some(GONE);
-    };
+fn look_at_file(found: &mut Wallpaper) -> Play {
+    let file = fs::metadata(&found.path).map_err(|_| GONE)?;
     let gif = extension(&found.path) == "gif";
     if (found.kind == Kind::Image || gif) && file.len() <= PREVIEW_LIMIT {
         found.preview = Some(found.path.clone());
     }
     match found.kind {
-        Kind::Application => Some(PROGRAM),
-        Kind::Unknown => Some(UNSUPPORTED),
-        _ => None,
+        Kind::Application => Err(PROGRAM),
+        Kind::Unknown => Err(UNSUPPORTED),
+        _ => Ok(found.path.clone()),
     }
 }
 
-fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Option<&'static str> {
+fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Play {
     let project = read_project(&found.path);
     if let Ok(project) = &project {
         let title = text(project, "title");
@@ -136,52 +144,42 @@ fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Option<&'stat
             .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
     }
 
-    let (kind, trouble) = match &project {
-        Ok(project) if is_preset(project) && !has_program(&found.path) => {
+    let (kind, play) = match &project {
+        Ok(project) if is_preset(project) => {
             match base_of(&found.path, &text(project, "dependency"), engine) {
-                None => (Kind::Unknown, Some(BASE_MISSING)),
+                None => (Kind::Unknown, Err(BASE_MISSING)),
                 Some(base) => match read_project(&base) {
                     // One level only, so that no chain leads in a circle.
-                    Ok(project) if is_preset(&project) => (Kind::Unknown, Some(BASE_IS_PRESET)),
-                    project => judge(&base, &project, engine),
+                    Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
+                    Ok(project) => judge(&base, &project, engine),
+                    Err(trouble) => (Kind::Unknown, Err(trouble)),
                 },
             }
         }
-        _ => judge(&found.path, &project, engine),
+        Ok(project) => judge(&found.path, project, engine),
+        Err(trouble) => (Kind::Unknown, Err(*trouble)),
     };
     found.kind = kind;
-    trouble
+    play
 }
 
-/// What the item in `folder` is, and why it can't be played. Not for presets.
-fn judge(
-    folder: &Path,
-    project: &Result<Map<String, Value>, &'static str>,
-    engine: Option<&Path>,
-) -> (Kind, Option<&'static str>) {
-    // The player goes by the files if it can't read a project.json, and might
-    // then start a program that isn't mentioned there. So a folder with one in
-    // it is never given to the player, whatever else it says it is.
-    if has_program(folder) {
-        return (Kind::Application, Some(PROGRAM));
-    }
-    let project = match project {
-        Ok(project) => project,
-        Err(trouble) => return (Kind::Unknown, Some(trouble)),
-    };
+/// What the item in `folder` is, and what of it to play. Not for presets.
+fn judge(folder: &Path, project: &Map<String, Value>, engine: Option<&Path>) -> (Kind, Play) {
     let kind = kind_of_item(project);
     let file = text(project, "file");
-    let trouble = match kind {
-        Kind::Application => Some(PROGRAM),
-        // The player shows pictures only as files of their own.
-        Kind::Unknown | Kind::Image => Some(UNSUPPORTED),
+    let play = match kind {
+        Kind::Application => Err(PROGRAM),
+        Kind::Unknown => Err(UNSUPPORTED),
         Kind::Scene => match scene_in(folder, &file) {
-            Ok(_) if !engine.is_some_and(Path::is_dir) => Some(NO_ENGINE),
-            other => other.err(),
+            Ok(_) if !engine.is_some_and(Path::is_dir) => Err(NO_ENGINE),
+            scene => scene.map(|_| folder.to_path_buf()),
         },
-        Kind::Video | Kind::Web | Kind::Live2d => file_in(folder, &file).err(),
+        Kind::Web | Kind::Live2d => file_in(folder, &file).map(|_| folder.to_path_buf()),
+        // For a stream.json the player would run a downloader.
+        Kind::Video if extension(Path::new(&file)) == "json" => Err(UNSUPPORTED),
+        Kind::Video | Kind::Image => file_in(folder, &file),
     };
-    (kind, trouble)
+    (kind, play)
 }
 
 /// A project.json's own word for what it is, or else what its file is.
@@ -262,17 +260,8 @@ fn base_of(preset: &Path, id: &str, engine: Option<&Path>) -> Option<PathBuf> {
         .find(|base| base.is_dir())
 }
 
-fn has_program(folder: &Path) -> bool {
-    fs::read_dir(folder).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            name.ends_with(".exe")
-        })
-    })
-}
-
 /// A scene's file is often only in a package, of the same name or scene.pkg.
-fn scene_in(folder: &Path, file: &str) -> Result<PathBuf, &'static str> {
+fn scene_in(folder: &Path, file: &str) -> Play {
     let packed = Path::new(file).with_extension("pkg");
     match file_in(folder, file) {
         Err(INCOMPLETE) => {
@@ -284,7 +273,7 @@ fn scene_in(folder: &Path, file: &str) -> Result<PathBuf, &'static str> {
 
 /// The file `name` in `folder`, if it is there and has any content. It never
 /// leads out of the folder, neither by its name nor through a link.
-fn file_in(folder: &Path, name: &str) -> Result<PathBuf, &'static str> {
+fn file_in(folder: &Path, name: &str) -> Play {
     let mut path = folder.to_path_buf();
     for part in Path::new(name).components() {
         match part {
@@ -548,6 +537,7 @@ mod tests {
     }
 
     fn trouble(wallpaper: &Wallpaper) -> &str {
+        assert_ne!(wallpaper.play.is_some(), wallpaper.trouble.is_some());
         wallpaper.trouble.as_deref().unwrap_or("none")
     }
 
@@ -601,6 +591,7 @@ mod tests {
                 preview: None,
                 workshop: true,
                 trouble: None,
+                play: Some(path.clone()),
             }]
         );
         assert_eq!(look_at(&path, Some(&assets)), found.items[0]);
@@ -671,6 +662,7 @@ mod tests {
             ("a.pkg", Kind::Scene),
             ("a.MP4", Kind::Video),
             ("a.gif", Kind::Video),
+            ("a.png", Kind::Image),
             ("a.html", Kind::Web),
             ("a.model3.json", Kind::Live2d),
             ("a.exe", Kind::Application),
@@ -812,27 +804,55 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_with_a_program_in_it_is_one() {
-        // The player goes by the files in the folder if it can't read the
-        // project.json, and it reads it more strictly than we do.
+    fn a_program_beside_a_wallpaper_does_no_harm() {
         let d = Disk::new();
-        for project in [
-            r#"{"type": "video", "type": "video", "file": "preview.mp4"}"#,
-            r#"{"type": "video", "file": "preview.mp4"}"#,
-            "{oops",
-        ] {
-            let path = d.item("Steam", "1", project, &["preview.mp4", "Evil.Exe"]);
-            let item = look_at(&path, None);
-            assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
-        }
-        let project = r#"{"type": "preset", "dependency": "1"}"#;
-        let item = look_at(&d.item("Steam", "2", project, &[]), None);
-        assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
+        let path = d.item("Steam", "1", VIDEO, &["rain.mp4", "setup.exe"]);
+        let item = look_at(&path, None);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Video, "none"));
+        assert_eq!(item.play, Some(path.join("rain.mp4")));
+    }
 
-        d.item("Steam", "3", VIDEO, &["rain.mp4"]);
-        let project = r#"{"type": "preset", "dependency": "3"}"#;
-        let item = look_at(&d.item("Steam", "4", project, &["a.exe"]), None);
-        assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
+    #[test]
+    fn the_player_gets_a_file_or_the_folder() {
+        let d = Disk::new();
+        let engine = d.engine("Steam");
+        let item = |id: &str, project: &str, files: &[&str]| {
+            let path = d.item("Steam", id, project, files);
+            let item = look_at(&path, Some(&engine));
+            assert_eq!((item.trouble, &item.path), (None, &path), "{project}");
+            (path, item.play.unwrap())
+        };
+        // A video's folder may also have a stream.json, which the player would
+        // take instead.
+        let project = r#"{"type": "video", "file": "sub/a.mp4"}"#;
+        let (video, play) = item("1", project, &["sub/a.mp4", "stream.json"]);
+        assert_eq!(play, video.join("sub").join("a.mp4"));
+        let (path, play) = item("2", r#"{"file": "a.png"}"#, &["a.png"]);
+        assert_eq!(play, path.join("a.png"));
+        let (scene, play) = item("3", SCENE, &["scene.pkg"]);
+        assert_eq!(play, scene);
+        let project = r#"{"type": "web", "file": "a.html"}"#;
+        let (web, play) = item("4", project, &["a.html"]);
+        assert_eq!(play, web);
+        let project = r#"{"type": "live2d", "file": "a.model3.json"}"#;
+        let (path, play) = item("5", project, &["a.model3.json"]);
+        assert_eq!(play, path);
+
+        // A preset gives what its base would.
+        let (_, play) = item("6", r#"{"dependency": "3"}"#, &["scene.pkg"]);
+        assert_eq!(play, scene);
+        let (_, play) = item("7", r#"{"dependency": "4"}"#, &["a.html"]);
+        assert_eq!(play, web);
+        let (_, play) = item("8", r#"{"dependency": "1"}"#, &["sub/a.mp4"]);
+        assert_eq!(play, video.join("sub").join("a.mp4"));
+    }
+
+    #[test]
+    fn a_video_can_not_be_a_list_of_streams() {
+        let d = Disk::new();
+        let project = r#"{"type": "video", "file": "Stream.json"}"#;
+        let item = look_at(&d.item("Steam", "1", project, &["Stream.json"]), None);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Video, UNSUPPORTED));
     }
 
     #[test]
@@ -948,6 +968,7 @@ mod tests {
                 preview: None,
                 workshop: true,
                 trouble: Some(GONE.into()),
+                play: None,
             }
         );
         let own = [d.at("Night.mp4"), PathBuf::new()];
@@ -1029,6 +1050,7 @@ mod tests {
             let item = &found.items[0];
             assert_eq!((item.kind, trouble(item)), (kind, text), "{name}");
             assert_eq!(item.path, path);
+            assert_eq!(item.play, (text == "none").then(|| path.clone()), "{name}");
             assert_eq!(item.title, "My file.v2", "{name}");
             assert!(!item.workshop);
             let picture = kind == Kind::Image || name.ends_with("gif");
