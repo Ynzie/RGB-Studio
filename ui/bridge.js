@@ -74,6 +74,8 @@
 
   const titleBar = line(ask), keepPage = line(ask), brightness = line(tell), orientation = line(tell);
   const overlaySettings = line(tell), overlaySwitch = line(tell);
+  // Looking at a picked wallpaper can take a while. The volume doesn't wait.
+  const wallpaper = line(tell), wallpaperSettings = line(tell);
 
   // ---- Events ----
   const listening = [];
@@ -161,6 +163,18 @@
       overlayRun: (on) => overlaySwitch('lcd_overlay_run', { on: !!on }),
       onOverlay: on('lcd-overlay'),
       onRestore: on('lcd-restore'),
+    },
+
+    wallpapers: {
+      get: () => tell('wallpapers_get'),
+      scan: () => tell('wallpapers_scan'),
+      set: (partial) => wallpaperSettings('wallpapers_set', { partial }, names(partial).join()),
+      // No monitor: all of them. No path: nothing is shown there any more.
+      pick: (monitorId, path) => wallpaper('wallpapers_pick', { monitorId, path }),
+      add: () => tell('wallpapers_add'),
+      remove: (path) => wallpaper('wallpapers_remove', { path }),
+      onStatus: on('wallpapers-status'),
+      onMonitors: on('wallpapers-monitors'),
     },
   };
 })();

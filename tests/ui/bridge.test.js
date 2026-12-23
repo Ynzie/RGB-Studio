@@ -89,6 +89,12 @@ const WITH_OK = [
   ['lcd.overlayGet', [], 'lcd_overlay_get', {}],
   ['lcd.overlaySet', [{ layout: { elements: [] }, intervalMs: 2000 }], 'lcd_overlay_set', { layout: { elements: [] }, showMedia: null, intervalMs: 2000 }],
   ['lcd.overlayRun', [true], 'lcd_overlay_run', { on: true }],
+  ['wallpapers.get', [], 'wallpapers_get', {}],
+  ['wallpapers.scan', [], 'wallpapers_scan', {}],
+  ['wallpapers.set', [{ volume: 20 }], 'wallpapers_set', { partial: { volume: 20 } }],
+  ['wallpapers.pick', ['m1', 'D:\\a.mp4'], 'wallpapers_pick', { monitorId: 'm1', path: 'D:\\a.mp4' }],
+  ['wallpapers.add', [], 'wallpapers_add', {}],
+  ['wallpapers.remove', ['D:\\a.mp4'], 'wallpapers_remove', { path: 'D:\\a.mp4' }],
 ];
 const WITHOUT_OK = [
   ['listEffects', [], 'effects_list', {}],
@@ -120,6 +126,8 @@ const EVENTS = [
   ['update.onStatus', 'update-status'],
   ['lcd.onOverlay', 'lcd-overlay'],
   ['lcd.onRestore', 'lcd-restore'],
+  ['wallpapers.onStatus', 'wallpapers-status'],
+  ['wallpapers.onMonitors', 'wallpapers-monitors'],
 ];
 
 test('every function calls its command with named arguments and passes the reply on', async () => {
@@ -369,4 +377,21 @@ test('the overlay settings, its switch, brightness and orientation each keep the
   assert.deepEqual(of('app_titlebar').map((a) => a.bg), ['#000001', '#000020']);
   assert.deepEqual(of('lcd_overlay_set').map((a) => a.layout?.elements[0].x ?? a.intervalMs), [1, 20, 5000]);
   assert.deepEqual(of('lcd_overlay_run').map((a) => a.on), [true, false]);
+});
+
+test('the last picked wallpaper wins, and sliders do not wait for it', async () => {
+  const { answer, next, open } = slow();
+  const { rgb, calls } = load(answer);
+  rgb.wallpapers.pick(null, 'a.mp4');
+  rgb.wallpapers.pick('m1', 'b.mp4');
+  rgb.wallpapers.remove('a.mp4');
+  for (let v = 1; v <= 20; v++) rgb.wallpapers.set({ volume: v });
+  rgb.wallpapers.set({ muted: false });
+  assert.deepEqual(calls.map(([cmd]) => cmd), ['wallpapers_pick', 'wallpapers_set']);
+  while (open.length) await next();
+  const of = (cmd) => calls.filter(([c]) => c === cmd).map(([, a]) => a);
+  assert.deepEqual(of('wallpapers_pick'), [{ monitorId: null, path: 'a.mp4' }, { monitorId: 'm1', path: 'b.mp4' }]);
+  assert.deepEqual(of('wallpapers_set').map((a) => a.partial), [{ volume: 1 }, { volume: 20 }, { muted: false }]);
+  const last = calls.map(([cmd]) => cmd).filter((cmd) => cmd !== 'wallpapers_set').pop();
+  assert.equal(last, 'wallpapers_remove');
 });

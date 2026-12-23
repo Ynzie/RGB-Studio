@@ -6,6 +6,7 @@
 use crate::studio::{ready, Studio, MOUSE_LIMIT};
 use crate::window;
 use rgb_core::effects;
+use rgb_studio_lib::wallpapers::FILE_KINDS;
 use rgb_studio_lib::{actions, net, paths};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -80,6 +81,12 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             update_check,
             update_install,
             update_status,
+            wallpapers_add,
+            wallpapers_get,
+            wallpapers_pick,
+            wallpapers_remove,
+            wallpapers_scan,
+            wallpapers_set,
             window_hide,
             window_keep_page,
             window_minimize,
@@ -437,12 +444,69 @@ async fn periph_pick_app(app: AppHandle) -> Value {
 }
 
 /// None if the user picks nothing.
-async fn pick(app: &AppHandle, mut dialog: rfd::FileDialog) -> Option<PathBuf> {
+async fn pick(app: &AppHandle, dialog: rfd::FileDialog) -> Option<PathBuf> {
+    ask_user(app, dialog, |dialog| dialog.pick_file()).await
+}
+
+async fn ask_user<T: Send + 'static>(
+    app: &AppHandle,
+    mut dialog: rfd::FileDialog,
+    ask: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
+) -> Option<T> {
     if let Some(window) = app.get_webview_window(window::LABEL) {
         dialog = dialog.set_parent(&window);
     }
-    let picked = spawn_blocking(move || dialog.pick_file()).await;
-    picked.ok().flatten()
+    spawn_blocking(move || ask(dialog)).await.ok().flatten()
+}
+
+// ---------- wallpapers ----------
+
+#[command]
+async fn wallpapers_get(app: AppHandle) -> Value {
+    ready(&app).await.wallpapers.get().await
+}
+
+#[command]
+async fn wallpapers_scan(app: AppHandle) -> Value {
+    ready(&app).await.wallpapers.scan().await
+}
+
+#[command]
+async fn wallpapers_set(app: AppHandle, partial: Value) -> Value {
+    ready(&app).await.wallpapers.set(&partial).await
+}
+
+/// No monitor: all of them. No path: nothing is shown there any more.
+#[command]
+async fn wallpapers_pick(
+    app: AppHandle,
+    monitor_id: Option<String>,
+    path: Option<String>,
+) -> Value {
+    ready(&app).await.wallpapers.pick(monitor_id, path).await
+}
+
+#[command]
+async fn wallpapers_add(app: AppHandle) -> Value {
+    let studio = ready(&app).await;
+    let all: Vec<&str> = FILE_KINDS
+        .iter()
+        .flat_map(|(_, all)| *all)
+        .copied()
+        .collect();
+    let dialog = rfd::FileDialog::new()
+        .set_title("Choose wallpapers")
+        .add_filter("Wallpapers", &all);
+    let dialog = FILE_KINDS
+        .iter()
+        .fold(dialog, |dialog, (kind, all)| dialog.add_filter(*kind, all));
+    let files = ask_user(&app, dialog, |dialog| dialog.pick_files()).await;
+    studio.wallpapers.add(files.unwrap_or_default()).await
+}
+
+#[command]
+async fn wallpapers_remove(app: AppHandle, path: String) -> Value {
+    ready(&app).await.wallpapers.remove(path).await
 }
 
 // ---------- the cooler's screen ----------

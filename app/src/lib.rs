@@ -14,6 +14,7 @@ pub mod hw;
 pub mod installer;
 pub mod job;
 pub mod launcher;
+pub mod monitors;
 pub mod net;
 pub mod paths;
 #[cfg(windows)]
@@ -21,6 +22,7 @@ pub mod power;
 pub mod python;
 pub mod sensors;
 pub mod unload;
+pub mod wallpapers;
 
 #[cfg(test)]
 mod testdir;

@@ -20,6 +20,7 @@ use rgb_studio_lib::net::GitHub;
 use rgb_studio_lib::paths::{self, Paths};
 use rgb_studio_lib::python::{self, Python, CANDIDATES};
 use rgb_studio_lib::sensors::{self, Sensors};
+use rgb_studio_lib::wallpapers::{without_wallpapers, ThisPc, Wallpapers};
 use rgb_studio_lib::{actions, installer, launcher, power};
 use serde_json::{json, Map, Value};
 use std::future::Future;
@@ -58,6 +59,7 @@ pub struct Studio {
     pub mouse: Driver,
     pub updater: Arc<Updater>,
     pub sensors: Sensors,
+    pub wallpapers: Wallpapers,
     hardware: Arc<Mutex<Hardware>>,
     backend: Arc<OpenRgb>,
     hotkeys: Hotkeys,
@@ -211,6 +213,16 @@ pub async fn start(
     #[cfg(feature = "smoke-test")]
     crate::smoke::play_wallpapers(&shared, &paths, &job);
 
+    let wallpapers = {
+        let app = app.clone();
+        let this_pc = ThisPc {
+            shared: shared.clone(),
+            paths: paths.clone(),
+            job: job.clone(),
+            let_page_show: Box::new(move |file| let_page_show(&app, file)),
+        };
+        Wallpapers::on(shared.clone(), Arc::new(this_pc))
+    };
     let log = {
         let shared = shared.clone();
         Arc::new(move |line: String| shared.store.log(&line))
@@ -228,6 +240,7 @@ pub async fn start(
         special,
         lcd,
         sensors,
+        wallpapers,
         hardware,
         backend,
         tray,
@@ -306,6 +319,10 @@ async fn updater(app: &AppHandle, shared: &Arc<Shared>) -> Result<Updater, Strin
     blocking(move || Updater::new(config, github)).await
 }
 
+fn let_page_show(app: &AppHandle, file: &Path) {
+    let _ = app.asset_protocol_scope().allow_file(file);
+}
+
 /// The log is a file, so not on this thread.
 fn log_soon(shared: &Arc<Shared>, line: String) {
     let shared = shared.clone();
@@ -326,6 +343,7 @@ impl Studio {
             self.lcd.start();
         }
         self.keep(|studio| async move { studio.run_sensors().await });
+        self.keep(|studio| async move { studio.wallpapers.begin().await });
         self.keep(|studio| async move { studio.sync_task().await });
         self.keep(|studio| async move { studio.register_hotkeys().await });
         self.keep(|studio| async move { studio.watch_hardware(late).await });
@@ -343,9 +361,15 @@ impl Studio {
             }
         });
         // GPUs go back to their own lighting after sleep or unlock, and a mouse
-        // forgets its live DPI.
+        // forgets its live DPI. Monitors can be others after sleep.
         let studio = self.clone();
         power::watch(move |event| {
+            if event != power::Event::Unlocked {
+                studio.keep(|studio| async move { studio.wallpapers.monitors_changed().await });
+            }
+            if event == power::Event::MonitorsChanged {
+                return;
+            }
             studio.keep(|studio| async move { studio.engine.after_resume().await });
             if event == power::Event::Resumed {
                 studio.keep(|studio| async move {
@@ -465,6 +489,7 @@ impl Studio {
     /// Saves, and does what the change asks for. Works with files: not on an
     /// async worker.
     pub fn set_settings(self: &Arc<Self>, partial: &Value) -> Value {
+        let partial = &without_wallpapers(partial); // they have their own commands
         let before = self.engine.settings();
         let reply = self.engine.set_settings(partial);
         let changed = |key: &str| partial.get(key).is_some_and(|now| *now != before[key]);
@@ -543,7 +568,7 @@ impl Studio {
 
     /// The page may load this one file from the disk.
     pub fn let_page_show(&self, file: &Path) {
-        let _ = self.app.asset_protocol_scope().allow_file(file);
+        let_page_show(&self.app, file);
     }
 
     // ---------- updates ----------
@@ -574,6 +599,9 @@ impl Studio {
         for timer in lock(&self.timers).drain(..) {
             timer.abort();
         }
+        // Alongside the rest, as this can take a while. No player starts any more.
+        let wallpapers = self.wallpapers.clone();
+        let wallpapers = spawn(async move { wallpapers.stop().await });
         // Each in its own task: if one fails, the next ones still get their turn.
         let studio = self.clone();
         let _ = spawn(async move { studio.engine.shutdown().await }).await;
@@ -582,6 +610,7 @@ impl Studio {
         let studio = self.clone();
         let _ =
             spawn(async move { studio.mouse.shutdown(vec![json!({"cmd": "quit"})]).await }).await;
+        let _ = wallpapers.await;
         let _ = spawn(async move { self.backend.stop().await }).await;
     }
 }

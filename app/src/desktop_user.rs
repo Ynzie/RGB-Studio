@@ -39,7 +39,7 @@ fn quote(arg: &OsStr) -> OsString {
 }
 
 #[cfg(windows)]
-pub use process::{start, StartError, Started};
+pub use process::{local_app_data, start, StartError, Started};
 
 #[cfg(windows)]
 mod process {
@@ -48,8 +48,9 @@ mod process {
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::thread;
     use tokio::sync::watch;
@@ -193,6 +194,20 @@ mod process {
             return Err(failed("letting it run")(Error::from_thread()));
         }
         Ok(started)
+    }
+
+    /// Where the programs of the user whose desktop this is keep their files.
+    /// It can be another user than ours.
+    pub fn local_app_data() -> std::result::Result<PathBuf, StartError> {
+        let (token, _) = desktop_token()?;
+        let users = users_variables(&token).map_err(failed("the user's environment"))?;
+        let is_it = |variable: &&Variable| {
+            String::from_utf16_lossy(name(variable)).eq_ignore_ascii_case("LOCALAPPDATA")
+        };
+        let found = users.iter().find(is_it);
+        let found = found.map(|v| PathBuf::from(OsString::from_wide(&v[name(v).len() + 1..])));
+        let found = found.filter(|folder| folder.is_absolute());
+        found.ok_or_else(|| StartError::Failed("the user's own folder is unknown".into()))
     }
 
     /// Blocks until it has ended.
@@ -672,6 +687,12 @@ mod windows_tests {
         }
         assert_eq!(with.len(), without.len() + 1);
         assert!(with.iter().any(|line| line.starts_with("USERPROFILE=")));
+    }
+
+    #[test]
+    fn the_folder_of_the_desktops_user_is_known() {
+        // The same user as ours, where this runs.
+        assert_eq!(local_app_data().unwrap(), paths::local());
     }
 
     #[tokio::test]

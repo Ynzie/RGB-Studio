@@ -65,6 +65,22 @@ pub struct Library {
     pub items: Vec<Wallpaper>,
 }
 
+impl Library {
+    /// The item with this path, or its copy that was kept. Goes by the paths
+    /// only: whoever asks may name any place.
+    pub fn find(&self, path: &Path) -> Option<&Wallpaper> {
+        let mut items = self.items.iter();
+        let exact = items.clone().find(|item| item.path == path);
+        exact.or_else(|| items.find(|item| same_item(&item.path, path)))
+    }
+}
+
+/// Whether both paths stand for one wallpaper: equal, or the same Workshop item
+/// in two Steam libraries. Doesn't look at the disk.
+pub fn same_item(a: &Path, b: &Path) -> bool {
+    a == b || (in_workshop(a) && in_workshop(b) && a.file_name() == b.file_name())
+}
+
 /// `steam`: where Steam may be, the likeliest first. `own`: added by the user.
 pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
     let libraries = libraries(steam);
@@ -997,6 +1013,28 @@ mod tests {
         let found = scan(&[d.at("One"), d.at("Two")], &own);
         assert_eq!(found.items.last().unwrap().path, own[0]);
         assert_eq!(found.items.last().unwrap().trouble, None);
+    }
+
+    #[test]
+    fn an_item_is_found_by_the_path_of_any_copy() {
+        let d = Disk::new();
+        d.list("Steam/steamapps/libraryfolders.vdf", &["Two"]);
+        let good = d.item("Two", "7", VIDEO, &["rain.mp4"]);
+        let left = d.item("Steam", "7", VIDEO, &[]);
+        let own = d.put("mine/7", "x");
+        let library = scan(&[d.at("Steam")], std::slice::from_ref(&own));
+        let find = |path: &Path| library.find(path).map(|item| item.path.clone());
+        assert_eq!(find(&good), Some(good.clone()));
+        assert_eq!(find(&left), Some(good.clone()));
+        let gone = Path::new("/x/steamapps/workshop/content/431960/7");
+        assert_eq!(find(gone), Some(good.clone()));
+        assert_eq!(find(&own), Some(own.clone()));
+        // A file of an item, its folder's neighbors, and what isn't there at all.
+        let project = good.join("project.json");
+        for other in [&project, &d.at("Two"), &d.at("mine"), &d.at("other/7")] {
+            assert_eq!(find(other), None, "{other:?}");
+        }
+        assert!(same_item(&good, &left) && !same_item(&own, &left));
     }
 
     #[test]

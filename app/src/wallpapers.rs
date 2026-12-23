@@ -1,0 +1,1327 @@
+//! Puts the wallpapers together for the page and the rest of the app: what
+//! there is, what is picked, and the players that show it.
+
+use rgb_core::settings::Shared;
+use rgb_core::wallpapers::choice::Choice;
+use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
+use rgb_core::wallpapers::players::{Host, Monitor, Players};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{sleep, timeout};
+
+/// The files a user can add, as a file dialog wants them.
+pub const FILE_KINDS: [(&str, &[&str]); 4] = [
+    ("Videos", &["mp4", "mkv", "webm", "mov", "avi", "gif"]),
+    ("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+    ("Web pages", &["html", "htm"]),
+    ("Live2D models", &["model3.json"]),
+];
+
+/// A dragged slider changes a setting dozens of times, and each change may
+/// restart the players.
+const SETTINGS_QUIET: Duration = Duration::from_millis(400);
+/// Windows tells several times about one changed monitor.
+const MONITORS_QUIET: Duration = Duration::from_secs(2);
+/// What still runs then ends with our process.
+const STOP_WITHIN: Duration = Duration::from_secs(5);
+/// No more than this of a player's log is read, from its end.
+const LOG_END: u64 = 64 << 10;
+const MAX_REASON: usize = 300;
+
+const UNKNOWN: &str = "This wallpaper isn't in the list any more. Try Rescan.";
+const NOT_OWN: &str = "This one isn't among the files you added.";
+const NOT_THERE: &str = "This monitor isn't connected any more.";
+const NO_MONITOR: &str = "No monitor is connected.";
+
+/// What all this needs of Windows and of the rest of the app. These calls may
+/// take a moment.
+pub trait Pc: Host {
+    /// Where Steam may be, the likeliest first.
+    fn steam(&self) -> Vec<PathBuf>;
+    /// Whether the player's program is there.
+    fn installed(&self) -> bool;
+    /// Whether Wallpaper Engine itself runs.
+    fn engine_running(&self) -> bool;
+    /// The page may load this one file.
+    fn let_page_show(&self, file: &Path);
+}
+
+/// A handle; clones share the same.
+#[derive(Clone)]
+pub struct Wallpapers(Arc<Inner>);
+
+struct Inner {
+    shared: Arc<Shared>,
+    pc: Arc<dyn Pc>,
+    players: Players,
+    library: Mutex<Option<Kept>>,
+    /// Held while the library is read.
+    scanning: AsyncMutex<()>,
+    /// As the page knows them. Held while they are listed, so that a page never
+    /// gets an old list after a new one.
+    monitors: Mutex<Vec<Monitor>>,
+    settings_quiet: Quiet,
+    monitors_quiet: Quiet,
+}
+
+struct Kept {
+    library: Arc<Library>,
+    /// When reading it began.
+    since: Instant,
+}
+
+/// Tells the last of many calls from the others.
+#[derive(Default)]
+struct Quiet(AtomicU64);
+
+impl Quiet {
+    /// Waits, and tells whether there was no other call meanwhile.
+    async fn lasts(&self, time: Duration) -> bool {
+        let turn = self.0.fetch_add(1, Relaxed) + 1;
+        sleep(time).await;
+        self.0.load(Relaxed) == turn
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|e| e.to_string())
+}
+
+/// The page's way to say how it went.
+fn answered(done: Result<(), String>) -> Value {
+    match done {
+        Ok(()) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+impl Wallpapers {
+    pub fn on(shared: Arc<Shared>, pc: Arc<dyn Pc>) -> Wallpapers {
+        Wallpapers(Arc::new(Inner {
+            players: Players::new(shared.clone(), pc.clone()),
+            shared,
+            pc,
+            library: Mutex::default(),
+            scanning: AsyncMutex::default(),
+            monitors: Mutex::default(),
+            settings_quiet: Quiet::default(),
+            monitors_quiet: Quiet::default(),
+        }))
+    }
+
+    /// Once, when the app starts: shows what was shown the last time.
+    pub async fn begin(&self) {
+        let all = self.clone();
+        let _ = blocking(move || all.list_monitors()).await;
+        self.0.players.begin().await;
+    }
+
+    /// Ends all players for good. None starts after this was called.
+    pub async fn stop(&self) {
+        if timeout(STOP_WITHIN, self.0.players.stop()).await.is_err() {
+            let shared = self.0.shared.clone();
+            let _ = blocking(move || shared.store.log("a wallpaper player didn't end")).await;
+        }
+    }
+
+    // ---------- what the page asks ----------
+
+    /// Everything about them, with the library as it was last read.
+    pub async fn get(&self) -> Value {
+        self.overview(false).await
+    }
+
+    /// The same, but reads the library anew.
+    pub async fn scan(&self) -> Value {
+        self.overview(true).await
+    }
+
+    async fn overview(&self, anew: bool) -> Value {
+        let all = self.clone();
+        let seen = match self.library(anew).await {
+            Ok(library) => blocking(move || all.describe(&library)).await,
+            Err(e) => Err(e),
+        };
+        seen.unwrap_or_else(|e| answered(Err(e)))
+    }
+
+    fn describe(&self, library: &Library) -> Value {
+        let Inner { pc, players, .. } = &*self.0;
+        json!({
+            "ok": true,
+            "engine": library.engine.is_some(),
+            "engineRunning": pc.engine_running(),
+            "installed": pc.installed(),
+            "items": library.items.iter().map(for_page).collect::<Vec<_>>(),
+            "monitors": monitors_for_page(&self.list_monitors().0),
+            "choice": Choice::saved(&self.0.shared).to_json(),
+            "status": players.status(),
+        })
+    }
+
+    /// Changes how they are played. The players follow a moment later, once
+    /// there are no more changes.
+    pub async fn set(&self, partial: &Value) -> Value {
+        let (shared, partial) = (self.0.shared.clone(), partial.clone());
+        let changed = blocking(move || change_settings(&shared, &partial)).await;
+        let changed = changed.and_then(|changed| changed);
+        if changed.is_ok() {
+            let all = self.clone();
+            tokio::spawn(async move {
+                if all.0.settings_quiet.lasts(SETTINGS_QUIET).await {
+                    all.0.players.apply().await;
+                }
+            });
+        }
+        answered(changed)
+    }
+
+    /// Shows a wallpaper of the library on a monitor, by its lasting id, or on
+    /// all there are. Without a path nothing is shown there any more.
+    pub async fn pick(&self, monitor: Option<String>, path: Option<String>) -> Value {
+        let picked = match path {
+            Some(path) => self.show(monitor, path.into()).await,
+            None => self.clear(monitor).await,
+        };
+        answered(picked)
+    }
+
+    async fn show(&self, monitor: Option<String>, path: PathBuf) -> Result<(), String> {
+        let library = self.library(false).await?;
+        let all = self.clone();
+        let picked = blocking(move || {
+            let monitors = all.monitors_there(monitor)?;
+            if monitors.is_empty() {
+                return Err(NO_MONITOR.into());
+            }
+            // From here on with the library's own path. Whatever the page named
+            // is never looked at.
+            let item = library.find(&path).ok_or(UNKNOWN)?;
+            let item = look_at(&item.path, all.0.pc.engine().as_deref());
+            if let Some(trouble) = item.trouble {
+                return Err(trouble);
+            }
+            Choice::change(&all.0.shared, |choice| {
+                let picks = monitors.iter().map(|id| (id.clone(), item.path.clone()));
+                choice.monitors.extend(picks);
+            })?;
+            Ok(monitors)
+        });
+        for monitor in picked.await?? {
+            self.0.players.retry(&monitor).await;
+        }
+        Ok(())
+    }
+
+    async fn clear(&self, monitor: Option<String>) -> Result<(), String> {
+        let all = self.clone();
+        let cleared = blocking(move || {
+            let everywhere = monitor.is_none();
+            let monitors = all.monitors_there(monitor)?;
+            Choice::change(&all.0.shared, |choice| {
+                choice
+                    .monitors
+                    .retain(|id, _| !everywhere && !monitors.contains(id));
+            })
+        });
+        cleared.await??;
+        self.0.players.apply().await;
+        Ok(())
+    }
+
+    /// The ids of the monitors that are meant. An error if it isn't there.
+    fn monitors_there(&self, monitor: Option<String>) -> Result<Vec<String>, String> {
+        let there = self.0.pc.monitors().into_iter().map(|m| m.id);
+        match monitor {
+            None => Ok(there.collect()),
+            Some(id) if there.into_iter().any(|m| m == id) => Ok(vec![id]),
+            Some(_) => Err(NOT_THERE.into()),
+        }
+    }
+
+    /// Adds files that the user has chosen in a dialog. All or none.
+    pub async fn add(&self, files: Vec<PathBuf>) -> Value {
+        if files.is_empty() {
+            return answered(Ok(()));
+        }
+        let shared = self.0.shared.clone();
+        let added = blocking(move || {
+            for file in &files {
+                let item = look_at(file, None);
+                if let Some(trouble) = item.trouble {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    return Err(format!("{name}: {trouble}"));
+                }
+            }
+            Choice::change(&shared, |choice| {
+                for file in files {
+                    if !choice.own.iter().any(|own| same_item(own, &file)) {
+                        choice.own.push(file);
+                    }
+                }
+            })
+        });
+        let added = added.await.and_then(|added| added);
+        self.read_again_after(added).await
+    }
+
+    /// Takes one of the user's own files out of the list, and off the monitors.
+    /// The file itself stays.
+    pub async fn remove(&self, path: String) -> Value {
+        let (shared, path) = (self.0.shared.clone(), PathBuf::from(path));
+        let removed = blocking(move || {
+            let own = Choice::saved(&shared).own;
+            if !own.iter().any(|own| same_item(own, &path)) {
+                return Err(NOT_OWN.into());
+            }
+            Choice::change(&shared, |choice| {
+                choice.own.retain(|own| !same_item(own, &path));
+                choice
+                    .monitors
+                    .retain(|_, picked| !same_item(picked, &path));
+            })
+        });
+        let removed = removed.await.and_then(|removed| removed);
+        if removed.is_ok() {
+            self.0.players.apply().await;
+        }
+        self.read_again_after(removed).await
+    }
+
+    async fn read_again_after(&self, change: Result<(), String>) -> Value {
+        answered(match change {
+            Ok(()) => self.library(true).await.map(drop),
+            Err(e) => Err(e),
+        })
+    }
+
+    // ---------- the library ----------
+
+    /// The kept one if there is one, unless it is to be read `anew`. Those who
+    /// ask at the same time share one that was begun after they asked.
+    async fn library(&self, anew: bool) -> Result<Arc<Library>, String> {
+        let asked = Instant::now();
+        let kept = || {
+            let kept = lock(&self.0.library);
+            let kept = kept.as_ref().filter(|kept| !anew || kept.since >= asked);
+            kept.map(|kept| kept.library.clone())
+        };
+        if let Some(library) = kept() {
+            return Ok(library);
+        }
+        let _one_at_a_time = self.0.scanning.lock().await;
+        if let Some(library) = kept() {
+            return Ok(library);
+        }
+        let all = self.clone();
+        blocking(move || {
+            let since = Instant::now();
+            let Inner { shared, pc, .. } = &*all.0;
+            let library = library::scan(&pc.steam(), &Choice::saved(shared).own);
+            for item in &library.items {
+                if let Some(preview) = &item.preview {
+                    pc.let_page_show(preview);
+                }
+            }
+            let library = Arc::new(library);
+            *lock(&all.0.library) = Some(Kept {
+                library: library.clone(),
+                since,
+            });
+            library
+        })
+        .await
+    }
+
+    // ---------- the monitors ----------
+
+    /// Call it when Windows tells that something about the monitors has changed,
+    /// and after waking up. Returns once the players know.
+    pub async fn monitors_changed(&self) {
+        if !self.0.monitors_quiet.lasts(MONITORS_QUIET).await {
+            return; // a later call does it
+        }
+        let all = self.clone();
+        let _ = blocking(move || {
+            let (monitors, changed) = all.list_monitors();
+            if changed {
+                let monitors = monitors_for_page(&monitors);
+                all.0.shared.emit("wallpapers-monitors", monitors);
+            }
+        })
+        .await;
+        self.0.players.apply().await;
+    }
+
+    /// Also whether they are others than the page knows.
+    fn list_monitors(&self) -> (Vec<Monitor>, bool) {
+        let mut known = lock(&self.0.monitors);
+        let now = self.0.pc.monitors();
+        let changed = monitors_for_page(&now) != monitors_for_page(&known);
+        known.clone_from(&now);
+        (now, changed)
+    }
+}
+
+fn monitors_for_page(monitors: &[Monitor]) -> Value {
+    let one = |m: &Monitor| json!({"id": m.id, "name": m.name, "primary": m.primary});
+    monitors.iter().map(one).collect()
+}
+
+fn for_page(item: &Wallpaper) -> Value {
+    let kind = match item.kind {
+        Kind::Scene => "scene",
+        Kind::Video => "video",
+        Kind::Web => "web",
+        Kind::Live2d => "live2d",
+        Kind::Image => "image",
+        Kind::Application => "application",
+        Kind::Unknown => "unknown",
+    };
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    json!({
+        "path": text(&item.path),
+        "title": item.title,
+        "kind": kind,
+        "preview": item.preview.as_deref().map(text),
+        "workshop": item.workshop,
+        "trouble": item.trouble,
+    })
+}
+
+/// All of it, or nothing if one value is no good.
+fn change_settings(shared: &Shared, partial: &Value) -> Result<(), String> {
+    let partial = partial.as_object().ok_or("These aren't settings.")?;
+    let mut trial = Choice::saved(shared);
+    for (key, value) in partial {
+        if !change_setting(&mut trial, key, value) {
+            return Err(format!("{key} can't be {value}."));
+        }
+    }
+    Choice::change(shared, |choice| {
+        for (key, value) in partial {
+            change_setting(choice, key, value);
+        }
+    })
+}
+
+/// False if there is no such setting, or if it can't have this value.
+fn change_setting(choice: &mut Choice, key: &str, value: &Value) -> bool {
+    fn put<T>(to: &mut T, value: Option<T>) -> bool {
+        value.map(|value| *to = value).is_some()
+    }
+    let number = value.as_u64().and_then(|n| u8::try_from(n).ok());
+    match key {
+        "fps" => {
+            let fps = number.filter(|fps| matches!(fps, 15 | 30 | 60));
+            put(&mut choice.fps, fps.map(u32::from))
+        }
+        "volume" => put(&mut choice.volume, number.filter(|&volume| volume <= 100)),
+        "muted" => put(&mut choice.muted, value.as_bool()),
+        "pause" => put(&mut choice.pause, value.as_bool()),
+        "atStartup" => put(&mut choice.at_startup, value.as_bool()),
+        _ => false,
+    }
+}
+
+/// What the page may set with the app's other settings: not the wallpapers. It
+/// could name any file there.
+pub fn without_wallpapers(partial: &Value) -> Value {
+    let mut partial = partial.clone();
+    if let Some(partial) = partial.as_object_mut() {
+        partial.shift_remove("wallpapers");
+    }
+    partial
+}
+
+/// A name for the files of a monitor, made of its lasting id, which is long and
+/// has characters that no file name can have. The same for all time: FNV-1a.
+fn short_name(id: &str) -> String {
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// The last line with "error" in it, in upper or lower case, near the end of a
+/// player's log.
+fn last_error(log: &Path) -> Option<String> {
+    let mut file = File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(LOG_END);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    file.take(LOG_END).read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end);
+    let mut lines = end.rsplit(['\n', '\r']);
+    let line = lines.find(|line| line.to_ascii_lowercase().contains("error"))?;
+    let line = line.replace('\t', " ").replace(char::is_control, "");
+    Some(line.trim().chars().take(MAX_REASON).collect())
+}
+
+#[cfg(windows)]
+pub use this_pc::ThisPc;
+
+#[cfg(windows)]
+mod this_pc {
+    use super::*;
+    use crate::desktop_user::{self, StartError, Started};
+    use crate::job::Job;
+    use crate::monitors;
+    use crate::paths::Paths;
+    use async_trait::async_trait;
+    use rgb_core::wallpapers::players::{HostError, Player};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+    };
+
+    const PLAYER: &str = "bin/frame-rust/frame-tools.exe";
+    /// It takes far less. A player that comes later is ended at once.
+    const START_WITHIN: Duration = Duration::from_secs(30);
+
+    const MISSING: &str = "The wallpaper player is missing.";
+    const TOO_SLOW: &str = "Windows took too long to start the wallpaper player.";
+    const LOWERED: &str = "Windows runs the desktop as administrator here, so the wallpaper \
+                           can't be put behind the icons.";
+
+    pub struct ThisPc {
+        pub shared: Arc<Shared>,
+        pub paths: Paths,
+        pub job: Job,
+        pub let_page_show: Box<dyn Fn(&Path) + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl Host for ThisPc {
+        fn monitors(&self) -> Vec<Monitor> {
+            monitors::list()
+        }
+
+        fn engine(&self) -> Option<PathBuf> {
+            library::engine(&self.steam())
+        }
+
+        async fn start(
+            &self,
+            monitor: &str,
+            args: Vec<OsString>,
+        ) -> Result<Box<dyn Player>, HostError> {
+            let (shared, paths, job) = (self.shared.clone(), self.paths.clone(), self.job.clone());
+            let name = short_name(monitor);
+            let start = blocking(move || start(&name, &args, &shared, &paths, &job));
+            match timeout(START_WITHIN, start).await {
+                Ok(started) => Ok(Box::new(started.map_err(HostError::Failed)??)),
+                Err(_) => Err(HostError::Failed(TOO_SLOW.into())),
+            }
+        }
+    }
+
+    impl Pc for ThisPc {
+        fn steam(&self) -> Vec<PathBuf> {
+            let all = [
+                (
+                    HKEY_CURRENT_USER,
+                    w!(r"Software\Valve\Steam"),
+                    w!("SteamPath"),
+                ),
+                (
+                    HKEY_LOCAL_MACHINE,
+                    w!(r"SOFTWARE\WOW6432Node\Valve\Steam"),
+                    w!("InstallPath"),
+                ),
+            ];
+            let all = all.into_iter();
+            let all = all.filter_map(|(root, key, value)| registry_path(root, key, value));
+            all.filter(|path| path.is_absolute()).collect()
+        }
+
+        fn installed(&self) -> bool {
+            self.paths.bundled(PLAYER).is_some()
+        }
+
+        fn engine_running(&self) -> bool {
+            runs(&["wallpaper32.exe", "wallpaper64.exe"])
+        }
+
+        fn let_page_show(&self, file: &Path) {
+            (self.let_page_show)(file);
+        }
+    }
+
+    impl From<StartError> for HostError {
+        fn from(e: StartError) -> HostError {
+            match e {
+                StartError::NoDesktop => HostError::NotYet,
+                StartError::Failed(why) => HostError::Failed(why),
+            }
+        }
+    }
+
+    struct Running {
+        started: Started,
+        log: PathBuf,
+        why: Option<String>,
+    }
+
+    fn start(
+        name: &str,
+        args: &[OsString],
+        shared: &Shared,
+        paths: &Paths,
+        job: &Job,
+    ) -> Result<Running, HostError> {
+        let player = paths.bundled(PLAYER);
+        let player = player.ok_or(HostError::Failed(MISSING.into()))?;
+        // Players with the same folder would share one browser, which ends with
+        // the player that has started it. The player makes the folder, so that it
+        // belongs to the user.
+        let browser = desktop_user::local_app_data()?.join("rgb-studio");
+        let browser = browser.join(format!("wallpaper-{name}"));
+        let env = [("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into())];
+        let log = shared.store.dir.join(format!("wallpaper-{name}.log"));
+        // Written anew, so that no older reason is taken for this one's. If that
+        // fails, the start tells why there is no log.
+        let _ = File::create(&log);
+        let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
+        if let Some(e) = &started.log_error {
+            shared
+                .store
+                .log(&format!("wallpaper player without a log: {e}"));
+        }
+        Ok(Running {
+            started,
+            log,
+            why: None,
+        })
+    }
+
+    #[async_trait]
+    impl Player for Running {
+        async fn wait(&mut self) -> Option<i32> {
+            let code = self.started.wait().await;
+            if self.started.lowered {
+                self.why = Some(LOWERED.into());
+            } else {
+                let log = self.log.clone();
+                self.why = blocking(move || last_error(&log)).await.ok().flatten();
+            }
+            code
+        }
+
+        fn kill(&mut self) {
+            self.started.kill();
+        }
+
+        fn why(&self) -> Option<String> {
+            self.why.clone()
+        }
+    }
+
+    fn registry_path(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<PathBuf> {
+        let mut text = [0u16; 1024];
+        let mut size = size_of_val(&text) as u32;
+        let into = Some(text.as_mut_ptr().cast());
+        // SAFETY: the size is that of the buffer.
+        let read =
+            unsafe { RegGetValueW(root, key, value, RRF_RT_REG_SZ, None, into, Some(&mut size)) };
+        let text = text.split(|&c| c == 0).next().unwrap_or_default();
+        (read.is_ok() && !text.is_empty()).then(|| OsString::from_wide(text).into())
+    }
+
+    /// Whether any program with one of these names runs.
+    fn runs(names: &[&str]) -> bool {
+        let mut found = false;
+        // SAFETY: the structure has its size in it, and the handle is closed.
+        unsafe {
+            let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return false;
+            };
+            let mut one = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut next = Process32FirstW(all, &mut one);
+            while next.is_ok() && !found {
+                let name = one.szExeFile.split(|&c| c == 0).next().unwrap_or_default();
+                let name = String::from_utf16_lossy(name);
+                found = names.iter().any(|n| n.eq_ignore_ascii_case(&name));
+                next = Process32NextW(all, &mut one);
+            }
+            let _ = CloseHandle(all);
+        }
+        found
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::testdir::TestDir;
+
+        #[test]
+        fn running_programs_are_found_by_name() {
+            let own = std::env::current_exe().unwrap();
+            let own = own.file_name().unwrap().to_str().unwrap();
+            assert!(runs(&["no such.exe", &own.to_uppercase()]));
+            assert!(!runs(&["no such.exe", &own[1..]]));
+        }
+
+        #[test]
+        fn a_path_is_read_from_the_registry() {
+            let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+            let read = |value| registry_path(HKEY_LOCAL_MACHINE, key, value);
+            let windows = read(w!("SystemRoot")).unwrap();
+            assert!(windows
+                .as_os_str()
+                .eq_ignore_ascii_case(crate::paths::windows()));
+            assert_eq!(read(w!("no such value")), None);
+        }
+
+        fn pc(dir: &TestDir) -> ThisPc {
+            std::fs::create_dir_all(dir.0.join("data")).unwrap();
+            ThisPc {
+                shared: Shared::new(dir.0.join("data")),
+                paths: Paths::new(dir.file("app/RGB Studio.exe")),
+                job: Job::new().unwrap(),
+                let_page_show: Box::new(|_| {}),
+            }
+        }
+
+        #[tokio::test]
+        async fn without_the_player_only_the_start_fails() {
+            let dir = TestDir::new();
+            let pc = pc(&dir);
+            assert!(!pc.installed());
+            match pc.start("a", vec![]).await {
+                Err(HostError::Failed(why)) => assert_eq!(why, MISSING),
+                _ => panic!("it did start"),
+            }
+        }
+
+        /// Needs admin rights, as the tests in desktop_user.rs do.
+        #[tokio::test]
+        async fn a_player_tells_why_it_ended() {
+            let dir = TestDir::new();
+            let pc = pc(&dir);
+            let player = dir.file(&format!("app/resources/{PLAYER}"));
+            std::fs::copy(crate::paths::system().join("cmd.exe"), player).unwrap();
+            assert!(pc.installed());
+            let say = "echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
+            for monitor in ["a", "a", "b"] {
+                let args = ["/d", "/c", say].map(OsString::from).into();
+                let mut player = pc.start(monitor, args).await.unwrap();
+                let ended = timeout(Duration::from_secs(30), player.wait()).await;
+                assert_eq!(ended.unwrap(), Some(3));
+                let name = format!("wallpaper-{}", short_name(monitor));
+                let log = pc.shared.store.dir.join(format!("{name}.log"));
+                // Only of the last start.
+                let said = std::fs::read_to_string(&log).unwrap();
+                let folder = crate::paths::local().join("rgb-studio").join(&name);
+                let line = format!("Error: {}", folder.display());
+                assert_eq!(said.trim(), line);
+                assert_eq!(last_error(&log), Some(line.clone()));
+                // Explorer has admin rights on GitHub's machines.
+                let why = player.why().unwrap();
+                assert!(why == LOWERED || why == line, "{why}");
+                assert!(!folder.exists(), "we made the user's folder");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+    use async_trait::async_trait;
+    use rgb_core::settings::UiEvent;
+    use rgb_core::wallpapers::players::{HostError, Player};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::sync::atomic::AtomicU32;
+    use tokio::sync::{broadcast, watch};
+
+    const RAIN: &str = r#"{"title": "Rain", "type": "video", "file": "rain.mp4"}"#;
+    const PROGRAM: &str = r#"{"title": "Game", "type": "application", "file": "game.exe"}"#;
+
+    /// A PC with a made-up Steam folder.
+    struct FakePc {
+        steam: PathBuf,
+        monitors: Mutex<Vec<Monitor>>,
+        /// The arguments of every start.
+        starts: Mutex<Vec<(String, Vec<String>)>>,
+        broken: Mutex<bool>,
+        shown: Mutex<Vec<PathBuf>>,
+        /// `steam` is asked once for each scan.
+        scans: AtomicU32,
+        scanning: AtomicU32,
+        slow: Mutex<Duration>,
+    }
+
+    fn monitor(id: &str, n: usize) -> Monitor {
+        Monitor {
+            id: id.into(),
+            device: format!(r"\\.\DISPLAY{n}"),
+            name: format!("Monitor {id}"),
+            primary: n == 1,
+        }
+    }
+
+    #[async_trait]
+    impl Host for FakePc {
+        fn monitors(&self) -> Vec<Monitor> {
+            lock(&self.monitors).clone()
+        }
+
+        fn engine(&self) -> Option<PathBuf> {
+            None
+        }
+
+        async fn start(
+            &self,
+            monitor: &str,
+            args: Vec<OsString>,
+        ) -> Result<Box<dyn Player>, HostError> {
+            let args = args.iter().map(|a| a.to_string_lossy().into_owned());
+            lock(&self.starts).push((monitor.into(), args.collect()));
+            if *lock(&self.broken) {
+                return Err(HostError::Failed("It is broken.".into()));
+            }
+            Ok(Box::new(FakePlayer(watch::Sender::new(false))))
+        }
+    }
+
+    impl Pc for FakePc {
+        fn steam(&self) -> Vec<PathBuf> {
+            self.scans.fetch_add(1, Relaxed);
+            assert_eq!(self.scanning.fetch_add(1, Relaxed), 0, "two at once");
+            std::thread::sleep(*lock(&self.slow));
+            self.scanning.fetch_sub(1, Relaxed);
+            vec![self.steam.clone()]
+        }
+
+        fn installed(&self) -> bool {
+            true
+        }
+
+        fn engine_running(&self) -> bool {
+            false
+        }
+
+        fn let_page_show(&self, file: &Path) {
+            lock(&self.shown).push(file.into());
+        }
+    }
+
+    struct FakePlayer(watch::Sender<bool>);
+
+    #[async_trait]
+    impl Player for FakePlayer {
+        async fn wait(&mut self) -> Option<i32> {
+            let _ = self.0.subscribe().wait_for(|ended| *ended).await;
+            Some(1)
+        }
+
+        fn kill(&mut self) {
+            self.0.send_replace(true);
+        }
+    }
+
+    struct Rig {
+        dir: TestDir,
+        pc: Arc<FakePc>,
+        shared: Arc<Shared>,
+        all: Wallpapers,
+        events: broadcast::Receiver<UiEvent>,
+    }
+
+    impl Rig {
+        fn new(monitors: &[&str]) -> Rig {
+            let dir = TestDir::new();
+            let monitors = monitors.iter().zip(1..).map(|(id, n)| monitor(id, n));
+            let pc = Arc::new(FakePc {
+                steam: dir.0.join("Steam"),
+                monitors: Mutex::new(monitors.collect()),
+                starts: Mutex::default(),
+                broken: Mutex::default(),
+                shown: Mutex::default(),
+                scans: AtomicU32::default(),
+                scanning: AtomicU32::default(),
+                slow: Mutex::default(),
+            });
+            let shared = Shared::new(dir.0.join("data"));
+            let events = shared.events.subscribe();
+            Rig {
+                all: Wallpapers::on(shared.clone(), pc.clone()),
+                dir,
+                pc,
+                shared,
+                events,
+            }
+        }
+
+        /// A Workshop item with one file besides its project.json.
+        fn item(&self, library: &str, id: &str, project: &str, file: &str) -> PathBuf {
+            let folder = format!("{library}/steamapps/workshop/content/431960/{id}");
+            self.put(&format!("{folder}/{file}"), "x");
+            self.put(&format!("{folder}/project.json"), project);
+            self.at(&folder)
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            let parts = path.split('/');
+            parts.fold(self.dir.0.clone(), |all, part| all.join(part))
+        }
+
+        fn put(&self, path: &str, text: &str) -> PathBuf {
+            let path = self.dir.file(path);
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        async fn begin(&self) {
+            self.all.begin().await;
+            sleep(Duration::from_secs(1)).await;
+        }
+
+        async fn pick(&self, monitor: Option<&str>, path: Option<&Path>) -> Result<(), String> {
+            let path = path.map(|path| path.to_str().unwrap().to_string());
+            let answer = self.all.pick(monitor.map(String::from), path).await;
+            sleep(Duration::from_secs(1)).await;
+            result(&answer)
+        }
+
+        fn choice(&self) -> Choice {
+            Choice::saved(&self.shared)
+        }
+
+        /// What is picked, as "monitor: name of the file or folder".
+        fn picks(&self) -> Vec<String> {
+            let picks = self.choice().monitors.into_iter();
+            picks
+                .map(|(id, path)| format!("{id}: {}", path.file_name().unwrap().display()))
+                .collect()
+        }
+
+        /// The monitors on which something plays.
+        async fn playing(&self) -> Vec<String> {
+            let answer = self.all.get().await;
+            let status = answer["status"]["monitors"].as_object().unwrap().clone();
+            let playing = status.iter().filter(|(_, one)| one["state"] == "playing");
+            playing.map(|(id, _)| id.clone()).collect()
+        }
+
+        fn starts(&self) -> usize {
+            lock(&self.pc.starts).len()
+        }
+
+        fn scans(&self) -> u32 {
+            self.pc.scans.load(Relaxed)
+        }
+
+        async fn titles(&self) -> Vec<String> {
+            let answer = self.all.get().await;
+            let items = answer["items"].as_array().unwrap().iter();
+            items.map(|i| i["title"].as_str().unwrap().into()).collect()
+        }
+
+        fn events(&mut self, name: &str) -> Vec<Value> {
+            let events = std::iter::from_fn(|| self.events.try_recv().ok());
+            let ours = events.filter(|event| event.name == name);
+            ours.map(|event| event.payload).collect()
+        }
+    }
+
+    fn result(answer: &Value) -> Result<(), String> {
+        match (answer["ok"].as_bool(), answer["error"].as_str()) {
+            (Some(true), None) => Ok(()),
+            (Some(false), Some(error)) => Err(error.into()),
+            _ => panic!("{answer}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_page_gets_everything_at_once() {
+        let rig = Rig::new(&["a", "b"]);
+        let project =
+            r#"{"title": "Rain", "type": "video", "file": "rain.mp4", "preview": "p.jpg"}"#;
+        let rain = rig.item("Steam", "1", project, "rain.mp4");
+        fs::write(rain.join("p.jpg"), "x").unwrap();
+        let game = rig.item("Steam", "2", PROGRAM, "game.exe");
+        rig.begin().await;
+        rig.pick(Some("b"), Some(&rain)).await.unwrap();
+        let answer = rig.all.get().await;
+        let trouble = "This one is a program. RGB Studio doesn't run those.";
+        assert_eq!(
+            answer,
+            json!({
+                "ok": true,
+                "engine": false,
+                "engineRunning": false,
+                "installed": true,
+                "items": [
+                    {"path": game, "title": "Game", "kind": "application", "preview": null,
+                        "workshop": true, "trouble": trouble},
+                    {"path": rain, "title": "Rain", "kind": "video", "preview": rain.join("p.jpg"),
+                        "workshop": true, "trouble": null},
+                ],
+                "monitors": [
+                    {"id": "a", "name": "Monitor a", "primary": true},
+                    {"id": "b", "name": "Monitor b", "primary": false},
+                ],
+                "choice": {"own": [], "monitors": {"b": rain}, "fps": 30, "volume": 50,
+                    "muted": true, "pause": true, "atStartup": true},
+                "status": {"monitors": {"b": {"path": rain, "state": "playing", "error": null}}},
+            })
+        );
+        // The page may load that one picture and nothing else.
+        assert_eq!(*lock(&rig.pc.shown), [rain.join("p.jpg")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_library_is_kept_and_read_once_at_a_time() {
+        let rig = Rig::new(&["a"]);
+        rig.item("Steam", "1", RAIN, "rain.mp4");
+        *lock(&rig.pc.slow) = Duration::from_millis(50);
+        let (one, two) = tokio::join!(rig.all.get(), rig.all.get());
+        assert_eq!(
+            (one["items"][0]["title"].as_str(), rig.scans()),
+            (Some("Rain"), 1)
+        );
+        assert_eq!(one, two);
+        rig.item("Steam", "2", PROGRAM, "game.exe");
+        assert_eq!(rig.titles().await, ["Rain"]);
+        assert_eq!(rig.scans(), 1);
+        // All that ask while one is being read share the next.
+        let many = [(); 5].map(|()| rig.all.scan());
+        let [a, b, c, d, e] = many;
+        let answers = tokio::join!(a, b, c, d, e);
+        assert_eq!(answers.4["items"][0]["title"], "Game");
+        assert!((2..=3).contains(&rig.scans()), "{}", rig.scans());
+        assert_eq!(rig.titles().await, ["Game", "Rain"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pick_takes_only_what_the_library_has() {
+        let rig = Rig::new(&["a", "b"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        let elsewhere = rig.put("private/other.mp4", "x");
+        rig.begin().await;
+        let relative = PathBuf::from("rain.mp4");
+        let up = rain.join("..").join("1");
+        for path in [
+            &elsewhere,
+            &rain.join("rain.mp4"),
+            &relative,
+            &up,
+            &PathBuf::new(),
+        ] {
+            let refused = rig.pick(None, Some(path)).await;
+            assert_eq!(refused, Err(UNKNOWN.into()), "{path:?}");
+        }
+        assert_eq!((rig.picks().len(), rig.starts()), (0, 0));
+
+        // The copy of the item in another library stands for the same.
+        let copy = rig.at("Old/steamapps/workshop/content/431960/1");
+        rig.pick(Some("a"), Some(&copy)).await.unwrap();
+        assert_eq!(rig.choice().monitors["a"], rain);
+        let starts = lock(&rig.pc.starts).clone();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].0, "a");
+        assert_eq!(starts[0].1[1], rain.join("rain.mp4").to_str().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_with_trouble_is_not_picked() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        let game = rig.item("Steam", "2", PROGRAM, "game.exe");
+        rig.begin().await;
+        let refused = rig.pick(None, Some(&game)).await.unwrap_err();
+        assert!(refused.contains("is a program"), "{refused}");
+        // It was fine when the library was read.
+        assert_eq!(rig.titles().await, ["Game", "Rain"]);
+        fs::write(rain.join("project.json"), PROGRAM).unwrap();
+        let refused = rig.pick(None, Some(&rain)).await.unwrap_err();
+        assert!(refused.contains("is a program"), "{refused}");
+        fs::remove_dir_all(&rain).unwrap();
+        let refused = rig.pick(None, Some(&rain)).await.unwrap_err();
+        assert!(refused.contains("gone"), "{refused}");
+        assert_eq!((rig.picks().len(), rig.starts()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_is_picked_for_one_monitor_or_for_all_there_are() {
+        let rig = Rig::new(&["a", "b", "c"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        let snow = rig.item("Steam", "2", RAIN, "rain.mp4");
+        rig.begin().await;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        assert_eq!(rig.playing().await, ["a", "b", "c"]);
+        lock(&rig.pc.monitors).pop();
+        for path in [Some(&*snow), None] {
+            assert_eq!(rig.pick(Some("c"), path).await, Err(NOT_THERE.into()));
+        }
+        rig.pick(Some("b"), Some(&snow)).await.unwrap();
+        assert_eq!(rig.picks(), ["a: 1", "b: 2", "c: 1"]);
+        rig.pick(None, Some(&snow)).await.unwrap();
+        assert_eq!(rig.picks(), ["a: 2", "b: 2", "c: 1"]);
+        assert_eq!(rig.playing().await, ["a", "b"]);
+
+        rig.pick(Some("a"), None).await.unwrap();
+        assert_eq!(rig.picks(), ["b: 2", "c: 1"]);
+        assert_eq!(rig.playing().await, ["b"]);
+        // Also what would come back with a monitor.
+        rig.pick(None, None).await.unwrap();
+        assert_eq!((rig.picks().len(), rig.playing().await.len()), (0, 0));
+
+        lock(&rig.pc.monitors).clear();
+        assert!(rig.pick(None, Some(&rain)).await.is_err());
+        rig.pick(None, None).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_click_tries_a_failed_one_again() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        *lock(&rig.pc.broken) = true;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        sleep(Duration::from_secs(3600)).await;
+        let failed = &rig.all.get().await["status"]["monitors"]["a"];
+        assert_eq!(failed["error"], "It is broken.");
+        let tried = rig.starts();
+        *lock(&rig.pc.broken) = false;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        assert_eq!(rig.starts(), tried + 1);
+        assert_eq!(rig.playing().await, ["a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_good_values_are_set() {
+        let rig = Rig::new(&[]);
+        let good = json!({"fps": 60, "volume": 0, "muted": false, "pause": false,
+            "atStartup": false});
+        result(&rig.all.set(&good).await).unwrap();
+        let expected = Choice {
+            own: vec![],
+            monitors: Default::default(),
+            fps: 60,
+            volume: 0,
+            muted: false,
+            pause: false,
+            at_startup: false,
+        };
+        assert_eq!(rig.choice(), expected);
+        result(&rig.all.set(&json!({})).await).unwrap();
+        for bad in [
+            json!({"fps": 31}),
+            json!({"fps": "30"}),
+            json!({"volume": 101}),
+            json!({"volume": -1}),
+            json!({"volume": 20.5}),
+            json!({"volume": 256}),
+            json!({"volume": null}),
+            json!({"muted": 1}),
+            json!({"pause": "true"}),
+            json!({"atStartup": null}),
+            json!({"own": ["C:\\a.mp4"]}),
+            json!({"monitors": {"a": "C:\\a.mp4"}}),
+            json!({"other": 1}),
+            json!({"volume": 30, "fps": 5}),
+            json!([1]),
+            json!(null),
+        ] {
+            assert!(result(&rig.all.set(&bad).await).is_err(), "{bad}");
+            assert_eq!(rig.choice(), expected, "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dragged_slider_restarts_the_player_once() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        for volume in 1..=60 {
+            let before = Instant::now();
+            result(&rig.all.set(&json!({ "volume": volume })).await).unwrap();
+            assert!(before.elapsed() < Duration::from_millis(200));
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!((rig.choice().volume, rig.starts()), (60, 1));
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.starts(), 2);
+        let last = lock(&rig.pc.starts)[1].1.join(" ");
+        assert!(last.contains("--volume 60"), "{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn own_files_come_and_go() {
+        let rig = Rig::new(&["a", "b"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        let sea = rig.put("films/Sea.mp4", "x");
+        let model = rig.put("films/Cat.model3.json", "x");
+        rig.begin().await;
+        assert_eq!(rig.titles().await, ["Rain"]);
+        result(&rig.all.add(vec![]).await).unwrap(); // canceled
+        assert_eq!(rig.scans(), 1);
+        for bad in ["films/setup.exe", "films/notes.txt", "films/data.json"] {
+            let bad = rig.put(bad, "x");
+            let refused = result(&rig.all.add(vec![sea.clone(), bad]).await).unwrap_err();
+            assert!(refused.contains(": "), "{refused}");
+        }
+        assert_eq!(rig.choice().own.len(), 0);
+        for _ in 0..2 {
+            let files = vec![sea.clone(), model.clone()];
+            result(&rig.all.add(files).await).unwrap();
+            assert_eq!(rig.choice().own, [sea.clone(), model.clone()]);
+            assert_eq!(rig.titles().await, ["Cat", "Rain", "Sea"]);
+        }
+
+        rig.pick(Some("a"), Some(&sea)).await.unwrap();
+        rig.pick(Some("b"), Some(&rain)).await.unwrap();
+        for not_own in [rain.to_str().unwrap(), "films/Sea.mp4", ""] {
+            let refused = rig.all.remove(not_own.into()).await;
+            assert_eq!(result(&refused), Err(NOT_OWN.into()));
+        }
+        assert_eq!(rig.playing().await, ["a", "b"]);
+        fs::remove_file(&model).unwrap(); // that doesn't matter
+        for own in [&sea, &model] {
+            let removed = rig.all.remove(own.to_str().unwrap().into()).await;
+            result(&removed).unwrap();
+        }
+        sleep(Duration::from_secs(1)).await;
+        assert!(sea.is_file());
+        assert_eq!(rig.titles().await, ["Rain"]);
+        assert_eq!(
+            (rig.choice().own.len(), rig.picks()),
+            (0, vec!["b: 1".to_string()])
+        );
+        assert_eq!(rig.playing().await, ["b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_monitors_are_told_once_and_followed() {
+        let mut rig = Rig::new(&["a", "b"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        rig.all.monitors_changed().await;
+        assert_eq!(rig.events("wallpapers-monitors"), Vec::<Value>::new());
+
+        lock(&rig.pc.monitors).pop();
+        let all = rig.all.clone();
+        let more = tokio::spawn(async move {
+            sleep(Duration::from_millis(1500)).await;
+            all.monitors_changed().await;
+        });
+        rig.all.monitors_changed().await;
+        assert!(!more.is_finished());
+        assert_eq!(rig.playing().await, ["a", "b"]);
+        // The page has just asked: it knows the new ones, but not from when on.
+        more.await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.playing().await, ["a"]);
+        assert_eq!(rig.events("wallpapers-monitors").len(), 0);
+
+        *lock(&rig.pc.monitors) = vec![monitor("a", 2), monitor("b", 1)];
+        rig.all.monitors_changed().await;
+        sleep(Duration::from_secs(1)).await;
+        let list = json!([
+            {"id": "a", "name": "Monitor a", "primary": false},
+            {"id": "b", "name": "Monitor b", "primary": true},
+        ]);
+        assert_eq!(rig.events("wallpapers-monitors"), [list]);
+        assert_eq!(rig.playing().await, ["a", "b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_starts_after_the_end() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.item("Steam", "1", RAIN, "rain.mp4");
+        rig.begin().await;
+        rig.pick(None, Some(&rain)).await.unwrap();
+        result(&rig.all.set(&json!({"volume": 5})).await).unwrap();
+        rig.all.stop().await;
+        assert_eq!(rig.playing().await.len(), 0);
+        rig.pick(None, Some(&rain)).await.unwrap();
+        rig.all.monitors_changed().await;
+        rig.all.begin().await;
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(rig.starts(), 1);
+    }
+
+    #[test]
+    fn the_page_can_not_set_them_with_the_other_settings() {
+        let sent = json!({"theme": "kara", "wallpapers": {"monitors": {"a": "C:\\a.exe"}}});
+        assert_eq!(without_wallpapers(&sent), json!({"theme": "kara"}));
+        assert_eq!(without_wallpapers(&json!(null)), json!(null));
+    }
+
+    #[test]
+    fn each_monitor_has_a_short_name_of_its_own() {
+        const DELL: &str = r"\\?\DISPLAY#DEL40F1#5&1&0&UID256#{e6f07b5f-ee97-4a90}";
+        // The folder of a monitor must be the same after an update too.
+        assert_eq!(short_name(DELL), "80c8d1aa97624d09");
+        let ids = [
+            DELL,
+            &format!("{DELL}-2"),
+            &DELL.replace('6', "7"),
+            "",
+            "a",
+            "b",
+        ];
+        let names: std::collections::HashSet<_> = ids.iter().map(|id| short_name(id)).collect();
+        assert_eq!(names.len(), ids.len());
+        for name in names {
+            assert!(name.len() == 16 && name.bytes().all(|b| b.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn the_last_error_of_a_log_is_one_short_line() {
+        let dir = TestDir::new();
+        let log = dir.file("player.log");
+        assert_eq!(last_error(&dir.0.join("none.log")), None);
+        assert_eq!(last_error(&log), None);
+        let read = |text: &[u8]| {
+            fs::write(&log, text).unwrap();
+            last_error(&log)
+        };
+        assert_eq!(read(b"all is well\n"), None);
+        let text = b"Error: first\nerror: second\r\n  Error:\tno \x1bwindow\0 \xff here  \r\nbye\n";
+        assert_eq!(
+            read(text).as_deref(),
+            Some("Error: no window \u{fffd} here")
+        );
+        let long = format!("ERROR {}", "\u{e4}".repeat(1000));
+        assert_eq!(read(long.as_bytes()).unwrap().chars().count(), 300);
+        // Only the end is read.
+        let mut text = b"Error: at the start\n".to_vec();
+        text.extend(vec![b'x'; 70_000]);
+        assert_eq!(read(&text), None);
+        text.extend(b"\nError: at the end");
+        assert_eq!(read(&text).as_deref(), Some("Error: at the end"));
+    }
+}

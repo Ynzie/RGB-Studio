@@ -1,4 +1,5 @@
-//! Tells when the PC wakes up or is unlocked: the lighting may be gone then.
+//! Tells when the PC wakes up or is unlocked: the lighting may be gone then. And
+//! when its monitors change, for the wallpapers.
 
 use std::cell::RefCell;
 use std::thread;
@@ -13,7 +14,7 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, RegisterClassW,
     SetTimer, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMRESUMEAUTOMATIC, WINDOW_EX_STYLE,
-    WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
+    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
     WTS_SESSION_UNLOCK,
 };
 
@@ -21,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub enum Event {
     Resumed,
     Unlocked,
+    /// Comes several times for one change.
+    MonitorsChanged,
 }
 
 const CLASS: PCWSTR = w!("RGB Studio power events");
@@ -104,6 +107,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
     match (message, w.0 as u32) {
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => tell(Event::Resumed),
         (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => tell(Event::Unlocked),
+        (WM_DISPLAYCHANGE, _) => tell(Event::MonitorsChanged),
         (WM_TIMER, _) => ask_for_unlocks(window),
         _ => {}
     }
@@ -133,7 +137,7 @@ mod tests {
     };
 
     #[test]
-    fn waking_and_unlocking_are_told_once() {
+    fn waking_unlocking_and_changed_monitors_are_told() {
         let (tell, told) = mpsc::channel();
         watch(move |event| tell.send(event).unwrap());
         let end = Instant::now() + Duration::from_secs(20);
@@ -155,7 +159,11 @@ mod tests {
         send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
         send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
         send(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+        send(WM_DISPLAYCHANGE, 32);
         let told: Vec<_> = told.try_iter().collect();
-        assert_eq!(told, [Event::Resumed, Event::Unlocked]);
+        assert_eq!(
+            told,
+            [Event::Resumed, Event::Unlocked, Event::MonitorsChanged]
+        );
     }
 }

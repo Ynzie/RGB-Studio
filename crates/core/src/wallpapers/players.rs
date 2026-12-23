@@ -384,9 +384,10 @@ impl Keeper {
             device.unwrap_or(&self.id),
             text.unwrap_or("no text")
         ));
-        if let Some(wish) = &wish {
-            self.show(wish, State::Failed(PANICKED.into()));
-        }
+        match &wish {
+            Some(wish) => self.show(wish, State::Failed(PANICKED.into())),
+            None => self.players.show(&self.id, None),
+        };
     }
 
     async fn run(&mut self) {
@@ -1514,6 +1515,19 @@ mod tests {
             rig.players.stop().await;
             assert_eq!(rig.running(), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_while_unpicking_leaves_nothing_that_plays() {
+        let rig = Rig::new(&["a"]);
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        *lock(&rig.host.panics) = Some("kill");
+        rig.begin().await;
+        assert_eq!(rig.state("a"), "playing");
+        rig.pick("a", None);
+        rig.apply().await;
+        assert!(rig.log().contains("a fault in kill"));
+        assert_eq!(rig.players.status(), json!({"monitors": {}}));
     }
 
     #[tokio::test(start_paused = true)]
