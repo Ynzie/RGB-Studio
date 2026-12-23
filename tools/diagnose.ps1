@@ -8,7 +8,19 @@ $out = Join-Path $root 'diagnostics'
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $report = Join-Path $out 'report.txt'
-function W($s) { Add-Content -Path $report -Value $s -Encoding ASCII }
+# Folders of users are written without the user's name, with \ or / in them.
+$ownName = '(?i)([a-z]:[\\/]+users[\\/]+)(?!public[\\/])[^\\/"`]+'
+function W($s) { $s = "$s" -replace $ownName, '$1<user>'; Add-Content -Path $report -Value $s -Encoding ASCII }
+# A line of a player's log without the names of what was played: a path becomes
+# the number of the Workshop item, or only says what kind of file it is.
+function Hide-Names($line) {
+    $line = $line -replace 'title="(\\.|[^"\\])*"(, )?', '' -replace '(entry=`)[^`]*?(\.\w+)?`', '$1<file>$2`'
+    [regex]::Replace($line, '(?i)(\\\\\?\\)?(?<![a-z])[a-z]:[\\/][^`"<>|:*?]*', {
+        param($path)
+        if ($path.Value -match '[\\/]431960[\\/](\d+)(?![^\\/])') { return "<Workshop $($Matches[1])>" }
+        '<file>' + [regex]::Match($path.Value, '\.\w+(?=\s*$)').Value
+    })
+}
 function Section($s) { W ''; W ('==== ' + $s + ' ====') }
 
 W ('RGB Studio diagnostics  ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
@@ -109,7 +121,15 @@ foreach ($card in Get-CimInstance Win32_VideoController -ErrorAction SilentlyCon
     W ('graphics card: {0}  driver {1} of {2:yyyy-MM-dd}, {3}' -f $card.Name, $card.DriverVersion, $card.DriverDate, $shows)
 }
 # The player also reads what frame-rust's own app has set, scenes' quality too.
-W ('settings of frame-rust''s own app: ' + $(if (Test-Path (Join-Path $env:APPDATA 'frame-rust\settings.json')) { 'THERE' } else { 'none' }))
+# It is run by who is signed in, which may be another account than this one.
+$roaming = $env:APPDATA
+$shell = Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($shell) {
+    $sid = (Invoke-CimMethod $shell GetOwnerSid -ErrorAction SilentlyContinue).Sid
+    $its = if ($sid) { (Get-ItemProperty "Registry::HKEY_USERS\$sid\Volatile Environment" -ErrorAction SilentlyContinue).APPDATA }
+    if ($its) { $roaming = $its }
+}
+W ('settings of frame-rust''s own app: ' + $(if (Test-Path -LiteralPath (Join-Path $roaming 'frame-rust\settings.json')) { 'THERE' } else { 'none' }))
 # The last start on each monitor. A Workshop item is told by its number.
 $ud = Join-Path $env:APPDATA 'rgb-studio'
 $last = [ordered]@{}
@@ -118,10 +138,13 @@ foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app
 }
 foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}' -f $monitor, $last[$monitor]) }
 # What a player has said of the card, of what it left out of a scene, and of trouble.
+# Each monitor has a log. Its time tells which start it belongs to: most is said
+# in the first seconds. A monitor that is gone has an old one.
 $telling = '^(DPI|Host Mode|GPU|Scene Stats|Model Stats|Target FPS) *: | render warning: |device lost|\] (vo=|video stopped|could not)|^Error: |^Worker panic at '
-foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue) {
+foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) {
+    W ('{0}: last written at {1:yyyy-MM-ddTHH:mm:ss}Z' -f $log.BaseName, $log.LastWriteTimeUtc)
     $said = @(Get-Content -LiteralPath $log.FullName | Where-Object { $_ -match $telling } | Group-Object | Select-Object -First 30)
-    foreach ($line in $said) { W ('{0}: {1}{2}' -f $log.BaseName, $line.Name.Trim(), $(if ($line.Count -gt 1) { "  ($($line.Count) times)" })) }
+    foreach ($line in $said) { W ('{0}: {1}{2}' -f $log.BaseName, (Hide-Names $line.Name.Trim()), $(if ($line.Count -gt 1) { "  ($($line.Count) times)" })) }
 }
 $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
 W ('User Account Control: ' + $(if ($policy.EnableLUA -eq 0) { 'OFF (then Explorer has admin rights)' } else { 'on' }))
@@ -181,9 +204,9 @@ if (Test-Path $cfg) {
     Get-ChildItem $cfg -Recurse -ErrorAction SilentlyContinue | Select-Object -First 40 |
         ForEach-Object { W ($_.FullName.Substring($cfg.Length) + '  ' + $_.LastWriteTime) }
 }
-# What the last player of each monitor has said, without the wallpaper's title.
+# What the last player of each monitor has said, without the wallpaper's name.
 Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | ForEach-Object {
-    (Get-Content -LiteralPath $_.FullName -Tail 100) -replace 'title="(\\.|[^"\\])*"(, )?', '' | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
+    Get-Content -LiteralPath $_.FullName -Tail 100 | ForEach-Object { Hide-Names $_ } | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
 }
 foreach ($f in @('kraken\driver.log', 'kraken\monsgeek.log')) {
     $src = Join-Path $root $f

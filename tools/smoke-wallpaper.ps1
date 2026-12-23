@@ -405,7 +405,7 @@ $parts = [ordered]@{
     $pageLog = Join-Path $data 'wallpaper-page.log'
     Write-Text $pageLog 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`index.html`, title="My \"own\" page", mode=x). Press Ctrl-C to stop.'
     $sceneLog = Join-Path $data 'wallpaper-scene.log'
-    Write-Text $sceneLog (@('Scene        : C:\Wallpapers\My scene', 'GPU          : Some card (Dx12, present=mailbox, format=Bgra8Unorm, BC=true)',
+    Write-Text $sceneLog (@("Scene        : $library\$workshop\1004", 'Error: not found: `C:\Users\some one\Videos\My scene.mp4` (os error 2)', 'GPU          : Some card (Dx12, present=mailbox, format=Bgra8Unorm, BC=true)',
       'Scene Stats  : ortho=640x480, layers=1 (skipped=2), effects=0 (0 passes)', 'Monitor \\.\DISPLAY1 render warning: too large', 'Monitor \\.\DISPLAY1 render warning: too large') -join "`r`n")
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'diagnose.ps1') | ForEach-Object { Write-Host "    | $_" }
     $lines = @(Get-Content (Join-Path $root 'diagnostics\report.txt'))
@@ -418,12 +418,15 @@ $parts = [ordered]@{
     Check 'of its version' ($players.Count -ge 1 -and -not ($players -notmatch '  version \d+\.\d+\.\d+$')) ($players -join ' / ')
     Check 'of the graphics card and its driver' ($part -match '^graphics card: \S.*  driver \d[\d.]+ of \d{4}-') (($part -match '^graphics card') -join ' / ')
     Check 'of what was started last, by its Workshop number' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-').Count -eq 1) (($part -match '^last started') -join ' / ')
-    Check 'and of how the player draws a scene' ($part -match '^wallpaper-scene: GPU +: Some card' -and $part -match '^wallpaper-scene: Scene Stats ' -and $part -match '^wallpaper-scene: Monitor .* render warning: .*  \(2 times\)$' -and -not ($part -match '^(wallpaper-|last started).*(Smoke|My scene)')) (($part -match '^wallpaper-') -join ' / ')
+    Check 'and of how the player draws a scene' ($part -match '^wallpaper-scene: GPU +: Some card' -and $part -match '^wallpaper-scene: Scene Stats ' -and $part -match '^wallpaper-scene: Monitor .* render warning: .*  \(2 times\)$' -and $part -match '^wallpaper-scene: Error: not found: `<file>\.mp4` \(os error 2\)$' -and -not ($part -match '^(wallpaper-|last started).*(Smoke|My scene)')) (($part -match '^wallpaper-') -join ' / ')
     Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
     Check 'of Windows'' settings' ($part -match '^User Account Control: on' -and $part -match '^Secondary Logon .*: \w+, start \w+') (($part -match 'Control|Secondary') -join ' / ')
+    Check 'and nowhere who uses the PC' (-not ($lines -match '(?i)[\\/]users[\\/]+(?!public|<user>)' -or $lines -match 'some one')) (($lines -match '(?i)[\\/]users[\\/]' | Select-Object -First 3) -join ' / ')
+    $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-scene.log.tail.txt'))
+    Check 'in the log a path is only a number or a kind of file' ($kept -match '(?m)^Scene +: <Workshop 1004>\s*$' -and $kept -match '`<file>\.mp4`' -and $kept -notmatch '[A-Za-z]:\\') $kept
     Check 'and has the end of the player''s log' (@(Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt').Count -eq 3) ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-page.log.tail.txt'))
-    Check 'without the title of what was played' ($kept.Trim() -eq 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`index.html`, mode=x). Press Ctrl-C to stop.') $kept
+    Check 'without the title of what was played' ($kept.Trim() -eq 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`<file>.html`, mode=x). Press Ctrl-C to stop.') $kept
     Remove-Item $pageLog, $sceneLog
   }
   'another resolution' = {

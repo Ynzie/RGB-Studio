@@ -598,8 +598,11 @@ impl Keeper {
         let since = Instant::now();
         let mut what = format!("{:?}", item.kind);
         if item.workshop {
-            let number = item.path.file_name().unwrap_or_default();
-            what.push_str(&format!(", Workshop {}", number.to_string_lossy()));
+            let number = item.path.file_name().unwrap_or_default().to_string_lossy();
+            // The user can put folders with other names there.
+            if number.bytes().all(|b| b.is_ascii_digit()) {
+                what.push_str(&format!(", Workshop {number}"));
+            }
         }
         players.log(&format!("wallpaper player started on {device}: {what}"));
         self.show(wish, State::Playing);
@@ -1336,13 +1339,14 @@ mod tests {
         for path in [
             rig.item(&workshop("2"), "web", "index.html"),
             rig.preset(&workshop("3"), "1"),
-            rig.item("My summer", "live2d", "cat.model3.json"),
+            rig.item(&workshop("My copy"), "live2d", "cat.model3.json"),
+            rig.item("4", "scene", "scene.pkg"),
         ] {
             rig.pick("a", Some(&path));
             rig.apply().await;
         }
         let log = rig.log();
-        for said in ["Web, Workshop 2", "Scene, Workshop 3", "Live2d"] {
+        for said in ["Web, Workshop 2", "Scene, Workshop 3", "Live2d", "Scene"] {
             let line = format!("started on \\\\.\\DISPLAY1: {said}\n");
             assert!(log.contains(&line), "{log}");
         }
