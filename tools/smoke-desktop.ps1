@@ -113,11 +113,50 @@ public static class Desktop {
   }
   // As Windows tells all programs when a monitor comes or goes.
   public static void TellOfMonitors() { PostMessage((IntPtr)0xFFFF, 0x7E, (IntPtr)32, IntPtr.Zero); } // WM_DISPLAYCHANGE
-  // As the taskbar tells a program that its icon was clicked with the right
-  // button. The message is the one of the crate tray-icon.
-  public static bool OpenTrayMenu(int pid) {
-    foreach (IntPtr window in WindowsOf(pid)) if (Name(window) == "tray_icon_app") return PostMessage(window, 6002, IntPtr.Zero, (IntPtr)0x205); // WM_RBUTTONUP
-    return false;
+
+  // The window to which the taskbar tells what happens to the app's icon, and the
+  // icon's number and message: as the crate tray-icon has them.
+  public static IntPtr TrayWindow(int pid) {
+    foreach (IntPtr window in WindowsOf(pid)) if (Name(window) == "tray_icon_app") return window;
+    return IntPtr.Zero;
+  }
+  // As a click on the icon with the right button. The app opens no menu as long as
+  // the taskbar can't say where the icon is.
+  public static bool OpenTrayMenu(IntPtr window) { return PostMessage(window, 6002, IntPtr.Zero, (IntPtr)0x205); } // WM_RBUTTONUP
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Icon {
+    public int Size; public IntPtr Window; public int Id, Fields, Message; public IntPtr Picture;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip; public int State, StateMask;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Info; public int Version;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Title; public int Flags; public Guid Guid; public IntPtr Balloon; }
+  [StructLayout(LayoutKind.Sequential)] struct IconName { public int Size; public IntPtr Window; public int Id; public Guid Guid; }
+  [StructLayout(LayoutKind.Sequential)] struct Box { public int Left, Top, Right, Bottom; }
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool Shell_NotifyIcon(int what, ref Icon icon);
+  [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconName icon, out Box box);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Box box);
+  // Whether the taskbar has the icon: it is asked to change nothing of it.
+  public static bool HasIcon(IntPtr window) {
+    var icon = new Icon(); icon.Size = Marshal.SizeOf(icon); icon.Window = window; icon.Id = 1;
+    return Shell_NotifyIcon(1, ref icon); // NIM_MODIFY
+  }
+  // Where it is, or the error.
+  public static string IconPlace(IntPtr window) {
+    var icon = new IconName(); icon.Size = Marshal.SizeOf(icon); icon.Window = window; icon.Id = 1;
+    Box box; int error = Shell_NotifyIconGetRect(ref icon, out box);
+    return error == 0 ? Text(box) : "error 0x" + error.ToString("x8");
+  }
+  static string Text(Box box) { return box.Left + "," + box.Top + " " + (box.Right - box.Left) + "x" + (box.Bottom - box.Top); }
+  // The taskbar, what it hides its icons in, and open menus.
+  public static string[] TrayWindows() {
+    var all = new List<string>();
+    EnumWindows((window, more) => {
+      string name = Name(window);
+      if (name == "Shell_TrayWnd" || name == "NotifyIconOverflowWindow" || name == "TopLevelWindowForOverflowXamlIsland" || name == "#32768") {
+        int pid; Box box; GetWindowThreadProcessId(window, out pid); GetWindowRect(window, out box);
+        all.Add(name + " of " + pid + " at " + Text(box) + (IsWindowVisible(window) ? "" : ", hidden"));
+      }
+      return true;
+    }, IntPtr.Zero);
+    return all.ToArray();
   }
   // The lasting id of the first monitor, as app\src\monitors.rs has it.
   public static string MonitorId() {
@@ -206,6 +245,29 @@ function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
 # Its window, once that is in one of the desktop's.
 function Get-WallpaperWindow([int]$id) {
   [Desktop]::WindowsOf($id) | Where-Object { [Native]::IsWindowVisible($_) -and [Desktop]::Path($_)[1] -match '^(Progman|WorkerW)$' } | Select-Object -First 1
+}
+# What there is of the app's icon in the tray.
+function Get-IconState($window) { "window $window, the taskbar has it: $([Desktop]::HasIcon($window)), place: $([Desktop]::IconPlace($window))" }
+# Windows hides a new icon behind the arrow next to the clock, and knows no place
+# for it until that is open.
+function Show-Icon($window) {
+  $placed = { [Desktop]::IconPlace($window) -notmatch '^error' }
+  if (& $placed) { return $true }
+  $bar = [Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'Shell_TrayWnd'))
+  $buttons = @(if ($bar) { $bar.FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::Button))) })
+  Note "buttons of the taskbar: $(($buttons | ForEach-Object { "$($_.Current.Name) [$($_.Current.AutomationId), $($_.Current.ClassName)]" }) -join ' | ')"
+  $arrow = $buttons | Where-Object { $_.Current.Name -match 'hidden icons|Notification Chevron' } | Select-Object -First 1
+  if ($arrow) {
+    $at = $arrow.Current.BoundingRectangle
+    [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
+    if (Wait-For 5 $placed) { return $true }
+    Note "the arrow at $at was clicked: $(Get-IconState $window); $([Desktop]::TrayWindows() -join ' | ')"
+  }
+  # As the switch in the settings of Windows does it.
+  foreach ($one in Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue) {
+    if ($one.GetValue('ExecutablePath') -like '*\RGB Studio.exe') { Set-ItemProperty -LiteralPath $one.PSPath IsPromoted 1; Note "$($one.PSChildName) is always shown now" }
+  }
+  [bool](Wait-For 10 $placed)
 }
 # Those of a class, wherever they are in it.
 function Get-WindowsOfClass([int]$id, $class) { [Desktop]::WindowsOf($id) | Where-Object { [Desktop]::Path($_)[0] -eq $class } }

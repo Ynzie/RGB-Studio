@@ -266,6 +266,7 @@ $parts = [ordered]@{
   }
   'the library' = {
     Open-App
+    Check 'its icon is in the tray' (Wait-For 20 { [Desktop]::HasIcon([Desktop]::TrayWindow($app.ProcessId)) }) (Get-IconState ([Desktop]::TrayWindow($app.ProcessId)))
     Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
     $cards = @(Wait-For 20 { $all = @(Get-Cards); if ($all.Count -and -not ($all | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and -not $_.picture })) { $all } })
     Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 12) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
@@ -304,6 +305,9 @@ $parts = [ordered]@{
       Check "$(Split-Path -Leaf $one) belongs to the user, who can write to it without admin rights" ($owner -eq $me -and (Test-Path "$one\smoke.txt")) $owner
       Remove-Item "$one\smoke.txt" -ErrorAction SilentlyContinue
     }
+    $logs = @(Get-ChildItem $data -Filter 'wallpaper-*.log')
+    $owners = @($logs | ForEach-Object { (Get-Acl -LiteralPath $_.FullName).Owner })
+    Check 'its log belongs to the user too' ($logs.Count -eq 1 -and $owners[0] -eq $me) "$($logs.Name -join ', '): $($owners -join ', ')"
     Start-Sleep 5
     Show-Load 'the player, with a picture' $last.Id
   }
@@ -520,6 +524,8 @@ $parts = [ordered]@{
       Stop-Desktop
       $shell = Start-Desktop
       Check "${title}: there is a new desktop" ([Desktop]::Integrity($shell) -eq 8192) "process $shell"
+      $icon = [Desktop]::TrayWindow($app.ProcessId)
+      Check "${title}: the app's icon is in the new tray" (Wait-For 20 { [Desktop]::HasIcon($icon) }) (Get-IconState $icon)
       Start-Sleep 5
       $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
       Check "${title}: it is on the new desktop" ($now -and $now.Id -ne $before.Id) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
@@ -540,7 +546,10 @@ $parts = [ordered]@{
     [void](Wait-For 60 { @(Read-Log 'app.log' | Select-Object -Skip $lines) -match ' connected:' })
     Start-Sleep 5
     Check 'no player is started' (-not (Get-Player) -and (Get-Starts) -eq $starts) "$starts starts so far"
+    $icon = [Desktop]::TrayWindow($app.ProcessId)
+    Check 'no tray has the app''s icon' ($icon -ne [IntPtr]::Zero -and -not [Desktop]::HasIcon($icon)) (Get-IconState $icon)
     [void](Start-Desktop)
+    Check 'once there is a tray, the icon is in it' (Wait-For 20 { [Desktop]::HasIcon($icon) }) (Get-IconState $icon)
     $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
     Check 'once it is there, the wallpaper of the last time is shown again' $now "process $($now.Id)"
     [void](Test-Player 'shown again')
@@ -568,10 +577,18 @@ $parts = [ordered]@{
     $process = Get-Process -Id $app.ProcessId
     [void]$process.Handle # or Windows forgets its exit code
     $lines = @(Read-Log 'app.log').Count
-    [void][Desktop]::OpenTrayMenu($app.ProcessId)
+    $icon = [Desktop]::TrayWindow($app.ProcessId)
+    Note "the icon: $(Get-IconState $icon)"
+    $shown = Show-Icon $icon
+    Check 'the icon is in the tray' $shown (Get-IconState $icon)
+    [void][Desktop]::OpenTrayMenu($icon)
     $menu = Wait-For 10 { Get-WindowsOfClass $app.ProcessId '#32768' | Where-Object { [Native]::IsWindowVisible($_) } }
     $texts = if ($menu) { Get-Texts @($menu)[0] }
-    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') ($texts -join ' | ')
+    Check 'the icon''s menu is open' ($texts -contains 'Quit RGB Studio') "$($texts -join ' | '); $([Desktop]::TrayWindows() -join ' | ')"
+    if ($texts -notcontains 'Quit RGB Studio') {
+      Save-Screenshot (Join-Path $Out 'failed-tray.png')
+      return
+    }
     $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
     $at = [Windows.Automation.AutomationElement]::FromHandle(@($menu)[0]).FindFirst('Descendants', $named).Current.BoundingRectangle
     [Native]::Click([int]($at.X + $at.Width / 2), [int]($at.Y + $at.Height / 2))
@@ -657,6 +674,15 @@ $parts = [ordered]@{
     Write-Text $secondMonitor '\\.\Display1'
     [Desktop]::TellOfMonitors()
     Check 'it is back, with another device name: so is its wallpaper' (Wait-For 30 { @(Get-Player | Where-Object { Get-WallpaperWindow $_.Id }).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
+    # The same one on both, with sound.
+    Select-Wallpaper 'Smoke Video'
+    Push-Tab 'label[for=wpMuted]'
+    $lines = { @((Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine | Where-Object { $_ -match 'run-video' }) }
+    [void](Wait-For 30 { @((& $lines) -match '--unmute').Count -and @((Read-Tab).rows | Where-Object { $_.title -eq 'Smoke Video' -and $_.state -eq 'on' }).Count -eq 2 })
+    Start-Sleep 3
+    $now = & $lines
+    Check 'one wallpaper on both: only one of the players has its sound' ($now.Count -eq 2 -and @($now -match '--unmute').Count -eq 1) ($now -join ' / ')
+    Push-Tab 'label[for=wpMuted]'
     Push-Tab '#wpStop'
     Check 'Stop all ends both' (Wait-For 20 { -not (Get-Player) }) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
     $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })
