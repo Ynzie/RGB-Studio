@@ -652,8 +652,10 @@ impl Keeper {
         if hopeless {
             self.attempt.quick = TRIES - 1;
         }
+        // The picture may have come just as it ended.
+        let unseen = shown.is_some_and(|shown| !*shown.borrow());
         // Without a picture, the time it took doesn't make it one that works.
-        let ran = if hopeless {
+        let ran = if unseen {
             Duration::ZERO
         } else {
             since.elapsed()
@@ -1473,6 +1475,28 @@ mod tests {
         rig.pick("a", None);
         rig.apply().await;
         assert_eq!((rig.state("a").as_str(), rig.running()), ("none", 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_ends_without_a_picture_has_failed_however_long_it_took() {
+        let rig = Rig::new(&["a"]);
+        rig.begin().await;
+        *lock(&rig.host.slow) = true;
+        rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+        rig.apply().await;
+        for pause in [Some(2), Some(10), None] {
+            // Longer than a quick end takes, and than a long run.
+            sleep(secs(700)).await;
+            assert_eq!(rig.state("a"), "waiting");
+            assert_eq!(rig.comes_back("a", 7).await, pause);
+        }
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
+
+        // Its picture may come just as it ends.
+        rig.players.retry("a").await;
+        sleep(secs(40)).await;
+        rig.last("a").shown.send_replace(true);
+        assert_eq!(rig.comes_back("a", 7).await, Some(2));
     }
 
     #[tokio::test(start_paused = true)]
