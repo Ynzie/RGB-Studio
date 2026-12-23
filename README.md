@@ -196,8 +196,9 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
 - **OpenRGB** (GPL-2.0, https://gitlab.com/CalcProgrammer1/OpenRGB) - the
   backend that talks to most devices. Not included here: the build downloads
   the official release, and its source is at the link.
-- **openrgb-sdk** by Mola19 (MIT, Copyright (c) 2021 Mola19) - the packet layouts
-  of the OpenRGB connection follow it.
+- **openrgb-sdk** by Mola19 (MIT, Copyright (c) 2021 Mola19) - the OpenRGB
+  connection reads and writes packets the way it does. Its license is in
+  `crates\core\src\openrgb\LICENSE-openrgb-sdk`, and beside the installed app.
 - **liquidctl** (GPL-3.0, https://github.com/liquidctl/liquidctl) - Kraken
   bucket/LCD transfer and lighting protocol.
 - **cypherxdev77/nzxt-cam-linux** (MIT) - Kraken Elite 2024 LCD protocol.

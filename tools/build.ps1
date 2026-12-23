@@ -155,6 +155,8 @@ New-Item -ItemType Directory -Force -Path $app | Out-Null
 Copy-Item $exe (Join-Path $app 'RGB Studio.exe')
 if ($Target -like '*-gnu') { Copy-Item (Join-Path $out 'WebView2Loader.dll') $app } # Microsoft's tools build it in
 foreach ($name in 'bin', 'kraken', 'peripherals') { Copy-Resources $name }
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $app (Join-Path 'resources' 'LICENSE.txt'))
+Copy-Item (Join-Path $root 'crates\core\src\openrgb\LICENSE-openrgb-sdk') (Join-Path $app (Join-Path 'resources' 'LICENSE-openrgb-sdk.txt'))
 
 if ($Installer) {
   $setup = Join-Path $dist 'RGB-Studio-Setup.exe'

@@ -11,7 +11,13 @@
 #       WebView2 setup:
 #   pwsh tools/build.ps1 -Installer -Target x86_64-pc-windows-gnu \
 #       -WithoutOpenRGB -WebView2Setup <file.exe>
+#   tools/test-installer.sh compile <nsis folder> <new setup>
+#       makes the setup once more from the script that build.ps1 has left, with
+#       the Windows makensis.exe of Tauri's own NSIS and with Windows paths. It
+#       reads some paths in another way than the one on Linux. The folder is the
+#       unpacked zip that NSIS_URL in tauri-bundler names.
 #   tools/test-installer.sh run <v1.1.1's setup> <new setup> [case ...]
+#       The cases with a full or read-only drive need root, for a small tmpfs.
 #
 # NEWER=<setup> also tries an update from <new setup> to that one.
 set -u
@@ -21,7 +27,9 @@ UNINSTALL='Software\Microsoft\Windows\CurrentVersion\Uninstall'
 WEBVIEW2='EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
 OWN_FOLDER='C:\users\root\AppData\Local\Programs\RGB Studio'
 CASES=(per-user custom-folder all-users no-uninstaller broken-uninstaller failing-uninstaller
-  hanging-uninstaller app-closes app-stays one-shortcut-deleted webview2-missing webview2-fails
+  hanging-uninstaller recovering-uninstaller app-closes app-stays one-shortcut-deleted uninstall-first
+  webview2-missing webview2-fails webview2-fails-early folder-read-only too-little-space
+  exe-in-use-briefly exe-in-use exe-late exe-never file-in-use
   first-install new-over-new new-over-new-all-users both-kinds uninstall uninstall-all-users)
 
 # Does as Microsoft's setup would, unless there is a file C:\wv-fail.
@@ -43,13 +51,55 @@ C
   rm "$source"
 }
 
+# Programs for the cases below.
+#   hold.exe <file> <seconds> [gone]: keeps others from writing the file. With
+#   "gone" it waits until the file is deleted, and makes it anew.
+#   Without arguments it just stays for a minute.
+#   third-time.exe: fails twice, then ends well.
+helpers() {
+  cat > "$WORK/hold.c" <<'C'
+#include <windows.h>
+#include <shellapi.h>
+int main(void) {
+  int count; WCHAR **args = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (count < 3) { Sleep(60000); return 0; }
+  DWORD how = OPEN_EXISTING, access = GENERIC_READ;
+  if (count > 3) {
+    WCHAR folder[MAX_PATH]; lstrcpyW(folder, args[1]);
+    *wcsrchr(folder, L'\\') = 0;
+    how = CREATE_NEW; access |= GENERIC_WRITE;
+    while (GetFileAttributesW(folder) != INVALID_FILE_ATTRIBUTES) Sleep(1);
+    CreateDirectoryW(folder, 0);
+  }
+  HANDLE file = CreateFileW(args[1], access, FILE_SHARE_READ, 0, how, 0, 0);
+  if (file == INVALID_HANDLE_VALUE) return 1;
+  CloseHandle(CreateFileW(L"C:\\held", GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0));
+  Sleep(_wtoi(args[2]) * 1000);
+  return 0;
+}
+C
+  cat > "$WORK/third-time.c" <<'C'
+#include <windows.h>
+int main(void) {
+  HANDLE file = CreateFileW(L"C:\\tries", FILE_APPEND_DATA, 0, 0, OPEN_ALWAYS, 0, 0);
+  DWORD tries = GetFileSize(file, 0), written;
+  WriteFile(file, "x", 1, &written, 0);
+  return tries < 2;
+}
+C
+  local name
+  for name in hold third-time; do
+    x86_64-w64-mingw32-gcc -O1 -s -mwindows -o "$WORK/$name.exe" "$WORK/$name.c" -lshell32 || exit 1
+  done
+}
+
 win() {
   env -i HOME=/root PATH=/usr/bin:/bin DISPLAY=:78 LC_ALL=C.UTF-8 WINEPREFIX="$PREFIX" WINEDEBUG=-all \
     WINEDLLOVERRIDES='mscoree=;mshtml=;winemenubuilder.exe=' ARGS="${ARGS:-}" "$@" 2>> "$WORK/wine.log"
 }
 
 # A Windows path as one of this system.
-unix() { local p=${1#C:}; echo "$PREFIX/drive_c${p//\\//}"; }
+unix() { local p=${1#?:}; local drive=${1%%:*}; echo "$PREFIX/drive_${drive,}${p//\\//}"; }
 
 # setup <file> <arguments>: runs it as another program would, arguments as they are.
 setup() {
@@ -135,6 +185,8 @@ new_version() { # folder, hive, version
   local version=${3:-$VERSION}
   check "exe is $version" test "$(exiftool -s3 -ProductVersion "$folder/RGB Studio.exe" 2>/dev/null)" = "$version"
   local file
+  cmp -s "$ROOT/LICENSE" "$folder/resources/LICENSE.txt" || fail "resources/LICENSE.txt"
+  cmp -s "$ROOT/crates/core/src/openrgb/LICENSE-openrgb-sdk" "$folder/resources/LICENSE-openrgb-sdk.txt" || fail "resources/LICENSE-openrgb-sdk.txt"
   for file in bin/sensors.ps1 kraken/nzxt_kraken.py kraken/monsgeek_he.py peripherals/logi_hidpp.py; do
     cmp -s "$ROOT/$file" "$folder/resources/$file" || fail "resources/$file"
   done
@@ -149,7 +201,7 @@ new_version() { # folder, hive, version
   check "app was started" wait_for running 'RGB Studio.exe'
 }
 only_new_files() {
-  local left; left=$(cd "$(unix "$1")" && find . -type f | grep -Ev '^\./(RGB Studio\.exe|WebView2Loader\.dll|uninstall\.exe|resources/(bin/sensors\.ps1|kraken/(nzxt_kraken|monsgeek_he)\.py|peripherals/logi_hidpp\.py))$')
+  local left; left=$(cd "$(unix "$1")" && find . -type f | grep -Ev '^\./(RGB Studio\.exe|WebView2Loader\.dll|uninstall\.exe|resources/(LICENSE(-openrgb-sdk)?\.txt|bin/sensors\.ps1|kraken/(nzxt_kraken|monsgeek_he)\.py|peripherals/logi_hidpp\.py))$')
   check "nothing of the old app left" test -z "$left"
 }
 own_links() { check "desktop shortcut" link_leads_to "$desktop" "$1"; check "start menu shortcut" link_leads_to "$menu" "$1"; }
@@ -211,6 +263,15 @@ case_hanging-uninstaller() {
   check "it doesn't run any more" no running old-uninstaller.exe
 }
 run_hidden() { win wine "$@" >/dev/null 2>&1 & }
+case_recovering-uninstaller() {
+  old_version "$OWN_FOLDER"
+  cp "$WORK/third-time.exe" "$(unix "$OWN_FOLDER\\Uninstall RGB Studio.exe")"
+  update
+  new_version "$OWN_FOLDER" HKCU; own_links "$OWN_FOLDER"
+  check "tried three times" test "$(stat -c %s "$PREFIX/drive_c/tries")" = 3
+  check "said so" log_has 'its uninstaller failed (1), trying again'
+  check "went on after the third" log_has 'removed v1.1.1'
+}
 case_app-closes() { # as it does in an update
   old_version "$OWN_FOLDER"
   stand_for ping.exe "$(unix "$OWN_FOLDER\\RGB Studio.exe")"
@@ -247,6 +308,17 @@ case_one-shortcut-deleted() {
   check "still away" test ! -e "$desktop"
   check "start menu shortcut stays" link_leads_to "$menu" "$OWN_FOLDER"
 }
+case_uninstall-first() { # what "Uninstall before installing" on a page does
+  setup "$NEW" /S
+  setup "$NEW" /P # over the same version, without a click: that uninstalls it first
+  check "installer ended well" test $? = 0
+  check "exe is $VERSION" test "$(exiftool -s3 -ProductVersion "$(unix "$OWN_FOLDER")/RGB Studio.exe")" = "$VERSION"
+  own_links "$OWN_FOLDER"
+  rm "$desktop"
+  setup "$NEW" /P
+  check "deleted desktop shortcut stays away" test ! -e "$desktop"
+  check "start menu shortcut stays" link_leads_to "$menu" "$OWN_FOLDER"
+}
 no_webview2() { win wine reg delete "HKLM\\Software\\WOW6432Node\\Microsoft\\$WEBVIEW2" /f /reg:64 >/dev/null; }
 case_webview2-missing() {
   no_webview2
@@ -260,13 +332,107 @@ case_webview2-fails() {
   no_webview2
   touch "$PREFIX/drive_c/wv-fail"
   old_version "$OWN_FOLDER"
-  stand_for notepad.exe "$(unix "$OWN_FOLDER\\RGB Studio.exe")" # starts faster and says nothing
+  refused "$OWN_FOLDER"
+}
+case_webview2-fails-early() { # while the app is still closing
+  no_webview2
+  touch "$PREFIX/drive_c/wv-fail"
+  old_version "$OWN_FOLDER"
+  cp "$WORK/hold.exe" "$(unix "$OWN_FOLDER\\RGB Studio.exe")"
+  run_hidden "$OWN_FOLDER\\RGB Studio.exe" "$OWN_FOLDER\\resources\\app.asar" 5
+  wait_for test -e "$PREFIX/drive_c/held" || fail "the stand-in didn't start"
   setup "$NEW" '/S --force-run'
   check "installer says it failed" test $? != 0
-  check "v1.1.1 is still whole" test -f "$(unix "$OWN_FOLDER\\resources\\app.asar")" -a -f "$(unix "$OWN_FOLDER\\Uninstall RGB Studio.exe")"
+  check "waited for the old one to end" log_has 'waiting for RGB Studio to close'
+  check "only the new one runs" test "$(pgrep -fc '^[A-Z]:\\.*RGB Studio.exe')" = 1 -a -z "$(pgrep -f 'app.asar')"
+}
+
+# The installer stops before it has changed anything.
+refused() { # folder
+  cp "$WORK/hold.exe" "$(unix "$1\\RGB Studio.exe")" 2>/dev/null # starts faster and says nothing
+  setup "$NEW" '/S --force-run'
+  check "installer says it failed" test $? != 0
+  check "v1.1.1 is still whole" test -f "$(unix "$1\\resources\\app.asar")" -a -f "$(unix "$1\\Uninstall RGB Studio.exe")"
   check "its entry is still there" test "$(entries | grep -c 1.1.1)" = 1
   check "its shortcuts are still there" test -f "$desktop" -a -f "$menu"
   check "it was started again" wait_for running 'RGB Studio.exe'
+  check "doesn't say it is installed" no log_has 'installed, RGB Studio.exe'
+}
+# A drive of its own, D:, with v1.1.1 on it.
+small_drive() {
+  DRIVE=$WORK/drive
+  mkdir -p "$DRIVE"
+  mount -t tmpfs -o size=700m tmpfs "$DRIVE" || { fail "can't make a drive (not root?)"; return 1; }
+  ln -s "$DRIVE" "$PREFIX/dosdevices/d:"
+  ln -s "$DRIVE" "$PREFIX/drive_d" # for unix()
+  old_version 'D:\RGB Studio' '/D=D:\RGB Studio'
+  cp "$WORK/hold.exe" "$DRIVE/RGB Studio/RGB Studio.exe"
+}
+no_drive() { win wineserver -k; sleep 1; umount "$DRIVE"; DRIVE=; }
+case_folder-read-only() {
+  small_drive || return
+  mount -o remount,ro "$DRIVE"
+  refused 'D:\RGB Studio'
+  check "said so" log_has "can't write to D:\\RGB Studio, nothing was changed"
+  no_drive
+}
+case_too-little-space() {
+  small_drive || return
+  local free; free=$(df --output=avail -m "$DRIVE" | tail -1)
+  fallocate -l $((free - 5))M "$DRIVE/full"
+  refused 'D:\RGB Studio'
+  check "said so" log_has 'MB are needed, nothing was changed'
+  no_drive
+}
+
+hold() {
+  cp "$WORK/hold.exe" "$PREFIX/drive_c/"
+  rm -f "$PREFIX/drive_c/held"
+  run_hidden 'C:\hold.exe' "$@"
+}
+held() { wait_for test -e "$PREFIX/drive_c/held" || fail "the file isn't held"; }
+failed_late() { # after the old version was removed
+  setup "$NEW" '/S --force-run'
+  check "installer says it failed" test $? != 0
+  check "says what couldn't be copied" log_has "couldn't be copied: $1"
+  check "doesn't say it is installed" no log_has 'installed, RGB Studio.exe'
+}
+case_exe-in-use-briefly() {
+  setup "$NEW" /S
+  hold "$OWN_FOLDER\\RGB Studio.exe" 4; held
+  update
+  new_version "$OWN_FOLDER" HKCU; own_links "$OWN_FOLDER"
+  check "waited" log_has 'waiting for another program to let go of RGB Studio.exe'
+}
+case_exe-in-use() {
+  old_version "$OWN_FOLDER"
+  cp "$WORK/hold.exe" "$(unix "$OWN_FOLDER\\RGB Studio.exe")"
+  hold "$OWN_FOLDER\\RGB Studio.exe" 120; held
+  refused "$OWN_FOLDER"
+  check "said so" log_has 'RGB Studio.exe is in use by another program, nothing was changed'
+}
+case_exe-late() { # in use from when the old version is gone, for a moment
+  old_version "$OWN_FOLDER"
+  hold "$OWN_FOLDER\\RGB Studio.exe" 5 gone
+  update
+  held
+  new_version "$OWN_FOLDER" HKCU; only_new_files "$OWN_FOLDER"; own_links "$OWN_FOLDER"
+  check "tried again" log_has 'not copied yet, trying again: RGB Studio.exe'
+}
+case_exe-never() {
+  old_version "$OWN_FOLDER"
+  hold "$OWN_FOLDER\\RGB Studio.exe" 120 gone
+  failed_late 'RGB Studio.exe'
+  held
+  check "shortcuts are still there" test -f "$desktop" -a -f "$menu"
+}
+case_file-in-use() { # one beside the exe
+  setup "$NEW" /S
+  touch -d 2020-01-01 "$(unix "$OWN_FOLDER\\resources\\kraken\\nzxt_kraken.py")" # of another version
+  hold "$OWN_FOLDER\\resources\\kraken\\nzxt_kraken.py" 120; held
+  rm "$data/install.log"
+  failed_late 'resources\kraken'
+  check "app was started all the same" wait_for running 'RGB Studio.exe'
 }
 case_first-install() {
   update
@@ -331,6 +497,31 @@ case_uninstall-all-users() {
   uninstalled "$folder"
 }
 
+compile() { # nsis folder, file to make
+  local nsis out; nsis=$(realpath "$1"); out=$(realpath -m "$2")
+  ROOT=$(cd "$(dirname "$0")/.." && pwd)
+  local script=$ROOT/target/x86_64-pc-windows-gnu/release/nsis/x64
+  WORK=$(mktemp -d); PREFIX=$WORK/prefix
+  trap 'win wineserver -k; rm -rf "$WORK"' EXIT
+  cp -r "$script" "$WORK/script"
+  # The paths as they are when it is made on Windows.
+  python3 -I - "$WORK/script/installer.nsi" <<'P'
+import os, re, sys
+text = open(sys.argv[1], encoding="utf-8-sig").read()
+def windows(found):
+    path = found.group(1)
+    if not os.path.exists(path): return found.group(0) # a switch
+    return '"Z:' + os.path.normpath(path).replace("/", "\\") + '"'
+text = re.sub('"(/[^"]*)"', windows, text)
+open(sys.argv[1], "w", encoding="utf-8-sig").write(text)
+P
+  win wineboot -i >/dev/null 2>&1; win wineserver -w
+  (cd "$WORK/script" && win wine "$nsis/makensis.exe" /V2 /INPUTCHARSET UTF8 installer.nsi) \
+    || { cat "$WORK/wine.log"; echo "FAILED"; exit 1; }
+  cp "$WORK/script/nsis-output.exe" "$out"
+  echo "Made $out"
+}
+
 run() {
   OLD=$(realpath "$1"); NEW=$(realpath "$2"); shift 2
   [ -n "${NEWER:-}" ] && NEWER=$(realpath "$NEWER")
@@ -339,7 +530,9 @@ run() {
   WORK=$(mktemp -d); BASE=$WORK/base; PREFIX=$BASE
   Xvfb :78 -screen 0 1280x900x24 -nolisten tcp >/dev/null 2>&1 &
   local display=$! bad=()
-  trap 'win wineserver -k; kill '"$display"'; rm -rf "$WORK"' EXIT
+  DRIVE=
+  trap 'win wineserver -k; kill '"$display"'; [ -z "$DRIVE" ] || umount "$DRIVE"; rm -rf "$WORK"' EXIT
+  helpers
 
   echo "Making a fresh Windows folder..."
   win wineboot -i >/dev/null 2>&1; win wineserver -w
@@ -359,6 +552,7 @@ run() {
     [ -f "$data/install.log" ] && iconv -f utf-16 -t utf-8 "$data/install.log" | sed 's/^/    | /'
     [ $failed = 0 ] || bad+=("$name")
     win wineserver -k; sleep 1
+    [ -z "$DRIVE" ] || no_drive
   done
   echo
   if [ ${#bad[@]} = 0 ]; then echo "All passed."; else echo "Failed: ${bad[*]}"; exit 1; fi
@@ -366,6 +560,7 @@ run() {
 
 case "${1:-}" in
   stand-in) stand_in "$2" ;;
+  compile) compile "$2" "$3" ;;
   run) shift; run "$@" ;;
   *) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
 esac
