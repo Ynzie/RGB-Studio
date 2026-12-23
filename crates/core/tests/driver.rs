@@ -112,8 +112,27 @@ fn unavailable(reason: &'static str) -> (Driver, Arc<Mutex<Vec<Instant>>>) {
 }
 
 fn alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let mut list = std::process::Command::new("tasklist");
+        let filter = format!("PID eq {pid}");
+        let list = list.args(["/nh", "/fo", "csv", "/fi", &filter]).output();
+        let list = String::from_utf8_lossy(&list.unwrap().stdout).into_owned();
+        return list.contains(&format!("\"{pid}\""));
+    }
     // A process that has ended but wasn't waited for still has a folder.
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
+
+fn kill(pid: u32) {
+    let pid = pid.to_string();
+    // Git for Windows has a "kill" too, but it only knows its own programs.
+    let (program, args) = if cfg!(windows) {
+        ("taskkill", ["/f", "/pid", &pid])
+    } else {
+        ("kill", ["-s", "KILL", &pid])
+    };
+    let done = std::process::Command::new(program).args(args).status();
+    assert!(done.unwrap().success(), "{pid} was not killed");
 }
 
 // ---------- one driver ----------
@@ -270,15 +289,14 @@ async fn a_killed_driver_fails_its_request_and_starts_again() {
     let (killed, other) = (Echo::new(KRAKEN, &[]), Echo::new(MOUSE, &[]));
     killed.ask(json!({"n": 0})).await.unwrap();
     other.ask(json!({"n": 0})).await.unwrap();
-    let pid = killed.pid.load(Ordering::SeqCst).to_string();
+    let pid = killed.pid.load(Ordering::SeqCst);
+    assert!(alive(pid));
     let (waiting, _) = tokio::join!(killed.ask(json!({"delay": 20})), async {
         until("read", || killed.log().len() == 3).await;
-        std::process::Command::new("kill")
-            .args(["-9", &pid])
-            .status()
-            .unwrap();
+        kill(pid);
     });
     assert_eq!(waiting.unwrap_err(), "Kraken driver process exited");
+    assert!(!alive(pid));
     assert_eq!(other.ask(json!({"n": 1})).await.unwrap()["echo"]["n"], 1);
     assert_eq!(killed.ask(json!({"n": 2})).await.unwrap()["echo"]["n"], 2);
 }
