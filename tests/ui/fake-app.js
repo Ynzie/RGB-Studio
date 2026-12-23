@@ -144,6 +144,24 @@ function wallpapers() {
   };
 }
 
+// An item in Steam's own list, as the app hands it on.
+const found = (id, title, kind, more = {}) => (
+  { id, title, kind, picture: `https://images.steamusercontent.com/ugc/${id}/`, subscribers: 12345, size: 36 * 1048576, adult: false, ...more });
+const manyFound = (n) => Array.from({ length: n }, (_, i) => found(String(5001 + i), 'Item ' + (1001 + i), ['scene', 'video', 'web'][i % 3]));
+
+function steam() {
+  const items = manyFound(75);
+  items[1] = found('1001', 'Forest Rain', 'scene'); // subscribed to
+  items[2] = found('1005', 'Lost Harbor', 'scene'); // still on its way
+  return {
+    items,
+    aPage: 30,
+    sends: {},      // how many items a page really has, where it is fewer: { page: n }
+    next: [],       // the next answers, if they are others: { ok: false, error, unreadable }
+    noSteam: null,  // why Steam doesn't open
+  };
+}
+
 // Everything new for each page. `change` alters it before the page sees it.
 function appData(change = () => {}) {
   const devices = [
@@ -170,7 +188,7 @@ function appData(change = () => {}) {
     lcd: { on: false, media: { type: 'gif', path: GIF }, showMedia: true, intervalMs: 3000 },
     layout: structuredClone(LAYOUT), brightness: 65, orientation: 90,
     profiles: { Night: {}, Gaming: {} },
-    mice: [mouse()], keyboard: keyboard(), picks: PICTURE, wallpapers: wallpapers(),
+    mice: [mouse()], keyboard: keyboard(), picks: PICTURE, wallpapers: wallpapers(), steam: steam(),
   };
   change(data);
   return { ...data, effects: effects.listEffects(), commands: commands(), permissions: PERMISSIONS };
@@ -355,6 +373,32 @@ function fakeTauri(d) {
     },
   });
 
+  // ---- Steam's Workshop, as app/src/workshop.rs does it ----
+  const { steam } = d;
+  const playable = (id) => { const item = w.items.find((x) => idOf(x.path) === id && !x.trouble); return item ? item.path : null; };
+  Object.assign(answers, {
+    workshop_browse: ({ query: q }) => {
+      if (steam.next.length) return steam.next.shift();
+      const words = q.search.toLowerCase();
+      const all = steam.items.filter((x) => x.title.toLowerCase().includes(words) && (!q.kind || x.kind === q.kind) && (q.adult || !x.adult));
+      if (q.sort === 'newest') all.reverse();
+      const items = all.slice((q.page - 1) * steam.aPage, q.page * steam.aPage).slice(0, steam.sends[q.page]);
+      return { ok: true, page: q.page, pages: Math.ceil(all.length / steam.aPage), count: all.length,
+        items: items.map(({ adult, ...x }) => ({ ...x, path: playable(x.id) })) };
+    },
+    workshop_open: () => (steam.noSteam ? no(steam.noSteam) : fine),
+  });
+  // Steam has downloaded one.
+  app.download = (id) => {
+    const { title, kind } = steam.items.find((x) => x.id === id);
+    const path = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\' + id;
+    const item = { path, title, kind, preview: null, workshop: true, trouble: null };
+    w.items = [...w.items.filter((x) => x.path !== path), item];
+    return path;
+  };
+  // What was opened in Steam is there, or isn't waited for any more.
+  app.arrived = (id, there = true) => app.emit('workshop-arrived', { id, path: there ? app.download(id) : null });
+
   // What Tauri itself refuses: unknown or forbidden commands, and arguments
   // that are missing or of the wrong type.
   const PLUGINS = { 'plugin:window|start_dragging': 'core:window:allow-start-dragging',
@@ -402,6 +446,7 @@ const SQUARE = Buffer.from(
 // Pictures and the GIF search, for a page or a whole browser context.
 async function outside(target) {
   await target.route('http://asset.localhost/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
+  await target.route('https://images.steamusercontent.com/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
   await target.route('https://media.giphy.com/**', (r) => r.fulfill({ body: SQUARE, contentType: 'image/svg+xml' }));
   await target.route('https://api.giphy.com/**', (r) => {
     const one = (id) => ({ id, title: 'GIF ' + id, images: Object.fromEntries(['original', 'fixed_width_small', 'fixed_width_downsampled']
@@ -411,4 +456,4 @@ async function outside(target) {
   });
 }
 
-module.exports = { newMouse, serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };
+module.exports = { newMouse, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };

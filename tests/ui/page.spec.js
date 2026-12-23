@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { chromium } = require('playwright');
-const { newMouse, serve, appData, fakeTauri, outside, workshop, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
+const { newMouse, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
 
 const UI = path.join(__dirname, '../../ui');
 let server, browser;
@@ -1920,5 +1920,602 @@ describe('wallpapers', () => {
       return performance.now() - start;
     });
     assert.ok(took < 500, `${took} ms`);
+  });
+
+  // ---- Browse Workshop ----
+  describe('browsing the Workshop', () => {
+    const TOO_MANY = 'Steam says there were too many requests. Try again in a minute.';
+    const DIFFERENT = "Steam's Workshop page isn't what RGB Studio expects, so it can't be shown here.";
+    const view = (page, v) => page.click(`#wpView button[data-v="${v}"]`);
+    // Opens the view, and waits for its first cards or for what it says instead.
+    // A picture that is given back while it still loads is broken off.
+    async function browse(t, change, more) {
+      const page = await tab(t, (w, d) => change && change(d.steam, w, d), { expected: ['failed: https://images.steamusercontent.com/'], ...more });
+      await view(page, 'browse');
+      await until(page, () => document.querySelector('#wbGrid .wp-card') || app.held.workshop_browse || app.late.workshop_browse
+        || (document.querySelector('#wbFoot').textContent && !/^Loading/.test(document.querySelector('#wbFoot').textContent)));
+      return page;
+    }
+    const asked = async (page) => (await calls(page, 'workshop_browse')).map((c) => c.query);
+    const opened = async (page) => (await calls(page, 'workshop_open')).map((c) => c.id);
+    const found = (page) => page.locator('#wbGrid .wp-title').allTextContents();
+    const item = (page, title) => page.locator('#wbGrid .wp-card', { has: page.locator('.wp-title', { hasText: new RegExp(`^${title}$`) }) });
+    const foot = (page) => text(page, '#wbFoot');
+    const cards = (page, n) => until(page, (m) => document.querySelectorAll('#wbGrid .wp-card').length === m, n);
+    const footIs = (page, start) => until(page, (s) => document.querySelector('#wbFoot').textContent.startsWith(s), start);
+    const badgeIs = (page, title, wanted) => until(page, ([name, w]) => {
+      const card = [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.querySelector('.wp-title').textContent === name);
+      return ((card.querySelector('.wp-badge') || {}).textContent || null) === w;
+    }, [title, wanted]);
+    const scroll = (page, top) => page.evaluate((y) => { document.querySelector('#wbGrid').scrollTop = y; }, top);
+    const END = 1e6;
+    // Until the page has seen what has just happened, scrolling too.
+    const settled = (page) => page.evaluate(() => new Promise((done) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done)));
+    }));
+    // Answers the nth question that is held back.
+    const answer = (page, n) => page.evaluate((i) => app.held.workshop_browse[i](), n);
+    const away = (page, hidden) => page.evaluate((h) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    // From now on time only passes with clock.runFor().
+    const stopClock = async (page) => { await page.clock.install({ time: 0 }); await page.clock.pauseAt(1000); };
+    const FIRST = { search: '', sort: 'trend', kind: null, adult: false, page: 1 };
+
+    test('Steam is asked when Browse is opened, and its items are shown in its order', async (t) => {
+      const page = await tab(t, (w, d) => {
+        const { items } = d.steam;
+        Object.assign(items[0], { subscribers: 999, size: 5 * 1048576 / 2 });
+        Object.assign(items[1], { subscribers: 1000, size: 1024 ** 3 * 1.5 });
+        Object.assign(items[2], { subscribers: 999960, size: 1 });
+        Object.assign(items[3], { subscribers: 1, size: 0, kind: null });
+        items[4].subscribers = 2345678;
+      });
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 0);
+      assert.deepEqual(await page.locator('#wpView button').allTextContents(), ['My wallpapers', 'Browse Workshop']);
+      assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), ['My wallpapers']);
+      await view(page, 'browse');
+      await cards(page, 30);
+      assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), ['Browse Workshop']);
+      assert.ok(!await page.isVisible('#wpGrid') && !await page.isVisible('#wpSearch'));
+      assert.deepEqual(await asked(page), [FIRST]);
+      assert.deepEqual((await found(page)).slice(0, 5), ['Item 1001', 'Forest Rain', 'Lost Harbor', 'Item 1004', 'Item 1005']);
+      const facts = await page.locator('#wbGrid .wp-card').evaluateAll((all) => all.slice(0, 6).map((c) => [...c.querySelectorAll('.wp-kind')].map((k) => k.textContent)));
+      assert.deepEqual(facts, [['Scene \u00b7 2.5 MB', '999 subscribers'], ['Scene \u00b7 1.5 GB', '1k subscribers'], ['Scene \u00b7 0.1 MB', '1M subscribers'],
+        ['Other', '1 subscriber'], ['Video \u00b7 36 MB', '2.3M subscribers'], ['Web page \u00b7 36 MB', '12.3k subscribers']]);
+      await until(page, () => document.querySelector('#wbGrid img').complete);
+      assert.equal(await page.locator('#wbGrid img').first().getAttribute('src'), 'https://images.steamusercontent.com/ugc/5001/');
+      assert.equal(await page.locator('#wbGrid img').first().getAttribute('loading'), 'lazy');
+      // One that is there says so. One that is only half there doesn't.
+      assert.deepEqual(await page.locator('#wbGrid .wp-badge').allTextContents(), ['Play']);
+      await badgeIs(page, 'Forest Rain', 'Play');
+    });
+
+    test('scrolling near the end asks for the next page once, until the last', async (t) => {
+      const page = await browse(t, (steam) => { steam.sends = { 1: 28 }; });
+      await cards(page, 28);
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await page.evaluate(() => app.hold('workshop_browse'));
+      await scroll(page, END);
+      await footIs(page, 'Loading');
+      for (const top of [0, END, 0, END]) { await scroll(page, top); await settled(page); }
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2]);
+      await page.evaluate(() => app.release('workshop_browse'));
+      await cards(page, 58);
+      await scroll(page, END);
+      await cards(page, 73);
+      await footIs(page, "That's all");
+      for (const top of [0, END]) { await scroll(page, top); await settled(page); }
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2, 3]);
+    });
+
+    test('a tall window is filled without scrolling, and no further', async (t) => {
+      const page = await browse(t, (steam) => { steam.items = manyFound(600); }, { viewport: { width: 2560, height: 1400 } });
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length >= 90 && !document.querySelector('#wbFoot').textContent);
+      await settled(page);
+      const screens = await page.evaluate(() => document.querySelector('#wbGrid').scrollHeight / document.querySelector('#wbGrid').clientHeight);
+      assert.ok(screens > 2 && screens < 3, `${screens} screens`);
+      assert.equal(await count(page, 'workshop_browse'), (await found(page)).length / 30);
+    });
+
+    test('an item that moves on to the next page is not shown twice', async (t) => {
+      const page = await browse(t);
+      await page.evaluate((more) => app.data.steam.items.unshift(...more), manyFound(3).map((x, i) => ({ ...x, id: '700' + i, title: 'New ' + i })));
+      await scroll(page, END);
+      await cards(page, 57);
+      const all = await found(page);
+      assert.equal(new Set(all).size, 57);
+      assert.equal(all[30], 'Item 1031');
+    });
+
+    test('empty pages further down are passed over, but not one after the other', async (t) => {
+      const page = await browse(t, (steam) => { steam.items = manyFound(240); steam.sends = { 2: 0, 4: 0, 5: 0, 6: 0, 7: 0 }; });
+      await scroll(page, END);
+      await cards(page, 60); // page 2 is empty, 3 isn't
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2, 3]);
+      await scroll(page, END);
+      await page.waitForSelector('#wbFoot button');
+      for (const top of [0, END]) { await scroll(page, top); await settled(page); }
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2, 3, 4, 5]);
+      await page.click('#wbFoot button:text-is("Look further")');
+      await until(page, () => app.count('workshop_browse') === 7);
+      await page.waitForSelector('#wbFoot button');
+      await page.click('#wbFoot button');
+      await cards(page, 90);
+      await footIs(page, "That's all");
+      assert.equal(await count(page, 'workshop_browse'), 8);
+    });
+
+    test('nothing found is said, whatever Steam counts', async (t) => {
+      const page = await browse(t);
+      await page.fill('#wbSearch', '<b>nope</b>');
+      await footIs(page, 'Nothing in the Workshop matches \u201c<b>nope</b>\u201d.');
+      assert.equal(await page.locator('#wbFoot b, #wbFoot button').count(), 0);
+      for (const more of [{ pages: 1, count: 1 }, { pages: 9, count: 270 }]) {
+        await page.evaluate((m) => app.data.steam.next.push({ ok: true, items: [], page: 1, ...m }), more);
+        const before = await count(page, 'workshop_browse');
+        await page.click(`#wbKind button[data-v="${more.pages === 1 ? 'web' : 'scene'}"]`);
+        await until(page, (n) => app.count('workshop_browse') > n, before);
+        await footIs(page, 'Nothing in the Workshop matches');
+        await settled(page);
+        assert.equal(await count(page, 'workshop_browse'), before + 1);
+      }
+      await page.evaluate(() => { app.data.steam.items = []; });
+      await page.fill('#wbSearch', '');
+      await footIs(page, 'The Workshop has nothing of this kind.');
+    });
+
+    test('typing asks once, 400 ms after the last letter', async (t) => {
+      const page = await browse(t);
+      await scroll(page, 300);
+      await stopClock(page);
+      await page.focus('#wbSearch');
+      for (const letter of 'ITEM 103') { await page.keyboard.press(letter === ' ' ? 'Space' : letter); await page.clock.fastForward(200); }
+      await page.clock.runFor(199);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await scroll(page, END); // the old list doesn't go on either
+      await page.clock.runFor(1);
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 10);
+      assert.deepEqual((await asked(page)).slice(1), [{ ...FIRST, search: 'ITEM 103' }]);
+      assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 0);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wbSearch');
+      await page.clock.fastForward(5000);
+      assert.equal(await count(page, 'workshop_browse'), 2);
+    });
+
+    test('an old answer never shows under a new search', async (t) => {
+      const page = await browse(t);
+      await page.evaluate(() => app.hold('workshop_browse'));
+      await scroll(page, END);
+      await until(page, () => app.count('workshop_browse') === 2);
+      // Page 2 of the old list comes while something is typed.
+      await stopClock(page);
+      await page.fill('#wbSearch', 'Item 104');
+      await answer(page, 0);
+      await page.clock.runFor(399);
+      assert.equal((await found(page)).length, 30);
+      await page.clock.runFor(1);
+      assert.deepEqual(await found(page), []);
+      assert.match(await foot(page), /^Loading/);
+      await page.fill('#wbSearch', 'Item 105');
+      await page.clock.runFor(400);
+      await until(page, () => app.count('workshop_browse') === 4);
+      // The newer question is answered first, then the older one: dropped, or with a list.
+      await answer(page, 2);
+      await cards(page, 10);
+      await page.evaluate(() => app.data.steam.next.push({ ok: false, error: 'Something else was searched for since.', unreadable: false }));
+      await answer(page, 1);
+      await page.click('#wbKind button[data-v="video"]');
+      await page.click('#wbKind button[data-v="all"]');
+      await until(page, () => app.count('workshop_browse') === 6);
+      await answer(page, 3); // of all kinds before
+      await page.evaluate(() => new Promise((done) => queueMicrotask(done)));
+      assert.match(await foot(page), /^Loading/);
+      assert.deepEqual(await found(page), []);
+      await answer(page, 4);
+      await cards(page, 10);
+      assert.ok((await found(page)).every((title) => title.startsWith('Item 105')));
+      assert.doesNotMatch(await text(page, '#wpBrowse'), /searched for since/);
+    });
+
+    test('a dropped question that was the newest leaves a way on, without a word about it', async (t) => {
+      const sentence = /const REPLACED: &str = "(.*)";/.exec(fs.readFileSync(path.join(UI, '../app/src/workshop.rs'), 'utf8'))[1];
+      const page = await tab(t, (w, d) => d.steam.next.push({ ok: false, error: sentence, unreadable: false }));
+      await view(page, 'browse');
+      await page.waitForSelector('#wbFoot button');
+      assert.equal(await foot(page), 'Look further');
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await page.click('#wbFoot button');
+      await cards(page, 30);
+    });
+
+    test('sorting, kind and adult content ask anew from the first page', async (t) => {
+      const page = await browse(t, (steam) => { steam.items[4].adult = true; });
+      const HINT = "Steam leaves some of it out for those who aren't signed in, and RGB Studio isn't.";
+      assert.deepEqual(await page.locator('#wbSort option').allTextContents(), ['Popular this week', 'Top rated', 'Newest', 'Most subscribed']);
+      assert.deepEqual(await page.locator('#wbKind button').allTextContents(), ['All', 'Scenes', 'Videos', 'Web']);
+      assert.ok(!await checked(page, '#wbAdult'));
+      assert.ok(!(await found(page)).includes('Item 1005'));
+      assert.equal(await page.getAttribute('label[for="wbAdult"]', 'title'), HINT);
+      const anew = async (what, act, wanted) => {
+        await scroll(page, END);
+        await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length > 40 || /^That/.test(document.querySelector('#wbFoot').textContent));
+        const before = await count(page, 'workshop_browse');
+        await act();
+        await until(page, (n) => app.count('workshop_browse') > n && document.querySelector('#wbGrid .wp-card'), before);
+        assert.deepEqual((await asked(page))[before], { ...FIRST, ...wanted }, what);
+        assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 0, what);
+      };
+      await anew('sort', () => page.selectOption('#wbSort', 'newest'), { sort: 'newest' });
+      assert.equal((await found(page))[0], 'Item 1075');
+      await anew('kind', () => page.click('#wbKind button[data-v="web"]'), { sort: 'newest', kind: 'web' });
+      assert.deepEqual(await page.locator('#wbKind [aria-pressed="true"]').allTextContents(), ['Web']);
+      await page.click('#wbKind button[data-v="all"]');
+      await page.selectOption('#wbSort', 'trend');
+      await cards(page, 30);
+      await anew('adult', () => flip(page, '#wbAdult'), { adult: true });
+      assert.ok((await found(page)).includes('Item 1005'));
+      assert.equal(await text(page, '#wbAdultHint'), HINT);
+      assert.ok(await page.isVisible('#wbAdultHint'));
+      assert.deepEqual(await calls(page, 'settings_set'), [{ partial: { workshopAdult: true } }]);
+      await page.focus('#wbAdult');
+      await page.keyboard.press('Space');
+      await until(page, () => app.count('settings_set') === 2);
+      assert.ok(!await page.isVisible('#wbAdultHint'));
+    });
+
+    test('"Show adult content" is remembered, also if the settings come late', async (t) => {
+      const page = await browse(t, (steam, w, d) => { d.settings.workshopAdult = true; });
+      assert.ok(await checked(page, '#wbAdult'));
+      assert.deepEqual(await asked(page), [{ ...FIRST, adult: true }]);
+      const late = await browse(t, (steam, w, d) => { d.settings.workshopAdult = true; }, { early: () => app.hold('app_attach') });
+      assert.deepEqual(await asked(late), [FIRST]);
+      await late.evaluate(() => app.release('app_attach'));
+      await until(late, () => app.count('workshop_browse') === 2);
+      assert.deepEqual((await asked(late))[1], { ...FIRST, adult: true });
+      assert.equal(await count(late, 'settings_set'), 0);
+    });
+
+    test('a click opens Steam, and what has arrived plays with the next one', async (t) => {
+      const page = await browse(t, (steam, w, d) => two(d));
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      await page.evaluate(() => app.hold('workshop_open'));
+      await one.dblclick();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      assert.equal(await one.getAttribute('aria-disabled'), 'true');
+      await page.evaluate(() => app.release('workshop_open'));
+      await settled(page);
+      await one.dblclick({ force: true }); // Steam is open now, and it waits
+      await settled(page);
+      assert.deepEqual(await opened(page), ['5005']);
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      // It is waited for under another search as well.
+      await page.click('#wbKind button[data-v="scene"]');
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
+      await page.click('#wbKind button[data-v="all"]');
+      await cards(page, 30);
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+
+      await page.evaluate(() => app.arrived('5005'));
+      await badgeIs(page, 'Item 1005', 'Play');
+      assert.equal(await one.getAttribute('aria-disabled'), null);
+      await until(page, () => [...document.querySelectorAll('#wpGrid .wp-title')].some((x) => x.textContent === 'Item 1005'));
+      assert.equal(await count(page, 'wallpapers_scan'), 0);
+      // On the chosen monitor, as in My wallpapers.
+      await chip(page, 2);
+      await one.click();
+      const PATH = workshop('5005', '', 'video').path;
+      await nowIs(page, ['Item 1005 | Starting\u2026']);
+      await badgeIs(page, 'Item 1005', 'Starting\u2026');
+      assert.deepEqual(await picks(page), [{ monitorId: RIGHT.id, path: PATH }]);
+      await state(page, 'playing');
+      await badgeIs(page, 'Item 1005', 'Playing');
+      assert.deepEqual(await page.locator('#wbGrid .on .wp-title').allTextContents(), ['Item 1005']);
+      await state(page, 'failed', 'It broke.');
+      await badgeIs(page, 'Item 1005', 'Failed');
+      assert.deepEqual(await now(page), ['Item 1005 | Failed: It broke.']);
+      await page.click('#wpStop');
+      await badgeIs(page, 'Item 1005', 'Play');
+      assert.deepEqual(await opened(page), ['5005']);
+      // The app refuses to play one: said here too.
+      await page.evaluate(() => { app.rejects.wallpapers_pick = 'This one is gone, or its drive is.'; });
+      await one.click();
+      await until(page, () => $('#wpMsg').textContent === 'Could not play Item 1005: This one is gone, or its drive is.');
+      assert.ok(await page.isVisible('#wpMsg'));
+    });
+
+    test('one that is not waited for any more can be clicked again', async (t) => {
+      const page = await browse(t);
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      const before = await one.textContent();
+      await one.click();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await page.evaluate(() => app.arrived('5005', false));
+      await badgeIs(page, 'Item 1005', null);
+      assert.equal(await one.textContent(), before); // it doesn't claim to know why
+      await one.click();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      assert.deepEqual(await opened(page), ['5005', '5005']);
+      // One that isn't in the list (any more) does no harm.
+      await page.evaluate(() => { app.emit('workshop-arrived', { id: '42', path: null }); app.emit('workshop-arrived', { id: '43', path: 'D:\\43' }); });
+      await settled(page);
+      assert.equal((await found(page)).length, 30);
+    });
+
+    test('an answer from before an arrival does not take it back', async (t) => {
+      const page = await browse(t);
+      await item(page, 'Item 1005').locator('.wp-play').click();
+      await page.evaluate(() => { app.delay('workshop_browse'); app.delay('wallpapers_get'); });
+      await page.evaluate(() => window.dispatchEvent(new Event('focus'))); // the library of before
+      await page.selectOption('#wbSort', 'topRated');
+      await until(page, () => app.count('workshop_browse') === 2);
+      await page.evaluate(() => { app.arrived('5005'); });
+      await page.evaluate(() => app.arrive('workshop_browse'));
+      await cards(page, 30);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await until(page, () => app.late.wallpapers_get.length === 2);
+      await page.evaluate(() => app.late.wallpapers_get[0]()); // the old one first
+      await settled(page);
+      await badgeIs(page, 'Item 1005', 'Play');
+      await page.evaluate(() => app.arrive('wallpapers_get'));
+      await settled(page);
+      await badgeIs(page, 'Item 1005', 'Play');
+    });
+
+    test('Steam that does not open is said on the card', async (t) => {
+      const page = await browse(t, (steam) => { steam.noSteam = "Steam isn't installed on this PC."; });
+      const one = item(page, 'Item 1005');
+      await one.locator('.wp-play').click();
+      await until(page, () => document.querySelector('#wbGrid .wp-why'));
+      assert.equal(await one.locator('.wp-why').textContent(), "Steam isn't installed on this PC.");
+      await badgeIs(page, 'Item 1005', null);
+      await page.evaluate(() => { app.data.steam.noSteam = null; });
+      await one.locator('.wp-play').click();
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      assert.equal(await page.locator('#wbGrid .wp-why').count(), 0);
+      assert.deepEqual(await opened(page), ['5005', '5005']);
+      // Of no interest any more once it is there all the same.
+      await page.evaluate(() => { app.data.steam.noSteam = "Steam isn't installed on this PC."; });
+      await item(page, 'Item 1006').locator('.wp-play').click();
+      await until(page, () => document.querySelector('#wbGrid .wp-why'));
+      await page.evaluate(() => { app.download('5006'); window.dispatchEvent(new Event('focus')); });
+      await badgeIs(page, 'Item 1006', 'Play');
+      assert.equal(await page.locator('#wbGrid .wp-why').count(), 0);
+    });
+
+    test('an error on the first page has two ways out, and nothing is asked without a click', async (t) => {
+      const errors = [{ ok: false, error: TOO_MANY, unreadable: false }, { ok: false, error: DIFFERENT, unreadable: true }];
+      const page = await tab(t, (w, d) => d.steam.next.push(...errors), { expected: ['failed: https://images.steamusercontent.com/'] });
+      await view(page, 'browse');
+      await footIs(page, TOO_MANY);
+      assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Try again', 'Open the Workshop in Steam']);
+      // Coming back isn't a click on "Try again".
+      await view(page, 'mine');
+      assert.equal((await titles(page)).length, 6); // these are as before
+      await view(page, 'browse');
+      await go(page, 'devices');
+      await go(page, 'wallpapers');
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await away(page, true);
+      await away(page, false);
+      await page.setViewportSize({ width: 1100, height: 900 });
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await page.click('#wbFoot button:text-is("Try again")');
+      await footIs(page, DIFFERENT);
+      assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Try again', 'Open the Workshop in Steam']);
+      await page.click('#wbFoot button:text-is("Open the Workshop in Steam")');
+      await until(page, () => app.count('workshop_open') === 1);
+      assert.deepEqual(await opened(page), [null]);
+      await page.evaluate(() => { app.data.steam.noSteam = "Steam isn't installed on this PC."; });
+      await page.click('#wbFoot button:text-is("Open the Workshop in Steam")');
+      await until(page, () => $('#wpMsg').textContent === "Steam isn't installed on this PC.");
+      // The call itself fails.
+      await page.evaluate(() => { app.rejects.workshop_browse = 'It broke.'; });
+      await page.focus('#wbFoot button');
+      await page.keyboard.press('Enter');
+      await footIs(page, 'It broke.');
+      await page.evaluate(() => { delete app.rejects.workshop_browse; });
+      await page.click('#wbFoot button:text-is("Try again")');
+      await cards(page, 30);
+      assert.equal(await page.locator('#wbFoot button').count(), 0);
+      assert.equal(await count(page, 'workshop_browse'), 4);
+    });
+
+    test('an error further down keeps the cards', async (t) => {
+      const page = await browse(t);
+      await page.evaluate((e) => app.data.steam.next.push({ ok: false, error: e, unreadable: false }), TOO_MANY);
+      await scroll(page, END);
+      await footIs(page, TOO_MANY);
+      assert.equal((await found(page)).length, 30);
+      for (const top of [0, END, 100, END]) { await scroll(page, top); await settled(page); }
+      assert.equal(await count(page, 'workshop_browse'), 2);
+      // The keyboard goes on with the first new card.
+      await page.focus('#wbFoot button');
+      await page.keyboard.press('Enter');
+      await cards(page, 60);
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2, 2]);
+      assert.equal(await page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent), 'Item 1031');
+    });
+
+    test('after 1000 cards it says to search', async (t) => {
+      const page = await browse(t, (steam) => { steam.items = manyFound(1300); steam.aPage = 300; });
+      for (const n of [300, 600, 900]) { await cards(page, n); await scroll(page, END); }
+      await footIs(page, 'Search to narrow it down');
+      assert.equal((await found(page)).length, 1000);
+      for (const top of [0, END]) { await scroll(page, top); await settled(page); }
+      assert.equal(await count(page, 'workshop_browse'), 4);
+      await page.fill('#wbSearch', 'Item 1500');
+      await cards(page, 1);
+    });
+
+    test('titles are text, and pictures only come from Steam', async (t) => {
+      const evil = '"><img src=x onerror="window.hit=1"><script>window.hit=1</script>\' onfocus=\'window.hit=1';
+      const page = await browse(t, (steam) => {
+        const title = '"><img src=x onerror="window.hit=1"><script>window.hit=1</script>\' onfocus=\'window.hit=1';
+        const pictures = ['http://images.steamusercontent.com/a', 'https://images.steamusercontent.com.example.com/a', 'https://example.com/a',
+          'https://images.steamusercontent.com@example.com/a', 'javascript:window.hit=1', null, 'https://images.steamusercontent.com/ugc/" onerror="window.hit=1'];
+        steam.items = pictures.map((picture, i) => ({ ...steam.items[0], id: String(i + 1), title, picture }));
+        steam.items.push({ ...steam.items[0], id: '9', title: '' });
+        steam.noSteam = title;
+      });
+      await cards(page, 8);
+      assert.deepEqual(await found(page), [...Array(7).fill(evil), 'Workshop item 9']);
+      assert.equal(await page.locator('#wbGrid .wp-title').first().getAttribute('title'), evil);
+      await until(page, () => document.querySelector('#wbGrid img'));
+      await settled(page);
+      assert.deepEqual(await page.locator('#wbGrid img').evaluateAll((all) => all.map((i) => i.src)), ['https://images.steamusercontent.com/ugc/%22%20onerror=%22window.hit=1']);
+      await page.locator('#wbGrid .wp-play').first().click();
+      await until(page, () => document.querySelector('#wbGrid .wp-why'));
+      assert.equal(await text(page, '#wbGrid .wp-why'), evil);
+      await page.evaluate((e) => app.data.steam.next.push({ ok: false, error: e, unreadable: false }), evil);
+      await page.selectOption('#wbSort', 'newest');
+      await footIs(page, evil);
+      assert.equal(await page.evaluate(() => window.hit), undefined);
+      assert.equal(await page.locator('#page-wallpapers script, #page-wallpapers img[src="x"], #page-wallpapers [onerror], #page-wallpapers [onfocus]').count(), 0);
+    });
+
+    test('the keyboard goes through the cards', async (t) => {
+      const page = await browse(t);
+      const at = () => page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent);
+      await page.focus('#wbAdult');
+      await page.keyboard.press('Tab');
+      assert.equal(await at(), 'Item 1001');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Enter');
+      await nowIs(page, ['Forest Rain | Starting\u2026']);
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      assert.notEqual(await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle), 'none');
+      await page.keyboard.press('Enter');
+      await badgeIs(page, 'Item 1004', 'Waiting for Steam');
+      assert.equal(await at(), 'Item 1004'); // it stays there, also when it has arrived
+      await page.evaluate(() => app.arrived('5004'));
+      await badgeIs(page, 'Item 1004', 'Play');
+      assert.equal(await at(), 'Item 1004');
+      await page.keyboard.press('Enter');
+      await nowIs(page, ['Item 1004 | Starting\u2026']);
+      assert.deepEqual(await opened(page), ['5004']);
+      // Down to the end, and the next page comes.
+      for (let n = 0; n < 26; n++) await page.keyboard.press('Tab');
+      await cards(page, 60);
+    });
+
+    test('the view, the search and the place stay, and nothing goes on out of sight', async (t) => {
+      const page = await browse(t);
+      await page.fill('#wbSearch', 'item');
+      await until(page, () => app.count('workshop_browse') === 2);
+      await cards(page, 30);
+      await scroll(page, 400);
+      await until(page, () => document.querySelectorAll('#wbGrid img').length > 5);
+      const there = () => page.evaluate(() => [document.querySelector('#wbGrid').scrollTop, $('#wbSearch').value, document.querySelectorAll('#wbGrid .wp-card').length]);
+      for (const [leave, back] of [[() => view(page, 'mine'), () => view(page, 'browse')], [() => go(page, 'devices'), () => go(page, 'wallpapers')],
+        [() => away(page, true), () => away(page, false)]]) {
+        await leave();
+        await until(page, () => !document.querySelector('#wbGrid img'));
+        await back();
+        await until(page, () => document.querySelectorAll('#wbGrid img').length > 5);
+        assert.deepEqual(await there(), [400, 'item', 30]);
+      }
+      assert.equal(await count(page, 'workshop_browse'), 2);
+      // An answer that comes while it is away is kept, but nothing more is asked.
+      await page.evaluate(() => { app.data.steam.sends = { 2: 0 }; app.hold('workshop_browse'); });
+      await scroll(page, END);
+      await until(page, () => app.count('workshop_browse') === 3);
+      await view(page, 'mine');
+      await page.evaluate(() => app.release('workshop_browse'));
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 3);
+      await view(page, 'browse');
+      await until(page, () => app.count('workshop_browse') === 4);
+      // The same with what was typed just before.
+      await stopClock(page);
+      await page.fill('#wbSearch', 'Item 1005');
+      await go(page, 'devices');
+      await page.clock.runFor(1000);
+      assert.equal(await count(page, 'workshop_browse'), 4);
+      await go(page, 'wallpapers');
+      await cards(page, 1);
+      assert.equal(await count(page, 'workshop_browse'), 5);
+    });
+
+    test('what was subscribed to in Steam itself is seen when the user comes back', async (t) => {
+      const page = await browse(t);
+      const back = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await item(page, 'Item 1006').locator('.wp-play').click(); // this one is waited for by the app
+      await page.evaluate(() => {
+        const w = app.data.wallpapers, before = w.items;
+        app.download('5005');
+        app.download('5006');
+        w.found = w.items.filter((x) => !x.path.endsWith('1001')); // and one is gone
+        w.items = before;
+        w.age = 59;
+      });
+      await back();
+      await until(page, () => app.count('wallpapers_get') === 3);
+      await settled(page);
+      assert.equal(await count(page, 'wallpapers_scan'), 0); // no more often than My wallpapers
+      await badgeIs(page, 'Forest Rain', 'Play');
+      await page.evaluate(() => { app.data.wallpapers.age = 60; });
+      await back();
+      await badgeIs(page, 'Item 1005', 'Play');
+      await badgeIs(page, 'Forest Rain', null);
+      await badgeIs(page, 'Lost Harbor', null); // still half there
+      await badgeIs(page, 'Item 1006', 'Waiting for Steam');
+      assert.equal(await count(page, 'wallpapers_scan'), 1);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      await page.evaluate(() => app.arrived('5006'));
+      await badgeIs(page, 'Item 1006', 'Play');
+    });
+
+    test('only the pictures near the view are loaded, however far one scrolls', async (t) => {
+      const page = await browse(t, (steam) => { steam.items = manyFound(300); });
+      const seen = () => page.evaluate(() => {
+        const box = document.querySelector('#wbGrid').getBoundingClientRect();
+        const all = [...document.querySelectorAll('#wbGrid .wp-card')].map((c) => ({ c, r: c.getBoundingClientRect() }));
+        const inView = all.filter(({ r }) => r.bottom > box.top && r.top < box.bottom);
+        return { loaded: document.querySelectorAll('#wbGrid img[src]').length, inView: inView.length, ready: inView.every(({ c }) => c.querySelector('img[src]')) };
+      });
+      let most = 0;
+      for (let n = 1; n < 10; n++) {
+        await scroll(page, END);
+        await cards(page, 30 * (n + 1));
+        await settled(page);
+        const { loaded, inView } = await seen();
+        most = Math.max(most, loaded);
+        assert.ok(loaded <= 3 * inView, `${loaded} loaded, ${inView} in view`);
+      }
+      const high = () => page.evaluate(() => document.querySelector('#wbGrid').scrollHeight);
+      const before = await high();
+      for (let top = before; top > -1; top -= 700) {
+        await scroll(page, top);
+        await settled(page);
+        most = Math.max(most, (await seen()).loaded);
+      }
+      await scroll(page, 0);
+      await until(page, () => document.querySelector('#wbGrid img') && document.querySelector('#wbGrid img').complete);
+      await settled(page);
+      const { loaded, inView, ready } = await seen();
+      t.diagnostic(`300 cards: at most ${most} pictures at once, ${inView} cards in view`);
+      assert.ok(ready && loaded <= 3 * inView, `${loaded} loaded, ${inView} in view`);
+      assert.ok(most >= inView && most <= 3 * inView, `at most ${most}, ${inView} in view`);
+      assert.equal(await high(), before); // no card has another height without its picture
+    });
+
+    test('a picture that fails gives way to its kind', async (t) => {
+      const page = await browse(t, (steam) => { steam.items[0].picture = null; steam.items[3].picture = 'https://images.steamusercontent.com/gone'; }, {
+        early: () => { const real = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+          Object.defineProperty(HTMLImageElement.prototype, 'src', { ...real, set(v) { real.set.call(this, v.endsWith('/gone') ? 'data:image/png;base64,AAAA' : v); } }); } });
+      await until(page, () => document.querySelectorAll('#wbGrid img').length > 5 && !document.querySelector('#wbGrid img[src^="data:"]'));
+      for (const [title, kind] of [['Item 1001', 'Scene'], ['Item 1004', 'Scene']]) {
+        assert.equal(await item(page, title).locator('img').count(), 0);
+        assert.equal(await item(page, title).locator('.wp-pic').textContent(), kind);
+      }
+      const heights = await page.locator('#wbGrid .wp-card').evaluateAll((all) => [...new Set(all.map((c) => c.offsetHeight))]);
+      assert.equal(heights.length, 1);
+    });
   });
 });
