@@ -2506,6 +2506,61 @@ describe('wallpapers', () => {
       await badgeIs(page, 'Item 1006', 'Play');
     });
 
+    test('one that Steam has not finished is not "Play", however often one comes back', async (t) => {
+      // Its folder has all that it takes to play it, but Steam isn't done.
+      const page = await browse(t);
+      const back = async () => {
+        const before = await count(page, 'wallpapers_get');
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await until(page, (n) => app.count('wallpapers_get') > n, before);
+        await settled(page);
+      };
+      const scanned = async (id, finished) => {
+        await page.evaluate(([i, f]) => { app.download(i, f); app.data.wallpapers.age = 0; }, [id, finished]);
+        await back();
+      };
+      await scanned('5005', false);
+      await badgeIs(page, 'Item 1005', null);
+      await back();
+      await view(page, 'mine');
+      // My wallpapers has it, and plays it as before.
+      assert.ok((await titles(page)).includes('Item 1005'));
+      await page.locator('#wpGrid .wp-card', { hasText: 'Item 1005' }).locator('.wp-play').click();
+      await nowIs(page, ['Item 1005 | Starting\u2026']);
+      await page.evaluate(() => { document.querySelectorAll('#wpGrid .wp-card').forEach((c) => { c.known = true; }); });
+      await view(page, 'browse');
+      await settled(page);
+      await badgeIs(page, 'Item 1005', null);
+      await page.click('#wpStop');
+      await nowIs(page, []);
+      await scanned('5005', true);
+      await badgeIs(page, 'Item 1005', 'Play');
+      assert.ok(await page.evaluate(() => [...document.querySelectorAll('#wpGrid .wp-card')].every((c) => c.known))); // nothing new there
+      // An update begins.
+      await scanned('5005', false);
+      await badgeIs(page, 'Item 1005', null);
+    });
+
+    test('a library that was read before the list does not know better', async (t) => {
+      const page = await browse(t, (steam, w) => { w.age = 50; });
+      const lists = async (id, before, now) => {
+        // What Steam says has changed since that library was read.
+        await page.evaluate(([i, b, n]) => { app.download(i, n); window.old = b; }, [id, before, now]);
+        const asked = await count(page, 'workshop_browse');
+        await page.selectOption('#wbSort', asked % 2 ? 'topRated' : 'trend');
+        await until(page, (n) => app.count('workshop_browse') > n, asked);
+        await cards(page, 30);
+        const gets = await count(page, 'wallpapers_get');
+        await page.evaluate((i) => { app.download(i, window.old); window.dispatchEvent(new Event('focus')); }, id);
+        await until(page, (n) => app.count('wallpapers_get') > n, gets);
+        await settled(page);
+      };
+      await lists('5005', true, false); // an update has begun
+      await badgeIs(page, 'Item 1005', null);
+      await lists('5006', false, true); // it has been finished
+      await badgeIs(page, 'Item 1006', 'Play');
+    });
+
     test('only the pictures near the view are loaded, however far one scrolls', async (t) => {
       const page = await browse(t, (steam) => { steam.items = manyFound(300); });
       const seen = () => page.evaluate(() => {

@@ -5,7 +5,7 @@ use rgb_core::settings::Shared;
 use rgb_core::wallpapers::choice::Choice;
 use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
 use rgb_core::wallpapers::players::{Host, Monitor, Players};
-use rgb_core::wallpapers::workshop;
+use rgb_core::wallpapers::workshop::{self, Finished};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
@@ -364,13 +364,13 @@ impl Wallpapers {
             return HashMap::new();
         };
         let found = blocking(move || {
+            let mut finished = Finished::default();
             let items = library.items.iter();
             let items = items.filter(|item| item.workshop && item.trouble.is_none());
             let items = items.filter_map(|item| {
                 let id = item.path.file_name()?.to_str()?;
                 let wanted = ids.iter().any(|wanted| wanted == id);
-                (wanted && workshop::is_complete(&item.path))
-                    .then(|| (id.to_string(), text_of(&item.path)))
+                (wanted && finished.has(&item.path)).then(|| (id.to_string(), text_of(&item.path)))
             });
             items.collect()
         });
@@ -451,6 +451,7 @@ fn for_page(item: &Wallpaper) -> Value {
         "kind": kind_for_page(item.kind),
         "preview": item.preview.as_deref().map(text_of),
         "workshop": item.workshop,
+        "finished": item.finished,
         "trouble": item.trouble,
     })
 }
@@ -1370,6 +1371,8 @@ mod tests {
         let rain = rig.item("Steam", "1", project, "rain.mp4");
         fs::write(rain.join("p.jpg"), "x").unwrap();
         let game = rig.item("Steam", "2", PROGRAM, "game.exe");
+        let installed = r#""AppWorkshop" { "WorkshopItemsInstalled" { "1" { "size" "5" } } }"#;
+        rig.put("Steam/steamapps/workshop/appworkshop_431960.acf", installed);
         rig.begin().await;
         rig.pick(Some("b"), Some(&rain)).await.unwrap();
         let answer = rig.all.get().await;
@@ -1384,9 +1387,9 @@ mod tests {
                 "installed": true,
                 "items": [
                     {"path": game, "title": "Game", "kind": "application", "preview": null,
-                        "workshop": true, "trouble": trouble},
+                        "workshop": true, "finished": false, "trouble": trouble},
                     {"path": rain, "title": "Rain", "kind": "video", "preview": rain.join("p.jpg"),
-                        "workshop": true, "trouble": null},
+                        "workshop": true, "finished": true, "trouble": null},
                 ],
                 "monitors": [
                     {"id": "a", "name": "Monitor a", "primary": true},

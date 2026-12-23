@@ -4,6 +4,7 @@
 //! All of it was made by strangers. Nothing found on disk makes a scan fail,
 //! and what can't be played says why.
 
+use super::workshop::Finished;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -57,6 +58,9 @@ pub struct Wallpaper {
     pub kind: Kind,
     pub preview: Option<PathBuf>,
     pub workshop: bool,
+    /// Of a Workshop item: whether Steam has finished it, as far as a scan has
+    /// seen. It is listed and played without that too.
+    pub finished: bool,
     /// Why it can't be played, for the user.
     pub trouble: Option<String>,
     /// What the player is given. None if there is trouble. A video's or
@@ -104,9 +108,12 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf], videos: &mut Videos) -> Library 
     paths.retain(|path| seen.insert(identity(path)));
     let last = std::mem::take(&mut videos.0);
     let video = &mut |path| videos.look_at(path, &last);
-    let looked_at = paths
-        .iter()
-        .map(|path| look(path, engine.as_deref(), video));
+    let mut finished = Finished::default();
+    let looked_at = paths.iter().map(|path| {
+        let mut item = look(path, engine.as_deref(), video);
+        item.finished = item.workshop && finished.has(path);
+        item
+    });
     let mut items = without_copies(looked_at);
     items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.path.clone()));
     Library { engine, items }
@@ -161,6 +168,7 @@ fn look(path: &Path, engine: Option<&Path>, video: &mut dyn FnMut(PathBuf) -> Pl
         kind: Kind::Unknown,
         preview: None,
         workshop: in_workshop(path),
+        finished: false,
         trouble: None,
         play: None,
     };
@@ -766,6 +774,17 @@ mod tests {
             self.put(vdf, &(text + "}\n"));
         }
 
+        /// The items that Steam says it has installed in this library.
+        fn installed(&self, library: &str, ids: &[&str]) {
+            let ids = ids
+                .iter()
+                .map(|id| format!("\"{id}\" {{ \"size\" \"5\" }}"));
+            let ids: String = ids.collect();
+            let text = format!("\"AppWorkshop\" {{ \"WorkshopItemsInstalled\" {{ {ids} }} }}");
+            let file = format!("{library}/steamapps/workshop/appworkshop_431960.acf");
+            self.put(&file, &text);
+        }
+
         fn scan(&self, steam: &[&str]) -> Library {
             let steam: Vec<PathBuf> = steam.iter().map(|s| self.at(s)).collect();
             scan(&steam, &[])
@@ -812,6 +831,53 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_tells_what_steam_has_finished() {
+        let d = Disk::new();
+        let all = ["Steam", "Two", "Three", "Four"];
+        d.list("Steam/steamapps/libraryfolders.vdf", &all);
+        let item = |library: &str, id: &str, title: &str| {
+            let project = format!(r#"{{"title": "{title}", "type": "web", "file": "a.html"}}"#);
+            d.item(library, id, &project, &["a.html"]);
+        };
+        let downloads = |id: &str| format!("Steam/steamapps/workshop/downloads/431960/{id}");
+        item("Steam", "1", "Finished");
+        item("Steam", "2", "Half there");
+        d.put(&(downloads("2") + "/js/main.js"), "x");
+        item("Steam", "3", "Being updated");
+        d.put(&(downloads("3") + "/a.html"), "x");
+        item("Steam", "4", "Finished with an empty folder left");
+        fs::create_dir_all(d.at(&(downloads("4") + "/js"))).unwrap();
+        item("Steam", "5", "Not listed");
+        item("Steam", "6", "Only listed in the other library");
+        item("Two", "7", "Finished in the other library");
+        item("Two", "8", "Only listed in the first library");
+        item("Three", "9", "No list");
+        item("Four", "10", "List cut off before it");
+        d.installed("Steam", &["1", "3", "4", "8"]);
+        d.installed("Two", &["6", "7"]);
+        let cut = "\"AppWorkshop\" { \"WorkshopItemsInstalled\" { \"1";
+        d.put("Four/steamapps/workshop/appworkshop_431960.acf", cut);
+        d.engine("Steam");
+        let mine = "Steam/steamapps/common/wallpaper_engine/projects/myprojects/1";
+        d.put(&format!("{mine}/project.json"), VIDEO);
+        d.put(&format!("{mine}/rain.mp4"), "x");
+
+        let found = scan(&[d.at("Steam")], &[d.put("Own.mp4", "x")]);
+        // Whatever Steam says, all of them are there and can be played.
+        assert_eq!(found.items.len(), 12);
+        assert!(found.items.iter().all(|item| trouble(item) == "none"));
+        let finished = found.items.iter().filter(|item| item.finished);
+        assert_eq!(
+            finished.map(|item| item.title.as_str()).collect::<Vec<_>>(),
+            [
+                "Finished",
+                "Finished in the other library",
+                "Finished with an empty folder left"
+            ]
+        );
+    }
+
+    #[test]
     fn engine_and_items_on_different_drives() {
         let d = Disk::new();
         d.list(
@@ -832,6 +898,7 @@ mod tests {
                 kind: Kind::Scene,
                 preview: None,
                 workshop: true,
+                finished: false,
                 trouble: None,
                 play: Some(path.clone()),
             }]
@@ -1351,6 +1418,7 @@ mod tests {
                 kind: Kind::Unknown,
                 preview: None,
                 workshop: true,
+                finished: false,
                 trouble: Some(GONE.into()),
                 play: None,
             }

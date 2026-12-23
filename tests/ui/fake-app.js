@@ -118,8 +118,8 @@ const LAYOUT = { elements: [
 const WORKSHOP = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\';
 // An item of the Steam Workshop. Its folder's name is its Workshop id.
 const workshop = (id, title, kind, more = {}) => (
-  { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, trouble: null, ...more });
-const ownFile = (path, title, kind, more = {}) => ({ path, title, kind, preview: null, workshop: false, trouble: null, ...more });
+  { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, finished: true, trouble: null, ...more });
+const ownFile = (path, title, kind, more = {}) => ({ path, title, kind, preview: null, workshop: false, finished: false, trouble: null, ...more });
 const monitor = (n, name, primary = false) => ({ id: `\\\\?\\DISPLAY#DEL40F${n}#5&1&0&UID25${n}#{e6f07b5f}`, name, primary });
 
 function wallpapers() {
@@ -132,7 +132,7 @@ function wallpapers() {
       workshop('1004', 'Chess Game', 'application', { trouble: "This one is a program. RGB Studio doesn't run those." }),
       workshop('1001', 'Forest Rain', 'scene'),
       ownFile(own, 'Holiday & sea', 'video'),
-      workshop('1005', 'Lost Harbor', 'scene', { trouble: 'A part of this one is missing. Steam may still be downloading it.' }),
+      workshop('1005', 'Lost Harbor', 'scene', { finished: false, trouble: 'A part of this one is missing. Steam may still be downloading it.' }),
       workshop('1002', 'Neon Street', 'video'),
       workshop('1003', 'Star Clock', 'web', { preview: null }),
     ],
@@ -357,7 +357,7 @@ function fakeTauri(d) {
     },
     wallpapers_add: () => {
       for (const path of w.chosen) {
-        w.items.push({ path, title: path.replace(/^.*\\|\.\w+$/g, ''), kind: 'video', preview: null, workshop: false, trouble: null });
+        w.items.push({ path, title: path.replace(/^.*\\|\.\w+$/g, ''), kind: 'video', preview: null, workshop: false, finished: false, trouble: null });
         w.choice.own.push(path);
       }
       w.chosen = [];
@@ -375,7 +375,7 @@ function fakeTauri(d) {
 
   // ---- Steam's Workshop, as app/src/workshop.rs does it ----
   const { steam } = d;
-  const playable = (id) => { const item = w.items.find((x) => idOf(x.path) === id && !x.trouble); return item ? item.path : null; };
+  const playable = (id) => { const item = w.items.find((x) => idOf(x.path) === id && x.finished && !x.trouble); return item ? item.path : null; };
   Object.assign(answers, {
     workshop_browse: ({ query: q }) => {
       if (steam.next.length) return steam.next.shift();
@@ -388,11 +388,11 @@ function fakeTauri(d) {
     },
     workshop_open: () => (steam.noSteam ? no(steam.noSteam) : fine),
   });
-  // Steam has downloaded one.
-  app.download = (id) => {
+  // Steam has downloaded one, or the part of it that makes it look like all.
+  app.download = (id, finished = true) => {
     const { title, kind } = steam.items.find((x) => x.id === id);
     const path = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\' + id;
-    const item = { path, title, kind, preview: null, workshop: true, trouble: null };
+    const item = { path, title, kind, preview: null, workshop: true, finished, trouble: null };
     w.items = [...w.items.filter((x) => x.path !== path), item];
     return path;
   };

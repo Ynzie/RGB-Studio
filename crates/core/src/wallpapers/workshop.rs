@@ -7,7 +7,8 @@
 
 use super::library::{libraries, quoted, read_text, workshop_of, Kind, MAX_TITLE};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -406,25 +407,60 @@ pub fn downloaded(steam: &[PathBuf], id: &str) -> Option<PathBuf> {
 /// Whether Steam has finished the item in this folder: it says so, and nothing
 /// of it is left where Steam puts together what it downloads.
 pub fn is_complete(folder: &Path) -> bool {
-    // <library>/steamapps/workshop/content/431960/<id>
-    let (Some(id), Some(workshop)) = (folder.file_name(), folder.ancestors().nth(3)) else {
-        return false;
-    };
-    let id = id.to_string_lossy();
-    let manifest = workshop.join(format!("appworkshop_{APP}.acf"));
-    is_id(&id)
-        && folder.is_dir()
-        && read_text(&manifest).is_some_and(|text| lists(&text, &id))
-        && !has_files(
-            &workshop.join("downloads").join(APP).join(&*id),
-            MAX_FOLDERS,
-        )
+    Finished::default().has(folder)
 }
 
-/// Whether an appworkshop_431960.acf has this item among the installed ones. It
-/// is made of `"key" "value"` and `"key" { ... }`.
-fn lists(manifest: &str, id: &str) -> bool {
+/// The same for many items: what Steam says about a library is only read once.
+#[derive(Default)]
+pub struct Finished(HashMap<PathBuf, Workshop>);
+
+/// What a library's `steamapps/workshop` says about the items in it.
+struct Workshop {
+    installed: HashSet<String>,
+    /// Where Steam puts together what it downloads. It may leave empty folders.
+    downloads: PathBuf,
+    downloading: HashSet<OsString>,
+}
+
+impl Finished {
+    pub fn has(&mut self, folder: &Path) -> bool {
+        // <library>/steamapps/workshop/content/431960/<id>
+        let (Some(id), Some(workshop)) = (folder.file_name(), folder.ancestors().nth(3)) else {
+            return false;
+        };
+        if !id.to_str().is_some_and(is_id) || !folder.is_dir() {
+            return false;
+        }
+        if !self.0.contains_key(workshop) {
+            self.0.insert(workshop.into(), Workshop::read(workshop));
+        }
+        self.0[workshop].has_finished(id)
+    }
+}
+
+impl Workshop {
+    fn read(folder: &Path) -> Workshop {
+        let manifest = read_text(&folder.join(format!("appworkshop_{APP}.acf")));
+        let downloads = folder.join("downloads").join(APP);
+        let entries = fs::read_dir(&downloads).into_iter().flatten().flatten();
+        Workshop {
+            installed: manifest.map_or(HashSet::new(), |text| installed(&text)),
+            downloading: entries.map(|entry| entry.file_name()).collect(),
+            downloads,
+        }
+    }
+
+    fn has_finished(&self, id: &OsStr) -> bool {
+        id.to_str().is_some_and(|id| self.installed.contains(id))
+            && !(self.downloading.contains(id) && has_files(&self.downloads.join(id), MAX_FOLDERS))
+    }
+}
+
+/// The items that an appworkshop_431960.acf has among the installed ones. It is
+/// made of `"key" "value"` and `"key" { ... }`.
+fn installed(manifest: &str) -> HashSet<String> {
     const INSTALLED: &str = "WorkshopItemsInstalled";
+    let mut found = HashSet::new();
     let mut within: Vec<String> = Vec::new();
     let mut key: Option<String> = None;
     let mut chars = manifest.chars();
@@ -432,9 +468,8 @@ fn lists(manifest: &str, id: &str) -> bool {
         match c {
             '{' => {
                 let name = key.take().unwrap_or_default();
-                let installed = within.len() == 2 && within[1].eq_ignore_ascii_case(INSTALLED);
-                if installed && name == id {
-                    return true;
+                if within.len() == 2 && within[1].eq_ignore_ascii_case(INSTALLED) {
+                    found.insert(name.clone());
                 }
                 within.push(name);
             }
@@ -445,12 +480,12 @@ fn lists(manifest: &str, id: &str) -> bool {
             '"' => match (quoted(&mut chars), key.take()) {
                 (Some(word), None) => key = Some(word),
                 (Some(_), Some(_)) => {}
-                (None, _) => return false,
+                (None, _) => break,
             },
             _ => {}
         }
     }
-    false
+    found
 }
 
 /// Whether there is any file in it. Steam may leave empty folders behind.
@@ -936,7 +971,7 @@ mod tests {
         let read_all = |text: &str| {
             let _ = read_list(text, 1);
             let _ = read_item(text);
-            lists(text, "11");
+            installed(text);
             let _ = query(text).ask();
         };
         for whole in [&*good, &*answer.to_string(), manifest] {
@@ -1119,6 +1154,20 @@ mod tests {
         steam.put("steamapps/libraryfolders.vdf", &list);
         let found = downloaded(std::slice::from_ref(&steam.0 .0.dir), "11").unwrap();
         assert!(found.starts_with(&other.0 .0.dir));
+    }
+
+    #[test]
+    fn each_library_is_read_once_for_many_items() {
+        let steam = Steam::new();
+        steam.item("11");
+        steam.item("12");
+        steam.manifest(&["11", "12"], &[]);
+        let content = steam.0 .0.dir.join(Steam::WORKSHOP).join("content/431960");
+        let mut finished = Finished::default();
+        assert!(finished.has(&content.join("11")));
+        steam.manifest(&[], &[]);
+        assert!(finished.has(&content.join("12")));
+        assert!(!is_complete(&content.join("12")));
     }
 
     #[test]
