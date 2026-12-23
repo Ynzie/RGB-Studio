@@ -516,7 +516,7 @@ mod process {
     }
 
     /// A copy of a process's token, to start others with.
-    fn token_of(process: &OwnedHandle) -> Result<OwnedHandle> {
+    pub(super) fn token_of(process: &OwnedHandle) -> Result<OwnedHandle> {
         // SAFETY: every handle is only ours, and closed when it is dropped.
         unsafe {
             let mut token = HANDLE::default();
@@ -546,7 +546,7 @@ mod process {
     ///
     /// # Safety
     /// `T` has to be what Windows answers this with, or an `Answer`.
-    unsafe fn ask<T>(
+    pub(super) unsafe fn ask<T>(
         token: &OwnedHandle,
         what: TOKEN_INFORMATION_CLASS,
         answer: &mut T,
@@ -710,6 +710,7 @@ mod windows_tests {
     use crate::job::{quiet, Job};
     use crate::testdir::TestDir;
     use crate::{launcher, paths};
+    use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -720,10 +721,11 @@ mod windows_tests {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Security::{
-        GetSidSubAuthority, GetTokenInformation, IsWellKnownSid, LookupPrivilegeNameW,
-        TokenElevation, TokenGroups, TokenImpersonationLevel, TokenIntegrityLevel, TokenPrivileges,
-        WinBuiltinAdministratorsSid, LUID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_GROUPS,
-        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        LookupPrivilegeNameW, TokenElevation, TokenGroups, TokenImpersonationLevel,
+        TokenIntegrityLevel, TokenOwner, TokenPrivileges, TokenRestrictedSids, TokenUser,
+        LUID_AND_ATTRIBUTES, PSID, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
+        TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{
         GetCurrentThread, OpenProcess, OpenThreadToken, WaitForSingleObject,
@@ -1036,51 +1038,93 @@ mod windows_tests {
         }
     }
 
-    /// What decides on a thread's rights, for people to read.
+    /// Such as S-1-5-32-544.
+    ///
+    /// # Safety
+    /// The SID has to be valid.
+    unsafe fn text_of(sid: PSID) -> String {
+        let first = (*GetSidIdentifierAuthority(sid)).Value[5];
+        let parts = 0..u32::from(*GetSidSubAuthorityCount(sid));
+        let parts = parts.map(|n| format!("-{}", *GetSidSubAuthority(sid, n)));
+        format!("S-1-{first}{}", parts.collect::<String>())
+    }
+
+    /// What decides on the rights of this thread, for people to read. If Windows
+    /// refuses an answer, the error is in the text, and the others are there.
     fn rights_of_this_thread() -> String {
-        type Room = [u64; 1024];
-        let ask = |token, what| {
-            let (mut room, mut size): (Room, u32) = ([0; 1024], size_of::<Room>() as u32);
-            let into = Some(room.as_mut_ptr().cast());
-            // SAFETY: the size is that of the buffer.
-            unsafe { GetTokenInformation(token, what, into, size, &mut size).unwrap() };
-            room
-        };
+        // More than any of these answers needs.
+        type Room = [u64; 2048];
         let mut token = HANDLE::default();
-        // SAFETY: the handle is only ours. Windows has put the structures into the
-        // buffers, which are aligned for them and outlive what is made of them.
-        unsafe {
-            OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token).unwrap();
-            let _token = OwnedHandle::from_raw_handle(token.0);
-            let level = ask(token, TokenImpersonationLevel)[0] as u32;
-            let elevated = ask(token, TokenElevation)[0] as u32;
-            let label = ask(token, TokenIntegrityLevel);
-            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let integrity = *GetSidSubAuthority(sid, 0);
-            let mut text = format!(
-                "the thread: impersonation level {level}, elevated {elevated}, integrity {integrity}\n"
-            );
-            let groups = ask(token, TokenGroups);
-            let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
-            let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
-            for group in std::slice::from_raw_parts(first, (*groups).GroupCount as usize) {
-                if IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid).as_bool() {
-                    // 4 is enabled, 16 is deny only.
-                    text += &format!("Administrators: attributes {:#x}\n", group.Attributes);
-                }
+        // SAFETY: the handle is only ours.
+        let token = unsafe {
+            match OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) {
+                Ok(()) => OwnedHandle::from_raw_handle(token.0),
+                Err(e) => return format!("the thread has no token: {e}\n"),
             }
-            let all = ask(token, TokenPrivileges);
-            let all = all.as_ptr().cast::<TOKEN_PRIVILEGES>();
+        };
+        let number = |name: &str, what| {
+            let mut answer = 0u32;
+            // SAFETY: both that are asked for are one number of 32 bits.
+            match unsafe { process::ask(&token, what, &mut answer) } {
+                Ok(()) => format!("{name}: {answer}\n"),
+                Err(e) => format!("{name}: {e}\n"),
+            }
+        };
+        let list = |name: &str, what, read: &dyn Fn(*const c_void) -> String| {
+            let mut room: Room = [0; 2048];
+            // SAFETY: these take any buffer that is large enough.
+            match unsafe { process::ask(&token, what, &mut room) } {
+                Ok(()) => format!("{name}: {}\n", read(room.as_ptr().cast())),
+                Err(e) => format!("{name}: {e}\n"),
+            }
+        };
+        // SAFETY: for this and the next ones, Windows has put that structure there,
+        // with as many entries as it says, and the buffer is aligned for it.
+        let label =
+            |at: *const c_void| unsafe { text_of((*at.cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid) };
+        let user = |at: *const c_void| unsafe { text_of((*at.cast::<TOKEN_USER>()).User.Sid) };
+        let owner = |at: *const c_void| unsafe { text_of((*at.cast::<TOKEN_OWNER>()).Owner) };
+        let groups = |at: *const c_void| unsafe {
+            let all = at.cast::<TOKEN_GROUPS>();
+            let first = (&raw const (*all).Groups).cast::<SID_AND_ATTRIBUTES>();
+            let all = std::slice::from_raw_parts(first, (*all).GroupCount as usize);
+            let one = |group: &SID_AND_ATTRIBUTES| {
+                let state = match group.Attributes & 0x14 {
+                    0x04 => "enabled",
+                    0x10 => "deny only",
+                    0 => "off",
+                    _ => "enabled and deny only",
+                };
+                format!("\n  {} is {state}", text_of(group.Sid))
+            };
+            all.iter().map(one).collect::<String>()
+        };
+        let privileges = |at: *const c_void| unsafe {
+            let all = at.cast::<TOKEN_PRIVILEGES>();
             let first = (&raw const (*all).Privileges).cast::<LUID_AND_ATTRIBUTES>();
-            for one in std::slice::from_raw_parts(first, (*all).PrivilegeCount as usize) {
+            let all = std::slice::from_raw_parts(first, (*all).PrivilegeCount as usize);
+            let one = |one: &LUID_AND_ATTRIBUTES| {
                 let (mut name, mut size) = ([0u16; 64], 64);
-                let name_is = PWSTR(name.as_mut_ptr());
-                LookupPrivilegeNameW(None, &one.Luid, Some(name_is), &mut size).unwrap();
-                let name = String::from_utf16_lossy(&name[..size as usize]);
-                text += &format!("{name}: attributes {:#x}\n", one.Attributes.0);
-            }
-            text
-        }
+                let into = Some(PWSTR(name.as_mut_ptr()));
+                let name = match LookupPrivilegeNameW(None, &one.Luid, into, &mut size) {
+                    Ok(()) => String::from_utf16_lossy(&name[..size as usize]),
+                    Err(e) => format!("number {}: {e}", one.Luid.LowPart),
+                };
+                format!("\n  {name}, {:#x}", one.Attributes.0)
+            };
+            all.iter().map(one).collect::<String>()
+        };
+        [
+            number("impersonation level", TokenImpersonationLevel),
+            number("elevated", TokenElevation),
+            list("integrity", TokenIntegrityLevel, &label),
+            list("user", TokenUser, &user),
+            list("owner of what it makes", TokenOwner, &owner),
+            list("groups", TokenGroups, &groups),
+            list("restricting SIDs", TokenRestrictedSids, &groups),
+            list("privileges", TokenPrivileges, &privileges),
+        ]
+        .concat()
     }
 
     #[test]
@@ -1088,18 +1132,21 @@ mod windows_tests {
         let user = process::User(Arc::new(process::desktop().unwrap().token));
         let rights = user.with_rights(rights_of_this_thread).unwrap();
         println!("{rights}");
-        assert!(rights.contains("elevated 0, integrity 8192"), "{rights}");
+        for expected in [
+            "elevated: 0\n",
+            "integrity: S-1-16-8192\n",
+            "groups: \n",
+            "privileges: \n",
+        ] {
+            assert!(rights.contains(expected), "{expected}{rights}");
+        }
+        let admins = rights.lines().find(|l| l.contains(" S-1-5-32-544 "));
         assert!(
-            !rights.contains("Administrators")
-                || rights.contains("Administrators: attributes 0x10\n"),
+            admins.is_none_or(|l| l.ends_with(" is deny only")),
             "{rights}"
         );
-        for name in [
-            "SeBackupPrivilege",
-            "SeRestorePrivilege",
-            "SeDebugPrivilege",
-        ] {
-            assert!(!rights.contains(name), "{rights}");
+        for name in ["SeBackup", "SeRestore", "SeTakeOwnership", "SeDebug"] {
+            assert!(!rights.contains(name), "{name}\n{rights}");
         }
     }
 
@@ -1114,56 +1161,130 @@ mod windows_tests {
         assert!(!has_borrowed_rights());
     }
 
+    /// What a program of Windows prints.
+    fn said_by(program: &str, args: &[&str]) -> String {
+        let done = quiet(paths::system().join(program)).args(args).output();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        match done {
+            Ok(done) => text(&done.stdout) + &text(&done.stderr),
+            Err(e) => format!("{program}: {e}"),
+        }
+    }
+
+    /// Only with .NET: which modules it finds depends on what has started us.
+    fn powershell(script: &str) -> String {
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        said_by(r"WindowsPowerShell\v1.0\powershell.exe", &args)
+    }
+
+    /// Its owner and who has access to it, as Windows writes that in short.
+    fn access_to(path: &Path) -> String {
+        let access = powershell(&format!(
+            "[IO.File]::GetAccessControl('{}').GetSecurityDescriptorSddlForm('Owner, Access')",
+            path.display()
+        ));
+        println!("{}: {access}", path.display());
+        access
+    }
+
+    /// Prints what tells the borrowed rights from the folder's: what they allow
+    /// there, what those of Explorer do as they are, and a program that was started
+    /// for the user.
+    async fn print_who_may(folder: &Path, file: &Path, job: &Job) {
+        let tries = |whose: &str, token| {
+            let new = folder.join("tried.txt");
+            let tried = process::User(Arc::new(token)).with_rights(|| {
+                println!("{whose}\n{}", rights_of_this_thread());
+                println!("reading: {:?}", File::open(file));
+                println!("writing: {:?}", File::options().write(true).open(file));
+                println!("a new one: {:?}", File::create_new(&new));
+            });
+            println!("{whose}: borrowed {tried:?}");
+            let _ = std::fs::remove_file(new);
+        };
+        match process::desktop() {
+            Ok(desktop) => {
+                println!("Explorer's rights were lowered: {}", desktop.lowered);
+                tries("THE BORROWED RIGHTS", desktop.token);
+                match process::token_of(&desktop.explorer) {
+                    Ok(token) => tries("EXPLORER'S OWN", token),
+                    Err(e) => println!("EXPLORER'S OWN: {e}"),
+                }
+            }
+            Err(e) => println!("no desktop: {e:?}"),
+        }
+
+        let theirs = folder.join("theirs.txt");
+        let (cmd, dir) = (paths::system().join("cmd.exe"), TestDir::new());
+        let said = dir.0.join("said.txt");
+        let script = format!("whoami /all & echo x > {}", theirs.display());
+        let args = args(&["/d", "/c", &script]);
+        match start(&cmd, &args, &[], Some(&said), job) {
+            Ok(mut started) => {
+                let code = timeout(LONG, started.wait()).await;
+                println!("A PROGRAM: {code:?}, a new one: {}", theirs.exists());
+                println!("its log: {:?}", started.log_error);
+            }
+            Err(e) => println!("A PROGRAM: {e:?}"),
+        }
+        let said = std::fs::read(&said).map(|said| String::from_utf8_lossy(&said).into_owned());
+        println!("{}", said.unwrap_or_else(|e| e.to_string()));
+    }
+
     #[tokio::test]
     async fn a_log_is_only_made_where_the_user_may() {
         assert_admin();
         let t = TestDir::new();
-        let icacls = |path: &Path, args: &[&str]| {
-            let mut icacls = quiet(paths::system().join("icacls.exe"));
-            let done = icacls.arg(path).args(args).output().unwrap();
-            assert!(done.status.success(), "{done:?}");
-            String::from_utf8_lossy(&done.stdout).into_owned()
-        };
-        icacls(
-            &t.0,
-            &["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
-        );
         let (log, new) = (t.0.join("log.txt"), t.0.join("new.txt"));
-        std::fs::write(&log, "kept").unwrap();
-        let mut found = format!("before\n{}{}", icacls(&t.0, &[]), icacls(&log, &[]));
+        println!("as it was made until now:");
+        let folder = t.0.to_string_lossy();
+        let args = ["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"];
+        println!(
+            "{}",
+            said_by("icacls.exe", &[&[&*folder], &args[..]].concat())
+        );
+        std::fs::write(&log, "").unwrap();
+        access_to(&t.0);
+        access_to(&log);
+        std::fs::remove_file(&log).unwrap();
 
         let job = Job::new().unwrap();
-        let system = |name| paths::system().join(name);
-        let mut errors = Vec::new();
-        for log in [&log, &new] {
-            let mut started = start(&system("whoami.exe"), &[], &[], Some(log), &job).unwrap();
-            assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
-            found += &format!("{}: {:?}\n", log.display(), started.log_error);
-            errors.push(started.log_error.clone());
-        }
-        let kept = std::fs::read_to_string(&log).unwrap();
-        if errors.iter().all(Option::is_some) && kept == "kept" && !new.exists() {
-            return;
+        // The whole list, as an entry of the user's own could stay otherwise.
+        let done = powershell(&format!(
+            "$list = [Security.AccessControl.DirectorySecurity]::new(); \
+             $list.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)', 'Access'); \
+             [IO.Directory]::SetAccessControl('{folder}', $list)"
+        ));
+        println!("now: {done}");
+        std::fs::write(&log, "kept").unwrap();
+        for path in [&t.0, &log] {
+            let access = access_to(path);
+            let list = access.split_once("D:").map_or("", |(_, list)| list);
+            let entries: Vec<_> = list.split('(').skip(1).collect();
+            if entries.len() != 1 || !entries[0].ends_with(";FA;;;BA)") {
+                print_who_may(&t.0, &log, &job).await;
+                panic!("others have access too: {access}");
+            }
         }
 
-        // What tells the rights from the folder. The program writes there by itself.
-        let user = process::User(Arc::new(process::desktop().unwrap().token));
-        found += &user.with_rights(rights_of_this_thread).unwrap();
-        let theirs = t.0.join("theirs.txt");
-        let script = format!("whoami /all & echo x > {}", theirs.display());
-        let (cmd, said) = (system("cmd.exe"), TestDir::new());
-        let (args, said) = (args(&["/d", "/c", &script]), said.0.join("said.txt"));
-        let mut started = start(&cmd, &args, &[], Some(&said), &job).unwrap();
-        let code = timeout(LONG, started.wait()).await.unwrap();
-        found += &format!("the program: {code:?}, its file: {}\n", theirs.exists());
-        found += &String::from_utf8_lossy(&std::fs::read(&said).unwrap());
-        found += &format!("after\n{}", icacls(&t.0, &["/t"]));
-        let owners = quiet(&cmd)
-            .args(["/d", "/c", "dir", "/q"])
-            .arg(&t.0)
-            .output();
-        found += &String::from_utf8_lossy(&owners.unwrap().stdout);
-        panic!("{kept:?} in the first file\n{found}");
+        let mut refused = true;
+        let whoami = paths::system().join("whoami.exe");
+        for log in [&log, &new] {
+            let mut started = start(&whoami, &[], &[], Some(log), &job).unwrap();
+            println!("{}: {:?}", log.display(), started.log_error);
+            refused &= started.log_error.is_some();
+            assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+        }
+        let kept = std::fs::read_to_string(&log).unwrap();
+        let made = new.exists();
+        if !refused || kept != "kept" || made {
+            access_to(&log);
+            access_to(&new);
+            print_who_may(&t.0, &log, &job).await;
+        }
+        assert!(refused);
+        assert_eq!(kept, "kept");
+        assert!(!made);
     }
 
     #[tokio::test]
