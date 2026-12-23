@@ -180,7 +180,7 @@ impl Workshop {
     async fn page(&self, query: &Query) -> Result<Arc<Page>, Trouble> {
         let ask = query.ask();
         let page = self.answer(query, &ask).await?;
-        // A list only has those that were asked for.
+        // In a list they are left out already.
         let one = matches!(ask, Ask::Item(..));
         if one && !query.adult && page.items.iter().any(|item| !item.everyone) {
             return Err(Trouble::new(NOT_FOR_ALL, None));
@@ -212,7 +212,11 @@ impl Workshop {
         let answer = timeout(ANSWER_WITHIN, fetch(&*self.0.web, ask)).await;
         *last = Some(Instant::now());
         let answer = answer.map_err(|_| Trouble::new(TOO_SLOW, None))??;
-        let page = Arc::new(read(ask, answer).await?);
+        let mut page = read(ask, query.page, answer).await?;
+        if matches!(ask, Ask::List(_)) && !query.adult {
+            page = for_everyone(page)?;
+        }
+        let page = Arc::new(page);
         self.keep(ask, &page);
         Ok(page)
     }
@@ -399,12 +403,12 @@ async fn body(mut answer: Response) -> Result<Vec<u8>, Trouble> {
     Ok(all)
 }
 
-async fn read(ask: &Ask, answer: Vec<u8>) -> Result<Page, Trouble> {
+async fn read(ask: &Ask, asked: u32, answer: Vec<u8>) -> Result<Page, Trouble> {
     let list = matches!(ask, Ask::List(_));
     let read = blocking(move || {
         let text = String::from_utf8_lossy(&answer);
         let page = if list {
-            workshop::read_list(&text)
+            workshop::read_list(&text, asked)
         } else {
             workshop::read_item(&text)
         };
@@ -416,6 +420,18 @@ async fn read(ask: &Ask, answer: Vec<u8>) -> Result<Page, Trouble> {
         })
     });
     read.await.map_err(|e| Trouble::new(DIFFERENT, e))?
+}
+
+/// Leaves out of a list what isn't rated for everyone. Steam was asked for no
+/// others, but one day it may not take notice of that any more.
+fn for_everyone(mut page: Page) -> Result<Page, Trouble> {
+    let before = page.items.len();
+    page.items.retain(|item| item.everyone);
+    if page.items.is_empty() && before > 0 {
+        let details = format!("none of Steam's {before} items is rated for everyone");
+        return Err(Trouble::unreadable(details));
+    }
+    Ok(page)
 }
 
 /// Opens an address in Steam. As a program of the user at the desktop, never with
@@ -885,6 +901,68 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_answer_that_cant_be_used_is_not_kept() {
+        let rig = Rig::new();
+        let mut other = item("11", "Rain");
+        other["consumer_appid"] = json!(730);
+        let one = |result: u32| {
+            let mut item = item("1234567", "Rain");
+            item["result"] = json!(result);
+            Does::Says(json!({"response": {"publishedfiledetails": [item]}}).to_string())
+        };
+        for (search, broken) in [
+            ("rain", Does::Says(page_with(&json!([])))),
+            ("snow", Does::Says(page_with(&json!([other])))),
+            ("1234567", one(16)),
+        ] {
+            let good = match search {
+                "1234567" => one(1),
+                _ => Does::Says(page_with(&json!([item("11", "Rain")]))),
+            };
+            let before = rig.questions();
+            rig.next([broken, good]);
+            let different = Err((DIFFERENT.into(), true));
+            assert_eq!(rig.titles(search).await, different, "{search}");
+            assert_eq!(rig.titles(search).await.unwrap(), ["Rain"], "{search}");
+            assert_eq!(rig.questions(), before + 2, "{search}");
+        }
+        // There are 9 pages. This is kept, as any other.
+        rig.next([Does::Says(page_with(&json!([])))]);
+        let before = rig.questions();
+        for _ in 0..2 {
+            let behind = rig.search("rain", 10).await;
+            assert_eq!(titles(&behind).unwrap().len(), 0);
+            assert_eq!(behind["pages"], 9);
+        }
+        assert_eq!(rig.questions(), before + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adult_items_are_left_out_unless_they_are_wanted() {
+        let rig = Rig::new();
+        let mut adult = item("12", "Adult");
+        adult["tags"] = json!([{"tag": "Video"}, {"tag": "Mature"}]);
+        let mut unrated = item("13", "Unrated");
+        unrated["tags"] = json!([{"tag": "Video"}]);
+        // Steam takes no notice of what was asked for.
+        let all = page_with(&json!([adult, item("11", "Rain"), unrated]));
+        let none = page_with(&json!([adult, unrated]));
+        let steam = [&all, &all, &none, &all].map(|page| Does::Says(page.clone()));
+        rig.next(steam);
+        assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
+        assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
+        assert_eq!(rig.questions(), 1);
+        let wanted = rig.all.browse(&json!({"adult": true})).await;
+        assert_eq!(titles(&wanted).unwrap(), ["Adult", "Rain", "Unrated"]);
+        assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
+        assert_eq!(rig.questions(), 2);
+
+        assert_eq!(rig.titles("b").await, Err((DIFFERENT.into(), true)));
+        assert_eq!(rig.titles("b").await.unwrap(), ["Rain"]);
+        assert_eq!(rig.questions(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_answer_as_long_as_it_may_be_is_read() {
         let rig = Rig::new();
         let page = page_with(&json!([item("11", "Rain")]));
@@ -1134,7 +1212,7 @@ mod tests {
             }
         }
         describe(&String::from_utf8_lossy(&text));
-        let page = read(&ask, text).await;
+        let page = read(&ask, query.page, text).await;
         match &page {
             Ok(page) => {
                 println!("  read: {} pages, {} items", page.pages, page.count);

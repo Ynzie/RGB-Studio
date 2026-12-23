@@ -195,8 +195,8 @@ pub struct Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable(pub &'static str);
 
-/// The list in the Workshop's page.
-pub fn read_list(html: &str) -> Result<Page, Unreadable> {
+/// The list in the Workshop's page. `asked`: which page of it was asked for.
+pub fn read_list(html: &str, asked: u32) -> Result<Page, Unreadable> {
     if html.len() > MAX_ANSWER {
         return Err(Unreadable("it is too long"));
     }
@@ -207,12 +207,20 @@ pub fn read_list(html: &str) -> Result<Page, Unreadable> {
     if number(list.get("eresult")).is_some_and(|result| result != 1) {
         return Err(Unreadable("the list is an error"));
     }
-    let items = list["results"].as_array().map_or(&[][..], Vec::as_slice);
-    let items = read_items(items)?;
+    let results = list["results"].as_array().map_or(&[][..], Vec::as_slice);
+    let items = read_items(results)?;
     let pages = number(list.get("total_pages")).unwrap_or(1);
+    let count = number(list.get("total_count")).unwrap_or(items.len() as u64);
+    if items.is_empty() && !results.is_empty() {
+        return Err(Unreadable("no item can be used"));
+    }
+    // There is nothing behind the last page, but there is on all others.
+    if items.is_empty() && count > 0 && u64::from(asked) <= pages.max(1) {
+        return Err(Unreadable("the items are missing"));
+    }
     Ok(Page {
         pages: pages.min(u64::from(MAX_PAGE)) as u32,
-        count: number(list.get("total_count")).unwrap_or(items.len() as u64),
+        count,
         items,
     })
 }
@@ -224,7 +232,18 @@ pub fn read_item(json: &str) -> Result<Page, Unreadable> {
     }
     let answer: Value = serde_json::from_str(json).map_err(|_| Unreadable("it isn't JSON"))?;
     let items = answer["response"]["publishedfiledetails"].as_array();
-    let items = read_items(items.ok_or(Unreadable("there is no item in it"))?)?;
+    let items = items.filter(|items| !items.is_empty());
+    let items = items.ok_or(Unreadable("there is no item in it"))?;
+    // 1 means that Steam has it, 9 that there is no such item. All others are
+    // troubles that may pass.
+    let result = |item: &Value| item.get("result").map(|result| number(Some(result)));
+    if !items
+        .iter()
+        .all(|i| matches!(result(i), None | Some(Some(1 | 9))))
+    {
+        return Err(Unreadable("the item is an error"));
+    }
+    let items = read_items(items)?;
     Ok(Page {
         pages: 1,
         count: items.len() as u64,
@@ -651,7 +670,7 @@ mod tests {
                 &list(json!([item("11", "Rain"), item("12", "Snow")])),
                 times,
             );
-            let read = read_list(&html).unwrap();
+            let read = read_list(&html, 1).unwrap();
             assert_eq!((read.pages, read.count), (334, 10_000));
             assert_eq!(
                 read.items[0],
@@ -671,7 +690,7 @@ mod tests {
     }
 
     fn read(items: Value) -> Vec<Found> {
-        read_list(&page(&list(items), 1)).unwrap().items
+        read_list(&page(&list(items), 1), 1).unwrap().items
     }
 
     #[test]
@@ -686,7 +705,7 @@ mod tests {
         ] {
             for times in [0, 1, 2] {
                 let html = page(&list(json!([item("11", title)])), times);
-                assert_eq!(read_list(&html).unwrap().items[0].title, title);
+                assert_eq!(read_list(&html, 1).unwrap().items[0].title, title);
             }
         }
         let cleaned = |title: &str| read(json!([item("11", title)]))[0].title.clone();
@@ -780,14 +799,49 @@ mod tests {
             pages: 0,
             count: 0,
         };
-        assert_eq!(read_list(&page(&none, 1)), Ok(nothing));
+        assert_eq!(read_list(&page(&none, 1), 1), Ok(nothing));
+    }
+
+    #[test]
+    fn a_list_that_lost_its_items_isnt_an_empty_one() {
+        let why = |list: &Value, asked: u32| read_list(&page(list, 1), asked).map_err(|e| e.0);
+        let missing = Err("the items are missing");
+        // It says that there are 10,000 on 334 pages.
+        let mut none = list(json!([]));
+        for asked in [1, 2, 334] {
+            assert_eq!(why(&none, asked), missing, "page {asked}");
+        }
+        // Behind the last page there is nothing.
+        for asked in [335, 1000] {
+            let behind = why(&none, asked).unwrap();
+            assert_eq!((behind.items.len(), behind.pages), (0, 334));
+        }
+        for pages in [json!(0), json!(null)] {
+            none["total_pages"] = pages;
+            assert_eq!(why(&none, 1), missing);
+        }
+
+        for (key, value) in [
+            ("consumer_appid", json!(730)),
+            ("result", json!(2)),
+            ("tags", json!([{"tag": "Application"}])),
+        ] {
+            let mut other = item("11", "Rain");
+            other[key] = value;
+            let useless = list(json!([other, null]));
+            for asked in [1, 335] {
+                assert_eq!(why(&useless, asked), Err("no item can be used"), "{key}");
+            }
+            let some = list(json!([other, item("12", "Snow")]));
+            assert_eq!(why(&some, 1).unwrap().items.len(), 1);
+        }
     }
 
     #[test]
     fn the_list_with_items_counts() {
         let (none, some) = (list(json!([])), list(json!([item("11", "Rain")])));
         for both in [json!([none, some]), json!([some, none])] {
-            assert_eq!(read_list(&page(&both, 1)).unwrap().items.len(), 1);
+            assert_eq!(read_list(&page(&both, 1), 1).unwrap().items.len(), 1);
         }
     }
 
@@ -795,12 +849,12 @@ mod tests {
     fn a_huge_number_of_pages_is_cut() {
         let mut list = list(json!([item("11", "Rain")]));
         list["total_pages"] = json!(u64::MAX);
-        assert_eq!(read_list(&page(&list, 1)).unwrap().pages, 1000);
+        assert_eq!(read_list(&page(&list, 1), 1).unwrap().pages, 1000);
     }
 
     #[test]
     fn other_pages_are_told_from_an_empty_list() {
-        let why = |html: &str| read_list(html).unwrap_err().0;
+        let why = |html: &str| read_list(html, 1).unwrap_err().0;
         for html in [
             "",
             "<html><body>An error was encountered while processing your request</body></html>",
@@ -851,7 +905,7 @@ mod tests {
         let answer = json!({"response": {"publishedfiledetails": [item("11", "Rain")]}});
         let manifest = "\"AppWorkshop\" { \"WorkshopItemsInstalled\" { \"11\" { } } }";
         let read_all = |text: &str| {
-            let _ = read_list(text);
+            let _ = read_list(text, 1);
             let _ = read_item(text);
             lists(text, "11");
             let _ = query(text).ask();
@@ -896,7 +950,7 @@ mod tests {
             let begins = "<script id=\"valve-ssr-data\">[";
             let parts = (MAX_ANSWER - begins.len() - 5) / part.len();
             let html = format!("{begins}{}null]", part.repeat(parts));
-            assert!(read_list(&html).is_err());
+            assert!(read_list(&html, 1).is_err());
         }
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
@@ -920,9 +974,13 @@ mod tests {
         );
         assert!(!found.everyone);
 
-        rain["consumer_app_id"] = json!(730);
+        let mut other = rain.clone();
+        other["consumer_app_id"] = json!(730);
+        let mut program = rain.clone();
+        program["tags"] = json!([{"tag": "Application"}]);
         for nothing in [
-            json!([rain]),
+            json!([other]),
+            json!([program]),
             json!([{"publishedfileid": "11", "result": 9}]),
         ] {
             let read = read_item(&answer(nothing).to_string()).unwrap();
@@ -932,6 +990,23 @@ mod tests {
         assert_eq!(why("<html>Forbidden</html>"), "it isn't JSON");
         assert_eq!(why("{\"response\": {}}"), "there is no item in it");
         assert_eq!(why("[]"), "there is no item in it");
+        assert_eq!(
+            why(&answer(json!([])).to_string()),
+            "there is no item in it"
+        );
+        // Failed, denied, too slow, too many questions, and what can't be.
+        for result in [
+            json!(2),
+            json!(15),
+            json!(16),
+            json!(84),
+            json!("no"),
+            json!(null),
+        ] {
+            rain["result"] = result;
+            let failed = answer(json!([rain])).to_string();
+            assert_eq!(why(&failed), "the item is an error", "{failed}");
+        }
         assert_eq!(why(&"1".repeat(9 << 20)), "it is too long");
     }
 
