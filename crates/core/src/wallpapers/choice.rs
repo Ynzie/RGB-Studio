@@ -1,12 +1,12 @@
 //! What the user has picked: which wallpaper for which monitor, and how it is
 //! played. Saved in settings.json.
 
-use crate::settings::Shared;
+use crate::settings::{Settings, Shared};
 use crate::store::SETTINGS;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Its key in the settings.
 const WALLPAPERS: &str = "wallpapers";
@@ -30,11 +30,7 @@ pub struct Choice {
 
 impl Choice {
     pub fn saved(shared: &Shared) -> Choice {
-        let settings = shared
-            .settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Choice::from_json(settings.get().get(WALLPAPERS))
+        Choice::from_json(settings(shared).get().get(WALLPAPERS))
     }
 
     /// Changes it and saves that. Keys this version doesn't know stay. Reads and
@@ -44,19 +40,10 @@ impl Choice {
         // From reading it to having saved it, or two changes undo each other.
         static CHANGING: Mutex<()> = Mutex::new(());
         let _lock = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-        let settings = || {
-            shared
-                .settings
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if settings().unread() {
-            shared.save_settings(); // reads them, if that works by now
-            if settings().unread() {
-                return Err(format!("{SETTINGS} could not be read"));
-            }
+        if !can_be_read(shared) {
+            return Err(format!("{SETTINGS} could not be read"));
         }
-        let old = settings().get().get(WALLPAPERS).cloned();
+        let old = settings(shared).get().get(WALLPAPERS).cloned();
         let mut choice = Choice::from_json(old.as_ref());
         change(&mut choice);
         let mut new = old.and_then(object).unwrap_or_default();
@@ -64,6 +51,11 @@ impl Choice {
         let partial = Map::from_iter([(WALLPAPERS.to_string(), Value::Object(new))]);
         shared.update_settings(&partial);
         Ok(())
+    }
+
+    /// Whether it has picks that are not for the next start of the app.
+    fn is_over(&self) -> bool {
+        !self.at_startup && !self.monitors.is_empty()
     }
 
     /// The user may have edited it: what is no good becomes the default.
@@ -109,6 +101,38 @@ impl Choice {
             "atStartup": self.at_startup,
         })
     }
+}
+
+/// When the app starts: forgets what was shown the last time, unless it is to be
+/// shown again. If the settings can't be read now, that is done as soon as they
+/// are: see `Settings::save`.
+pub(super) fn begin(shared: &Shared) {
+    if can_be_read(shared) && Choice::saved(shared).is_over() {
+        // Fails only if they can't be read.
+        let _ = Choice::change(shared, |choice| choice.monitors.clear());
+    }
+}
+
+/// The same with these settings, which are just being read.
+pub(crate) fn forget_unless_wanted(settings: &mut Map<String, Value>) {
+    if Choice::from_json(settings.get(WALLPAPERS)).is_over() {
+        settings[WALLPAPERS]["monitors"] = json!({});
+    }
+}
+
+/// Tries it once more if it hasn't worked yet.
+fn can_be_read(shared: &Shared) -> bool {
+    if settings(shared).unread() {
+        shared.save_settings(); // reads them first
+    }
+    !settings(shared).unread()
+}
+
+fn settings(shared: &Shared) -> MutexGuard<'_, Settings> {
+    shared
+        .settings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn object(v: Value) -> Option<Map<String, Value>> {

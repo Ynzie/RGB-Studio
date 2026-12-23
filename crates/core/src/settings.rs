@@ -1,6 +1,7 @@
 //! App settings, and the state every part of the app shares.
 
 use crate::store::{Store, SETTINGS};
+use crate::wallpapers::choice;
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::PathBuf;
@@ -155,6 +156,8 @@ impl Settings {
                 Err(e) => return (None, Err(e)),
             };
             let (mut settings, _) = Settings::from_file(file);
+            // Too late for the start of the app, which would have done this.
+            choice::forget_unless_wanted(&mut settings.map);
             settings.map.extend(changes.clone());
             *self = settings;
         }

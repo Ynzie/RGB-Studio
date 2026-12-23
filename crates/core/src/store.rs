@@ -19,6 +19,16 @@ pub const ZONE_FMT: &str = "zonefmt.json";
 const LOG: &str = "app.log";
 const LOG_LIMIT: u64 = 1024 * 1024;
 
+/// For work with files, which can wait for a locked one.
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime is shutting down and will drop this task too.
+        Err(_) => std::future::pending().await,
+    }
+}
+
 pub struct Store {
     pub dir: PathBuf,
 }

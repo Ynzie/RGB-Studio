@@ -15,6 +15,7 @@ use crate::device::{Device, DeviceState};
 use crate::effects::Effects;
 use crate::openrgb::Timeouts;
 use crate::settings::Shared;
+use crate::store::blocking;
 use connection::Link;
 use looks::Looks;
 use serde_json::{json, Map, Value};
@@ -316,18 +317,12 @@ impl Engine {
         }
     }
 
-    /// For work with files, which can wait for a locked one.
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Engine) -> T + Send + 'static,
     ) -> T {
         let engine = self.clone();
-        match tokio::task::spawn_blocking(move || work(&engine)).await {
-            Ok(done) => done,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            // The runtime is shutting down and will drop this task too.
-            Err(_) => std::future::pending().await,
-        }
+        blocking(move || work(&engine)).await
     }
 
     fn log(&self, msg: &str) {
