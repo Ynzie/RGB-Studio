@@ -298,9 +298,17 @@ function Get-Colors($window) {
   $most = ($seen.Values | Measure-Object -Maximum -Sum)
   [pscustomobject]@{ Count = $seen.Count; Most = [math]::Round(100 * $most.Maximum / $most.Sum) }
 }
+# The window is there before its page has drawn anything, most of all with a
+# WebView2 that runs for the first time. So this says how long that took.
 function Test-Colors($what, $window) {
-  $colors = Get-Colors $window
-  Check "${what}: the window isn't blank" ($colors.Count -gt 40 -and $colors.Most -lt 95) "$($colors.Count) colors, $($colors.Most)% in one"
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $first = Get-Colors $window
+  $drawn = Wait-For 60 { $now = Get-Colors $window; if ($now.Count -gt 40 -and $now.Most -lt 95) { $now } }
+  $last = if ($drawn) { $drawn } else { Get-Colors $window }
+  $found = "$($last.Count) colors, $($last.Most)% in one"
+  if ($watch.Elapsed.TotalSeconds -gt 3) { $found += ", after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; at first $($first.Count) colors, $($first.Most)% in one" }
+  if (-not $drawn) { $found += "; texts: $((Get-Texts $window) -join ' | ')" }
+  Check "${what}: the window isn't blank" $drawn $found
 }
 # The texts of the page, as a screen reader gets them.
 function Get-Texts($window) {

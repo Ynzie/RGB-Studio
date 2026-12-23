@@ -82,6 +82,7 @@ function Install-Old($arguments, $folder, [bool]$atLogon) {
   Check 'v1.1.1 has stored an overlay layout' ($stored -eq '2' -and $written) "$stored elements, in $($written.Name)"
   $task = Wait-For 60 { Get-Task }
   Check 'v1.1.1 has made its scheduled task' ($task.Actions[0].Execute -eq $exe) $task.Actions[0].Execute
+  Show-Memory 'v1.1.1, window open' (Get-MainApp $exe).ProcessId
 }
 function Read-Shared($file) {
   $stream = New-Object IO.FileStream $file, 'Open', 'Read', 'ReadWrite, Delete'
