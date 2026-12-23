@@ -211,11 +211,10 @@ $cases = [ordered]@{
   'webview2-missing' = {
     $client = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     $before = (Get-ItemProperty $client -ErrorAction SilentlyContinue).pv
-    $entry = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView' -ErrorAction SilentlyContinue
-    if ($entry) {
-      $parts = [regex]::Match($entry.UninstallString, '^"([^"]+)"\s*(.*)$')
-      $code = Invoke-Setup $parts.Groups[1].Value "$($parts.Groups[2].Value) --force-uninstall"
-      Note "removed WebView2 $before (exit code $code)"
+    $setup = Get-Item "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\Installer\setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($setup) {
+      $code = Invoke-Setup $setup.FullName '--uninstall --msedgewebview --system-level --force-uninstall'
+      Note "tried to remove WebView2 $before with $($setup.FullName): exit code $code"
     }
     if ((Get-ItemProperty $client -ErrorAction SilentlyContinue).pv -match '[1-9]') { Note 'WebView2 can''t be removed here, so its installation is not tried'; return }
     Write-UserData $true
