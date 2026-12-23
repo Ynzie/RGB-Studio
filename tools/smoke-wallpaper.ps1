@@ -39,10 +39,12 @@ $library = "$drive\Spiele & Gr$([char]0xF6)$([char]0xDF)e\Steam Library"
 $workshop = 'steamapps\workshop\content\431960'
 $engine = Join-Path $steam 'steamapps\common\wallpaper_engine'
 $pictureFile = Join-Path $env:PUBLIC "Pictures\my w$([char]0xE4)llpaper.png"
+$gifFile = Join-Path $env:PUBLIC 'Pictures\one that moves.gif'
 $brokenFile = Join-Path $env:PUBLIC 'Videos\broken video.mp4'
 
 $colors = @{
   picture = [Drawing.Color]::FromArgb(230, 20, 120)
+  gif     = [Drawing.Color]::FromArgb(0, 204, 204) # one that Windows has in every GIF
   video   = [Drawing.Color]::FromArgb(20, 170, 90)
   web     = [Drawing.Color]::FromArgb(30, 90, 220)
   preset  = [Drawing.Color]::FromArgb(240, 140, 20)
@@ -106,6 +108,7 @@ window.wallpaperPropertyListener = { applyUserProperties(changed) {
   Write-Text (Join-Path $folder 'scene.json') '{"objects": 5'
 
   New-Picture $pictureFile $colors.picture
+  New-Picture $gifFile $colors.gif
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $brokenFile) | Out-Null
   [IO.File]::WriteAllBytes($brokenFile, $noise)
 }
@@ -163,6 +166,20 @@ function Select-Wallpaper($title) {
 # Waits until the tab says this of the only wallpaper.
 function Wait-State($title, $state, [int]$seconds = 40) {
   Wait-For $seconds { $rows = @((Read-Tab).rows); if ($rows.Count -eq 1 -and $rows[0].title -eq $title -and $rows[0].state -eq $state) { $rows[0] } }
+}
+# Has the page keep what it says of the wallpapers and when, from now on. Asked
+# for it from here, it may have said "Starting..." and "Playing" in between.
+function Watch-Tab {
+  [void](Invoke-Page $page @'
+(() => { const box = document.querySelector('#wpNowRows');
+  if (window.smokeSaid) { window.smokeSaid.length = 0; return }
+  const said = window.smokeSaid = [];
+  new MutationObserver(() => box.querySelectorAll('.wp-now-row').forEach((row) => {
+    const title = row.querySelector('b').textContent, text = row.querySelector('.wp-said').textContent, last = said[said.length - 1];
+    if (!last || last.title !== title || last.text !== text) said.push({ title, text, at: Date.now() });
+  })).observe(box, { childList: true, subtree: true });
+})()
+'@)
 }
 function Update-Library {
   Push-Tab '#wpRescan'
@@ -286,21 +303,37 @@ function Show-PlayerLogs {
 # at once whether the scene was loaded by then, by what the player says before it
 # draws. On a slow machine that look may come late and miss a window that was
 # visible too early, but it never blames one that wasn't. `how` tells how often
-# the window was seen while it was hidden.
+# the window was seen while it was hidden, and `hidden` when that was last.
 function Wait-FirstPicture($before) {
-  $hidden = 0
+  $hidden = 0; $at = 0
   $end = (Get-Date).AddSeconds(40)
   while ((Get-Date) -lt $end) {
     foreach ($id in @(Get-Player | Where-Object { $_.Id -ne $before } | ForEach-Object { $_.Id })) {
       $window = [Desktop]::WindowsOf($id) | Where-Object { [Desktop]::Path($_)[0] -like 'FrameRustWallpaperWindow_*' } | Select-Object -First 1
       if (-not $window) { continue }
-      if (-not [Native]::IsWindowVisible($window)) { $hidden++; continue }
+      $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      if (-not [Native]::IsWindowVisible($window)) { $hidden++; $at = $now; continue }
       $said = @(Get-ChildItem $data -Filter 'wallpaper-*.log' | ForEach-Object { Read-Log $_.Name })
-      return @{ loaded = [bool]($said -match '^Target FPS '); how = "seen $hidden times while it was hidden, then visible; the log had $($said.Count) lines" }
+      return @{ visible = $true; hidden = $at; loaded = [bool]($said -match '^Target FPS '); how = "seen $hidden times while it was hidden, then visible; the log had $($said.Count) lines" }
     }
     Start-Sleep -Milliseconds 5
   }
-  @{ loaded = $false; how = "never visible, seen $hidden times while it was hidden" }
+  @{ visible = $false; hidden = $at; loaded = $false; how = "never visible, seen $hidden times while it was hidden" }
+}
+# Clicks a wallpaper whose window is hidden until it has its first picture, and
+# checks that the tab tells that. Gives what Wait-FirstPicture has seen.
+function Test-Begin($search, $title) {
+  $before = (Get-Player).Id
+  Watch-Tab
+  Select-Wallpaper $search
+  $first = Wait-FirstPicture $before
+  Check 'the tab says that it plays' (Wait-State $title 'on') (Read-Rows)
+  $said = @(Invoke-Page $page 'window.smokeSaid' | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.title -eq $title })
+  $how = "$(($said | ForEach-Object { "$($_.text) $($_.at - $said[0].at) ms" }) -join ', '); its window: $($first.how)"
+  Check 'after it has said that it starts' ($said.Count -eq 2 -and $said[0].text -match '^Starting' -and $said[1].text -eq 'Playing') $how
+  Check 'and not before its window could be seen' ($first.visible -and $said.Count -and $said[-1].at -ge $first.hidden) `
+    $(if ($first.hidden) { "$($said[-1].at - $first.hidden) ms after it was last hidden" } else { 'it was never seen hidden' })
+  $first
 }
 function Get-Starts { @((Read-Log 'app.log') -match ' wallpaper player started on ').Count }
 
@@ -308,7 +341,7 @@ $parts = [ordered]@{
   'install' = {
     New-Library
     # The user's own files, as if they had been chosen in the dialog.
-    Write-Text (Join-Path $data 'settings.json') (@{ wallpapers = @{ own = @($pictureFile, $brokenFile) } } | ConvertTo-Json -Depth 5)
+    Write-Text (Join-Path $data 'settings.json') (@{ wallpapers = @{ own = @($pictureFile, $gifFile, $brokenFile) } } | ConvertTo-Json -Depth 5)
     $code = Invoke-Setup $New '/S'
     Check 'installed' ($code -eq 0 -and (Test-Path $exe)) "exit code $code, $setupSeconds s"
     $files = @(Get-ChildItem (Split-Path -Parent $player) -Recurse -File)
@@ -331,7 +364,7 @@ $parts = [ordered]@{
     Test-Icon 'its icon in the tray has a menu'
     Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
     $cards = @(Wait-For 20 { $all = @(Get-Cards); if ($all.Count -and -not ($all | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and -not $_.picture })) { $all } })
-    Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 12) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
+    Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 13) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
     Check 'their pictures are shown' ($cards.Count -and -not ($cards | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and $_.picture -ne 96 })) (($cards | ForEach-Object { "$($_.title) $($_.picture)" }) -join ', ')
     $why = { param($title) ($cards | Where-Object { $_.title -eq $title -and -not $_.can }).why }
     Check 'a program can''t be picked' ((& $why 'Smoke Program') -match 'program') (& $why 'Smoke Program')
@@ -351,9 +384,7 @@ $parts = [ordered]@{
   }
   # The first WebView2 player here ever: nobody has made its folder.
   'a picture of the user''s own' = {
-    Select-Wallpaper 'llpaper'
-    $title = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
-    Check 'the tab says that it plays' (Wait-State $title 'on') (Read-Rows)
+    [void](Test-Begin 'llpaper' ([IO.Path]::GetFileNameWithoutExtension($pictureFile)))
     $script:last = Test-Player 'picture'
     Test-Seen 'picture' $colors.picture
     $folder = @(Get-ChildItem $browsers -Directory -ErrorAction SilentlyContinue)
@@ -388,11 +419,16 @@ $parts = [ordered]@{
     Show-Load 'the app, window open, with a video' $app.ProcessId
   }
   'a web page' = {
-    Select-Wallpaper 'Smoke Page'
-    Check 'the tab says that it plays' (Wait-State 'Smoke Page' 'on') (Read-Rows)
+    [void](Test-Begin 'Smoke Page' 'Smoke Page')
     $script:last = Test-Player 'web page'
     Test-Seen 'web page' $colors.web
     Show-PlayerLogs
+  }
+  'a GIF' = {
+    $title = [IO.Path]::GetFileNameWithoutExtension($gifFile)
+    [void](Test-Begin $title $title)
+    $script:last = Test-Player 'GIF'
+    Test-Seen 'GIF' $colors.gif
   }
   'a preset' = {
     Select-Wallpaper 'Smoke Preset'
@@ -401,12 +437,9 @@ $parts = [ordered]@{
     Test-Seen 'preset' $colors.preset
   }
   'a scene' = {
-    $before = (Get-Player).Id
-    Select-Wallpaper 'Smoke Scene'
-    $first = Wait-FirstPicture $before
+    $first = Test-Begin 'Smoke Scene' 'Smoke Scene'
     Check 'its window can''t be seen before it is loaded' $first.loaded $first.how
-    Check 'the tab says that it plays' (Wait-State 'Smoke Scene' 'on') (Read-Rows)
-    Check 'and only then: its window is there by now' (Get-WallpaperWindow (Get-Player).Id)
+    Check 'and is behind the icons once the tab says that it plays' (Get-WallpaperWindow (Get-Player).Id)
     $script:last = Test-Player 'scene'
     Test-Seen 'scene' $colors.scene
     Show-PlayerLogs
@@ -429,7 +462,7 @@ $parts = [ordered]@{
     $pageLog = Join-Path $data 'wallpaper-page.log'
     Write-Text $pageLog 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`index.html`, title="My \"own\" page", mode=x). Press Ctrl-C to stop.'
     $sceneLog = Join-Path $data 'wallpaper-scene.log'
-    Write-Text $sceneLog (@("Scene        : $library\$workshop\1004", 'Error: not found: `C:\Users\some one\Videos\My scene.mp4` (os error 2)', 'GPU          : Some card (Dx12, present=mailbox, format=Bgra8Unorm, BC=true)',
+    Write-Text $sceneLog (@("Scene        : $library\$workshop\1004", 'Error: not found: `C:\Users\some one\Videos\My scene.mp4` (os error 2)', 'Error: not found: `\\server1\some one\My scene.mp4` (os error 2)', 'GPU          : Some card (Dx12, present=mailbox, format=Bgra8Unorm, BC=true)',
       'Scene Stats  : ortho=640x480, layers=1 (skipped=2), effects=0 (0 passes)', 'Monitor \\.\DISPLAY1 render warning: too large', 'Monitor \\.\DISPLAY1 render warning: too large') -join "`r`n")
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'diagnose.ps1') | ForEach-Object { Write-Host "    | $_" }
     $lines = @(Get-Content (Join-Path $root 'diagnostics\report.txt'))
@@ -441,16 +474,21 @@ $parts = [ordered]@{
     $players = @($part -match '^player: ')
     Check 'of its version' ($players.Count -ge 1 -and -not ($players -notmatch '  version \d+\.\d+\.\d+$')) ($players -join ' / ')
     Check 'of the graphics card and its driver' ($part -match '^graphics card: \S.*  driver \d[\d.]+ of \d{4}-') (($part -match '^graphics card') -join ' / ')
-    Check 'of what was started last, by its Workshop number' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-').Count -eq 1) (($part -match '^last started') -join ' / ')
+    Check 'of what was started last, by its Workshop number, and of its log' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-\S+, see wallpaper-[0-9a-f]{16}$').Count -eq 1) (($part -match '^last started') -join ' / ')
     Check 'and of how the player draws a scene' ($part -match '^wallpaper-scene: GPU +: Some card' -and $part -match '^wallpaper-scene: Scene Stats ' -and $part -match '^wallpaper-scene: Monitor .* render warning: .*  \(2 times\)$' -and $part -match '^wallpaper-scene: Error: not found: `<file>\.mp4` \(os error 2\)$' -and -not ($part -match '^(wallpaper-|last started).*(Smoke|My scene)')) (($part -match '^wallpaper-') -join ' / ')
     Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
     Check 'of Windows'' settings' ($part -match '^User Account Control: on' -and $part -match '^Secondary Logon .*: \w+, start \w+') (($part -match 'Control|Secondary') -join ' / ')
     Check 'and nowhere who uses the PC' (-not ($lines -match '(?i)[\\/]users[\\/]+(?!public|<user>)' -or $lines -match 'some one')) (($lines -match '(?i)[\\/]users[\\/]' | Select-Object -First 3) -join ' / ')
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-scene.log.tail.txt'))
-    Check 'in the log a path is only a number or a kind of file' ($kept -match '(?m)^Scene +: <Workshop 1004>\s*$' -and $kept -match '`<file>\.mp4`' -and $kept -notmatch '[A-Za-z]:\\') $kept
+    Check 'in the log a path is only a number or a kind of file' ($kept -match '(?m)^Scene +: <Workshop 1004>\s*$' -and $kept -match '`<file>\.mp4`' -and $kept -notmatch '[A-Za-z]:\\|server1|some one') $kept
     Check 'and has the end of the player''s log' (@(Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt').Count -eq 3) ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-page.log.tail.txt'))
     Check 'without the title of what was played' ($kept.Trim() -eq 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`<file>.html`, mode=x). Press Ctrl-C to stop.') $kept
+    $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\settings.json'))
+    $had = ($kept | ConvertFrom-Json).wallpapers
+    Check 'and the settings are without the user''s own files' (($had.own -join ' ') -eq '<file>.png <file>.gif <file>.mp4' -and @($had.monitors.PSObject.Properties.Value) -contains '<Workshop 1001>' -and $kept -notmatch 'broken video|Pictures') ($had | ConvertTo-Json -Compress)
+    $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\app.log'))
+    Check 'as the app''s log is' ($kept -match 'wallpaper player started on \\\\\.\\DISPLAY1: Image' -and $kept -notmatch 'broken video|Pictures') "$(($kept -split "`n").Count) lines"
     Remove-Item $pageLog, $sceneLog
   }
   'another resolution' = {
@@ -768,7 +806,7 @@ $parts = [ordered]@{
     Stop-Process -Id $app.ProcessId -Force
   }
   # GitHub answers the runners' shared addresses with 403 now and then.
-  'the log' = { Test-AppLog 0 'wallpaper player (started on \S+: \w+(, Workshop \d+)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$' }
+  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$' }
 }
 # The parts of a player's WebView2 that show the page: the browser and those that
 # draw. Others come and go.

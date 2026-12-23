@@ -236,7 +236,8 @@ function New-Picture($file, $color, [int]$width = 640, [int]$height = 400) {
   $canvas = [Drawing.Graphics]::FromImage($drawing)
   $canvas.Clear($color)
   $canvas.Dispose()
-  $drawing.Save($file)
+  # Whatever its name is, it is a PNG otherwise.
+  if ($file -like '*.gif') { $drawing.Save($file, [Drawing.Imaging.ImageFormat]::Gif) } else { $drawing.Save($file) }
   $drawing.Dispose()
 }
 # Three seconds in one color, as an AVI of JPEG pictures: made here, so that no
