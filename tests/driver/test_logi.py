@@ -421,7 +421,7 @@ class Saving(DriverTest):
         self.save(cableHz=500)
         foreign = self.full_of_foreign_macros()[15]
         self.assertTrue(self.save(buttons=self.buttons(b3=self.MACRO))["ok"])
-        kept, = [f for f in os.listdir(self.backups) if f.endswith("sector15.bin")]
+        kept, = [f for f in os.listdir(self.backups) if f.endswith("-sector1-macro15.bin")]
         with open(os.path.join(self.backups, kept), "rb") as f:
             self.assertEqual(f.read(), foreign)
 
@@ -662,6 +662,78 @@ class Saving(DriverTest):
                 else:
                     self.assertIn("no free space", answer["error"])
                     self.assertEqual(self.sim.writes, [])
+
+    def macro(self, k):
+        return signed(bytes([0x43, 0, k, 0xFF]) + bytes(249))
+
+    def linked(self, head, **links):
+        """A profile whose buttons link to macro sectors: b3=15."""
+        data = profile7(head)
+        for b, s in links.items():
+            at = 48 + 4 * int(b[1:])
+            data[at:at + 4] = bytes([0, s, 0, 0])
+        return signed(data)
+
+    def test_a_macro_s_backup_belongs_to_its_profile(self):
+        self.sim.sectors.update({1: self.linked("06030200", b3=15), 15: self.macro(4)})
+        self.save(cableHz=500)
+        self.sim.sectors.update({1: signed(profile7()), 2: self.linked("03030000", b3=15), 15: self.macro(5)})
+        self.sim.current = 2
+        self.save(cableHz=250)
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual(self.sim.sectors[15], self.macro(5))
+        self.assertEqual(self.sim.sectors[2], self.linked("03030000", b3=15))
+
+    def test_restore_finds_out_that_there_is_no_room_before_it_writes(self):
+        self.sim.sectors.update({1: self.linked("06030200", b3=14, b4=15), 14: self.macro(4), 15: self.macro(5)})
+        self.save(cableHz=500)
+        self.sim.sectors.update({k: self.macro(9) for k in range(6, 16)})
+        self.sim.sectors[2] = self.linked("03030000", b3=15)
+        self.sim.log.clear()
+        self.assertIn("no free space", self.restore()["error"])
+        self.assertEqual(self.sim.writes, [])
+
+    def test_a_fault_anywhere_in_a_restore(self):
+        # One macro goes back in place, one beside another profile's. Then the
+        # mouse goes on to profile 2, and Restore is pressed again.
+        first = self.linked("06030200", b3=14, b4=15)
+        self.sim.sectors.update({1: first, 14: self.macro(4), 15: self.macro(5)})
+        self.save(cableHz=500)
+        self.sim.current = 2
+        self.save(cableHz=250)
+        self.sim.current = 1
+        self.sim.sectors.update({2: self.linked("03000000", b3=15), 14: self.macro(8), 15: self.macro(9)})
+        start = dict(self.sim.sectors)
+        step = broke = 0
+        while True:
+            self.sim.sectors, self.sim.current, self.sim.asleep_until = dict(start), 1, 0
+            self.sim.log.clear()
+            logi._unfinished.clear()
+            left = [step]
+            def on_call(sim, feature, fn, p):
+                if feature == ONBOARD:
+                    left[0] -= 1
+                    if left[0] < 0:
+                        sim.asleep_until = None
+            self.sim.on_call = on_call
+            answer = self.restore()
+            self.sim.on_call, self.sim.asleep_until = None, 0
+            if not answer["ok"] and self.sim.writes:
+                broke += 1
+                self.sim.current = 2
+                self.assertTrue(self.restore()["ok"], step)
+            if answer["ok"] or self.sim.writes:
+                self.assertEqual(self.sim.sectors[2], start[2], step)
+                self.assertEqual(self.sim.sectors[15], self.macro(9), step)
+                self.assertEqual((self.sim.sectors[14], self.sim.sectors[13]), (self.macro(4), self.macro(5)), step)
+                self.assertEqual(self.changed(first), {65: 13}, step)
+                self.assertEqual(self.sim.current, 1)
+            else:
+                self.assertEqual(self.sim.sectors, start)
+            if left[0] >= 0:
+                break
+            step += 1
+        self.assertGreater(broke, 50)
 
     def test_a_restore_that_broke_off_goes_on_where_it_was(self):
         for then in ("restore", "save"):

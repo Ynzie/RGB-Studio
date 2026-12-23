@@ -714,6 +714,12 @@ def _backup(backup_dir, prefix, sector, data):
     return bk
 
 
+def _macro_of(profile, sector):
+    """Format 7: a macro's backup is the profile's. Another one may have had
+    another macro in the same sector."""
+    return f"{profile}-macro{sector}"
+
+
 def _write_verified(m, i, sector, data):
     for again in (True, False):
         try:
@@ -785,7 +791,7 @@ def _place_macros(m, i, desc, old, cur, buttons, backup_dir, prefix, order):
         cur_chunk += code
     chunks.append(cur_chunk)
     if desc["format"] == 7:
-        return _write_macros7(m, i, desc, chunks, where, mine, reserved, unsure, backup_dir, prefix)
+        return _write_macros7(m, i, desc, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix)
     # Pick sectors: this profile's old macro sectors / ours first, then blank ones from the top.
     last = max(desc["sectors"], 2) - 1
     picks = []
@@ -817,7 +823,7 @@ def _macro_sector(chunk, size, order):
     return bytes(data)
 
 
-def _write_macros7(m, i, desc, chunks, where, mine, reserved, unsure, backup_dir, prefix):
+def _write_macros7(m, i, desc, cur, chunks, where, mine, reserved, unsure, backup_dir, prefix):
     """Format 7: into sectors that nothing uses, so that the profile and its
     macros stay whole until the new profile is written. The ones it uses now are
     taken only when there are no others."""
@@ -841,7 +847,7 @@ def _write_macros7(m, i, desc, chunks, where, mine, reserved, unsure, backup_dir
         data = _macro_sector(chunk, size, ">")
         if held[s] != data:
             if not _blank(held[s]) and not _ours(held[s], size):
-                _backup(backup_dir, prefix, s, held[s])
+                _backup(backup_dir, prefix, _macro_of(cur, s), held[s])
             _write_verified(m, i, s, data)
         flog(f"macro sector {s:#06x}: {chunk.hex()}")
     return {k: (picks[c], off) for k, (c, off) in where.items()}
@@ -979,7 +985,7 @@ def save(m, req, backup_dir):
             if 0 < s < desc["sectors"]:
                 data = _read_for_save(m, i, desc, s)
                 if not _blank(data):
-                    _backup(backup_dir, prefix, s, data)
+                    _backup(backup_dir, prefix, _macro_of(sector, s), data)
     bk = _backup(backup_dir, prefix, sector, old)
     buttons = req.get("buttons")
     if buttons is not None:
@@ -1038,8 +1044,10 @@ def restore(m, backup_dir):
     if len(data) != desc["size"] or not crc_order(data) or (fmt == 7 and not parse_profile7(data)):
         raise HidppError("the backup file is damaged")
     if fmt == 7:
-        data = _restore_macros7(m, i, desc, sector, data, backup_dir, prefix)
-        _unfinished.setdefault((who, sector), data)    # if this breaks off, the next try goes on here
+        data, macros = _plan_restore7(m, i, desc, sector, data, file)
+        _unfinished[who, sector] = data                # if this breaks off, the next try goes on here
+        for s, macro in macros.items():
+            _write_verified(m, i, s, macro)
     _write_verified(m, i, sector, data)                # older ones: first, as it drops our macro links
     _reload(m, i, desc, sector)
     _unfinished.pop((mouse_id(m, fmt), sector), None)
@@ -1053,14 +1061,10 @@ def _linked7(profile):
     return {profile[o + 1] for o in range(BTN7_OFF, END7_OFF, 4) if profile[o] == 0x00}
 
 
-def _restore_macros7(m, i, desc, sector, profile, backup_dir, prefix):
-    """Puts back the macros that the profile to be restored links to. Where
-    another profile has its own by now, ours goes to a blank sector and is
-    linked there. Returns the profile. It is written after this, so if this
-    fails, Restore can be pressed again."""
-    def file(s):
-        return os.path.join(backup_dir, f"{prefix}{s}.bin")
-
+def _plan_restore7(m, i, desc, sector, profile, file):
+    """What to write to restore a profile: (the profile, {sector: macro}). Where
+    another profile has its own macro by now, the original goes to a blank
+    sector and is linked there. Nothing is written before all of it is known."""
     size, profiles = desc["size"], set(directory(m, i, desc))
     taken, unsure = set(profiles) | {0, sector}, False
     for p in profiles - {sector}:
@@ -1070,11 +1074,12 @@ def _restore_macros7(m, i, desc, sector, profile, backup_dir, prefix):
         elif not _blank(sec) or os.path.exists(file(p)):
             unsure = True
     profile, links = bytearray(profile), _linked7(profile)
-    used = set()
+    macros = {}
     for s in sorted(links - profiles - {0}):
-        if s >= desc["sectors"] or not os.path.exists(file(s)):
+        kept = file(_macro_of(sector, s))
+        if s >= desc["sectors"] or not os.path.exists(kept):
             continue
-        with open(file(s), "rb") as f:
+        with open(kept, "rb") as f:
             data = f.read()
         if len(data) != size:
             raise HidppError("the backup file of a macro is damaged")
@@ -1083,18 +1088,16 @@ def _restore_macros7(m, i, desc, sector, profile, backup_dir, prefix):
             continue
         to = s
         if s in taken or (unsure and not _blank(now)):
-            to = next((t for t in range(desc["sectors"] - 1, 0, -1) if t not in taken | links | used
+            to = next((t for t in range(desc["sectors"] - 1, 0, -1) if t not in taken | links | set(macros)
                        and _read_for_save(m, i, desc, t) in (data, b"\xff" * size)), None)
             if to is None:
                 raise HidppError("no free space in the mouse's memory for the original macros")
             for o in range(BTN7_OFF, END7_OFF, 4):
                 if profile[o] == 0x00 and profile[o + 1] == s:
                     profile[o + 1] = to
-            used.add(to)
-        if _read_for_save(m, i, desc, to) != data:
-            _write_verified(m, i, to, data)
+        macros[to] = data
     profile[-2:] = struct.pack(">H", crc16(bytes(profile[:-2])))
-    return bytes(profile)
+    return bytes(profile), macros
 
 
 def _restore_macros(m, i, desc, sector, backup_dir, prefix):
