@@ -143,13 +143,12 @@ function Stop-Desktop {
   [void](Wait-For 20 { -not (Get-Process explorer -ErrorAction SilentlyContinue) -and [Desktop]::Shell() -eq 0 })
 }
 function Start-Desktop {
-  # The first one may crash, as other parts of the old desktop are still ending.
+  # The first one may crash or lose its desktop after some seconds, as other parts
+  # of the old one are still ending. A player that was started for it is gone by the
+  # time the next one is there.
   foreach ($try in 1..5) {
     $id = Start-WithoutAdmin "$env:SystemRoot\explorer.exe"
-    if (Wait-For 20 { [Desktop]::Shell() -eq $id }) {
-      Start-Sleep 5
-      if ([Desktop]::Shell() -eq $id) { return $id }
-    }
+    if ((Wait-For 20 { [Desktop]::Shell() -eq $id }) -and -not (Wait-For 15 { [Desktop]::Shell() -ne $id })) { return $id }
     Note "Explorer didn't stay, try $try"
     Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep 2
@@ -182,8 +181,6 @@ $parts = [ordered]@{
   }
   'a wallpaper' = {
     $shell = Start-Desktop
-    # One that was started for an Explorer that has crashed since is gone by now.
-    Start-Sleep 5
     Check 'Explorer runs as on an ordinary PC' ([Desktop]::Integrity($shell) -eq 8192 -and -not [Native]::IsElevated($shell)) "integrity level $([Desktop]::Integrity($shell))"
     $found = Wait-For 30 { Get-Player }
     Check 'the player runs' (@($found).Count -eq 1 -and $found.Path -eq $player) "$($found.Id) $($found.Path)"
