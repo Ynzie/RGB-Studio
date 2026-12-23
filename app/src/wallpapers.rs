@@ -456,17 +456,20 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Why a player ended, from the end of its log: the last thing the player itself
-/// has said about it. The browser it uses writes its own troubles there too,
-/// with "ERROR" in them, and nobody can do anything with those.
-fn reason(log: &Path) -> Option<String> {
+fn end_of(log: &Path) -> Option<String> {
     let mut file = File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
     let start = length.saturating_sub(LOG_END);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut end = Vec::new();
     file.take(LOG_END).read_to_end(&mut end).ok()?;
-    let end = String::from_utf8_lossy(&end);
+    Some(String::from_utf8_lossy(&end).into_owned())
+}
+
+/// Why a player ended, from the end of its log: the last thing the player itself
+/// has said about it. The browser it uses writes its own troubles there too,
+/// with "ERROR" in them, and nobody can do anything with those.
+fn reason(log: &Path) -> Option<String> {
     let said = |line: &str| {
         let line = line.replace('\t', " ").replace(char::is_control, "");
         let panic = || {
@@ -476,8 +479,15 @@ fn reason(log: &Path) -> Option<String> {
         let said = line.trim().strip_prefix("Error: ").or_else(panic)?;
         (!said.trim().is_empty()).then(|| said.trim().to_string())
     };
-    let said = end.rsplit(['\n', '\r']).find_map(said)?;
+    let said = end_of(log)?.rsplit(['\n', '\r']).find_map(said)?;
     Some(for_people(&said).chars().take(MAX_REASON).collect())
+}
+
+/// Whether the player had nothing of its video a moment after its start. It goes
+/// on all the same, also with a file that is no video at all.
+fn has_no_video(log: &Path) -> bool {
+    let said = end_of(log).unwrap_or_default();
+    said.lines().any(|line| line.contains("] vo=None "))
 }
 
 /// The player prints an error of WebView2 as its source code has it.
@@ -511,8 +521,9 @@ mod this_pc {
     use rgb_core::wallpapers::players::{HostError, Player};
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::CloseHandle;
+    use tokio::time::{sleep_until, Instant};
+    use windows::core::{w, BOOL, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -520,15 +531,24 @@ mod this_pc {
     use windows::Win32::System::Registry::{
         RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetClassNameW, GetDesktopWindow, GetWindowThreadProcessId,
+    };
 
     const PLAYER: &str = "bin/frame-rust/frame-tools.exe";
     /// It takes far less. A player that comes later is ended at once.
     const START_WITHIN: Duration = Duration::from_secs(30);
+    /// By then a video plays, also from a disk that had to wake up.
+    const VIDEO_WITHIN: Duration = Duration::from_secs(10);
 
     const MISSING: &str = "The wallpaper player is missing.";
     const TOO_SLOW: &str = "Windows took too long to start the wallpaper player.";
     const LOWERED: &str = "Windows runs the desktop as administrator here, so the wallpaper \
                            can't be put behind the icons.";
+
+    const NO_VIDEO: &str = "The player can't show this video. The file may be damaged, or of a \
+                            kind that it doesn't know.";
+    const NO_DESKTOP: &str = "Windows Explorer, which shows the desktop, has ended.";
 
     pub struct ThisPc {
         pub shared: Arc<Shared>,
@@ -608,6 +628,8 @@ mod this_pc {
     struct Running {
         started: Started,
         log: PathBuf,
+        /// When to look whether there is a video. None once that is done.
+        look: Option<Instant>,
         why: Option<String>,
     }
 
@@ -639,6 +661,7 @@ mod this_pc {
         Ok(Running {
             started,
             log,
+            look: Some(Instant::now() + VIDEO_WITHIN),
             why: None,
         })
     }
@@ -646,10 +669,27 @@ mod this_pc {
     #[async_trait]
     impl Player for Running {
         async fn wait(&mut self) -> Option<i32> {
+            if let Some(look) = self.look {
+                tokio::select! {
+                    biased;
+                    _ = self.started.wait() => {}
+                    () = sleep_until(look) => {
+                        let (log, id) = (self.log.clone(), self.started.id());
+                        let missing = move || has_no_video(&log) && !has_window(id, "mpv");
+                        if blocking(missing).await.unwrap_or(false) {
+                            self.why = Some(NO_VIDEO.into());
+                            self.started.kill();
+                        }
+                    }
+                }
+                self.look = None;
+            }
             let code = self.started.wait().await;
-            if self.started.lowered {
+            if self.started.desktop_ended() {
+                self.why = Some(NO_DESKTOP.into());
+            } else if self.started.lowered {
                 self.why = Some(LOWERED.into());
-            } else {
+            } else if self.why.is_none() {
                 let log = self.log.clone();
                 self.why = blocking(move || reason(&log)).await.ok().flatten();
             }
@@ -663,6 +703,40 @@ mod this_pc {
         fn why(&self) -> Option<String> {
             self.why.clone()
         }
+    }
+
+    /// Whether a process has a window of that class, wherever it is: the one of a
+    /// video is within the player's own, and that is within the desktop.
+    fn has_window(process: u32, class: &str) -> bool {
+        struct Search<'a> {
+            process: u32,
+            class: &'a str,
+            found: bool,
+        }
+        extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
+            // SAFETY: it is the `Search` below, which nobody else uses meanwhile.
+            let search = unsafe { &mut *(search.0 as *mut Search) };
+            let (mut process, mut class) = (0, [0; 64]);
+            // SAFETY: only asks. The window may be gone by now.
+            let length = unsafe {
+                GetWindowThreadProcessId(window, Some(&mut process));
+                GetClassNameW(window, &mut class)
+            };
+            let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+            search.found = process == search.process && class == search.class;
+            (!search.found).into()
+        }
+        let mut search = Search {
+            process,
+            class,
+            found: false,
+        };
+        // SAFETY: `search` outlives the call.
+        unsafe {
+            let search = LPARAM(&raw mut search as isize);
+            let _ = EnumChildWindows(Some(GetDesktopWindow()), Some(each), search);
+        }
+        search.found
     }
 
     fn registry_path(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<PathBuf> {
@@ -733,6 +807,33 @@ mod this_pc {
                 monitors: crate::monitors::list,
                 let_page_show: Box::new(|_| {}),
             }
+        }
+
+        #[test]
+        fn a_window_is_found_by_its_process_and_class() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+            };
+            let own = std::process::id();
+            let make = |class, style, parent| {
+                let (name, size) = (w!("RGB Studio test"), 10);
+                let extra = WINDOW_EX_STYLE(0);
+                // SAFETY: the texts outlive the call. The classes are Windows' own.
+                unsafe {
+                    CreateWindowExW(
+                        extra, class, name, style, 0, 0, size, size, parent, None, None, None,
+                    )
+                }
+                .unwrap()
+            };
+            let outer = make(w!("Static"), WS_POPUP, None);
+            assert!(!has_window(own, "ScrollBar"));
+            make(w!("ScrollBar"), WS_CHILD, Some(outer));
+            assert!(has_window(own, "ScrollBar") && has_window(own, "Static"));
+            assert!(!has_window(own, "Scroll") && !has_window(0, "ScrollBar"));
+            // SAFETY: our own window, with the one inside.
+            unsafe { DestroyWindow(outer) }.unwrap();
+            assert!(!has_window(own, "ScrollBar"));
         }
 
         #[tokio::test]
@@ -812,6 +913,7 @@ mod tests {
             device: format!(r"\\.\DISPLAY{n}"),
             name: format!("Monitor {id}"),
             primary: n == 1,
+            size: (1920, 1080),
         }
     }
 
@@ -1348,6 +1450,21 @@ mod tests {
         assert_eq!(read(&text), None);
         text.extend(b"\nError: at the end");
         assert_eq!(read(&text).as_deref(), Some("at the end"));
+    }
+
+    #[test]
+    fn a_player_without_a_video_tells_so() {
+        let dir = TestDir::new();
+        let log = dir.file("player.log");
+        assert!(!has_no_video(&log));
+        // As it printed them on a real Windows.
+        let begin = "frame-rust Phase 2 video wallpaper running (1 monitor(s)).\n";
+        let good = r#"  [\\.\DISPLAY1] vo=Some("gpu-next") hwdec=Some("no") size=Some(640)xSome(400) fps=Some(10.0) dropped=None"#;
+        let bad = r"  [\\.\DISPLAY1] vo=None hwdec=None size=NonexNone fps=None dropped=None";
+        for (line, wanted) in [("", false), (good, false), (bad, true)] {
+            fs::write(&log, format!("{begin}{line}\n")).unwrap();
+            assert_eq!(has_no_video(&log), wanted, "{line}");
+        }
     }
 
     #[test]

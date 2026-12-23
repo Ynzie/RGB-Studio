@@ -102,6 +102,9 @@ window.wallpaperPropertyListener = { applyUserProperties(changed) {
   (New-Object Random 7).NextBytes($noise)
   [IO.File]::WriteAllBytes((Join-Path $folder 'index.html'), $noise)
 
+  $folder = New-Item2 $library '1010' @{ title = 'Smoke Wrong'; type = 'scene'; file = 'scene.json' }
+  Write-Text (Join-Path $folder 'scene.json') '{"objects": 5'
+
   New-Picture $pictureFile $colors.picture
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $brokenFile) | Out-Null
   [IO.File]::WriteAllBytes($brokenFile, $noise)
@@ -235,7 +238,7 @@ $parts = [ordered]@{
     Open-App
     Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
     $cards = @(Wait-For 20 { $all = @(Get-Cards); if ($all.Count -and -not ($all | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and -not $_.picture })) { $all } })
-    Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 11) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
+    Check 'both Steam libraries and the user''s own files are found' ($cards.Count -eq 12) (($cards | ForEach-Object { "$($_.title) ($($_.kind))" }) -join ', ')
     Check 'their pictures are shown' ($cards.Count -and -not ($cards | Where-Object { $_.title -in 'Smoke Video', 'Smoke Page' -and $_.picture -ne 96 })) (($cards | ForEach-Object { "$($_.title) $($_.picture)" }) -join ', ')
     $why = { param($title) ($cards | Where-Object { $_.title -eq $title -and -not $_.can }).why }
     Check 'a program can''t be picked' ((& $why 'Smoke Program') -match 'program') (& $why 'Smoke Program')
@@ -327,6 +330,8 @@ $parts = [ordered]@{
     if ($code -ne 0) { Note "Windows doesn't change it to $other ($code)"; return }
     foreach ($size in $other, $was) {
       if ($size -eq $was) { [void][Desktop]::SetScreen($was) }
+      Start-Sleep 1
+      foreach ($window in [Desktop]::WindowsOf($before.Id)) { Note "a second later: $([Desktop]::Path($window)[0]) $([Native]::RectOf($window))" }
       $right = Wait-For 30 { $window = Get-WallpaperWindow (Get-Player | Select-Object -First 1).Id; if ($window -and "$([Native]::RectOf($window))" -eq "0,0 $size" -and [Desktop]::Screen() -eq $size) { $window } }
       Check "with ${size}: it fills the screen" $right "the screen has $([Desktop]::Screen()), process $($before.Id), now $((Get-Player).Id)"
       Test-Seen "with $size" $colors.video 60
@@ -409,13 +414,20 @@ $parts = [ordered]@{
     Check 'after a Rescan both are out of the list' (-not (Get-Cards | Where-Object { $_.title -in 'Smoke Goes', 'Smoke Vanishes' })) ((Get-Cards | ForEach-Object title) -join ', ')
   }
   'broken files' = {
-    foreach ($title in 'broken video', 'Smoke Torn') {
-      Select-Wallpaper $title
-      $row = Wait-For 45 { $rows = @((Read-Tab).rows); if ($rows.Count -eq 1 -and $rows[0].title -eq $title -and $rows[0].state -eq 'failed') { $rows[0] } }
-      Note "${title}: $(Read-Rows)"
-      Show-PlayerLogs
-      Test-Seen "of $title (black)" ([Drawing.Color]::Black)
-    }
+    Select-Wallpaper 'broken video'
+    $row = Wait-State 'broken video' 'failed' 90
+    Show-PlayerLogs
+    Check 'a file that is no video: the tab says so' ($row.said -match 'can.t show this video') (Read-Rows)
+    Select-Wallpaper 'Smoke Wrong'
+    $row = Wait-State 'Smoke Wrong' 'failed' 40
+    Show-PlayerLogs
+    Check 'a damaged scene: the tab gives the reason' ($row -and $row.said -notmatch 'code') (Read-Rows)
+    # A browser shows something for every file.
+    Select-Wallpaper 'Smoke Torn'
+    [void](Wait-State 'Smoke Torn' 'on')
+    Start-Sleep 12
+    Check 'a damaged page: its player stays' ((Wait-State 'Smoke Torn' 'on') -and @(Get-Player).Count -eq 1) (Read-Rows)
+    Show-PlayerLogs
   }
   'Wallpaper Engine runs' = {
     $stand = Join-Path $engine 'wallpaper64.exe'
@@ -452,7 +464,7 @@ $parts = [ordered]@{
       Check "${title}: there is a new desktop" ([Desktop]::Integrity($shell) -eq 8192) "process $shell"
       Start-Sleep 5
       $now = Wait-For 90 { $one = Get-Player | Select-Object -First 1; if ($one -and (Get-WallpaperWindow $one.Id)) { $one } }
-      Check "${title}: it is on the new desktop" $now "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
+      Check "${title}: it is on the new desktop" ($now -and $now.Id -ne $before.Id) "process $($before.Id), now $((Get-Player).Id), $(Read-Rows)"
       if ($title -eq 'Smoke Video') { Test-Seen 'new desktop with a video' $colors.video 60 } else { Test-Seen 'new desktop with a page' $colors.web }
     }
   }
@@ -508,7 +520,7 @@ $parts = [ordered]@{
   'two monitors' = {
     # Both players are on the only screen: the one that was put there last covers
     # the other.
-    Write-Text $secondMonitor 'connected'
+    Write-Text $secondMonitor '\\.\display1'
     $env:RGB_STUDIO_SECOND_MONITOR = $secondMonitor
     Open-App
     $env:RGB_STUDIO_SECOND_MONITOR = $null
@@ -551,9 +563,9 @@ $parts = [ordered]@{
     Check 'the second monitor is unplugged: its player ends' (Wait-For 20 { -not (Get-Process -Id $second.Id -ErrorAction SilentlyContinue) }) "left: $((Get-Player).Id)"
     Start-Sleep 3
     Check 'and the first goes on' ((Get-Player).Id -eq $next.Id) (Read-Rows)
-    Write-Text $secondMonitor 'connected'
+    Write-Text $secondMonitor '\\.\Display1'
     [Desktop]::TellOfMonitors()
-    Check 'it is back: so is its wallpaper' (Wait-For 30 { @(Get-Player).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
+    Check 'it is back, with another device name: so is its wallpaper' (Wait-For 30 { @(Get-Player).Count -eq 2 -and @((Read-Tab).rows | Where-Object { $_.state -eq 'on' }).Count -eq 2 }) (Read-Rows)
     Push-Tab '#wpStop'
     Check 'Stop all ends both' (Wait-For 20 { -not (Get-Player) }) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
     $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })

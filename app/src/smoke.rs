@@ -8,8 +8,8 @@
 use rgb_core::updater::Installer;
 use rgb_core::wallpapers::players::Monitor;
 use rgb_studio_lib::monitors;
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::{env, fs};
 
 /// The first two are what the window has without this.
 pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -32,19 +32,20 @@ pub fn installer(downloaded: Installer) -> Installer {
 }
 
 /// The monitors, and a second one as long as there is a file with the name in
-/// RGB_STUDIO_SECOND_MONITOR. It is the first one again, under another id and in
-/// lower case, which the player takes for the same: so two players run at once
-/// on a machine with one monitor.
+/// RGB_STUDIO_SECOND_MONITOR. It is the first one again, under another id and
+/// with the device name in that file. The player takes `\\.\display1` for the same
+/// as `\\.\DISPLAY1`, so two players run at once on a machine with one monitor.
 pub fn monitors() -> Vec<Monitor> {
     let mut all = monitors::list();
-    let second = env::var_os("RGB_STUDIO_SECOND_MONITOR");
-    let second = second.is_some_and(|file| Path::new(&file).is_file());
-    if let Some(first) = all.first().filter(|_| second) {
+    let device = env::var_os("RGB_STUDIO_SECOND_MONITOR");
+    let device = device.and_then(|file| fs::read_to_string(file).ok());
+    if let (Some(first), Some(device)) = (all.first(), device) {
         all.push(Monitor {
             id: "second".into(),
-            device: first.device.to_lowercase(),
+            device,
             name: "Second monitor".into(),
             primary: false,
+            size: first.size,
         });
     }
     all

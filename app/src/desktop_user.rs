@@ -51,12 +51,13 @@ mod process {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Arc;
     use std::thread;
     use tokio::sync::watch;
     use windows::core::{Error, Result, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT,
+        SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
     };
     use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows::Win32::Security::{
@@ -74,10 +75,11 @@ mod process {
         SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken, ResumeThread,
-        TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS,
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessWithTokenW, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
+        ResumeThread, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+        INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -101,9 +103,21 @@ mod process {
     /// Starts a program as the user whose desktop this is, without admin rights,
     /// in its own folder and without a console window. It has the user's
     /// environment variables, and those in `env` on top of them or in their
-    /// place. What it prints is added to `log`. Only works with admin rights, and
-    /// blocks for a moment.
+    /// place. What it prints is added to `log`. It ends when the desktop does,
+    /// which takes every window that was put into it along. Only works with admin
+    /// rights, and blocks for a moment.
     pub fn start(
+        exe: &Path,
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+        log: Option<&Path>,
+        job: &Job,
+    ) -> std::result::Result<Started, StartError> {
+        start_at(desktop(), exe, args, env, log, job)
+    }
+
+    pub(super) fn start_at(
+        desktop: std::result::Result<Desktop, StartError>,
         exe: &Path,
         args: &[OsString],
         env: &[(OsString, OsString)],
@@ -122,7 +136,11 @@ mod process {
         let ours = env.iter().map(|(name, value)| variable(name, value));
         let ours = ours.collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let (token, lowered) = desktop_token()?;
+        let Desktop {
+            token,
+            lowered,
+            explorer,
+        } = desktop?;
         let users = users_variables(&token).map_err(failed("the user's environment"))?;
         let environment = environment_block(users, ours);
         let nothing = shared(File::options().read(true).write(true).open("NUL"));
@@ -173,6 +191,7 @@ mod process {
             lowered,
             log_error,
             process: Arc::new(process),
+            desktop_ended: Arc::default(),
             family: None,
             ended,
         };
@@ -181,9 +200,14 @@ mod process {
             .map_err(failed("tying it to RGB Studio"))?;
         started.family = Some(family.clone());
         let process = started.process.clone();
+        let desktop_ended = started.desktop_ended.clone();
         thread::Builder::new()
             .name("wait for a program".into())
             .spawn(move || {
+                if ends_later(&process, &explorer) {
+                    desktop_ended.store(true, Relaxed);
+                    family.end();
+                }
                 let code = exit_code(&process);
                 family.end(); // what it has left behind
                 tell.send_replace(code);
@@ -199,7 +223,7 @@ mod process {
     /// Where the programs of the user whose desktop this is keep their files.
     /// It can be another user than ours.
     pub fn local_app_data() -> std::result::Result<PathBuf, StartError> {
-        let (token, _) = desktop_token()?;
+        let token = desktop()?.token;
         let users = users_variables(&token).map_err(failed("the user's environment"))?;
         let is_it = |variable: &&Variable| {
             String::from_utf16_lossy(name(variable)).eq_ignore_ascii_case("LOCALAPPDATA")
@@ -208,6 +232,14 @@ mod process {
         let found = found.map(|v| PathBuf::from(OsString::from_wide(&v[name(v).len() + 1..])));
         let found = found.filter(|folder| folder.is_absolute());
         found.ok_or_else(|| StartError::Failed("the user's own folder is unknown".into()))
+    }
+
+    /// Blocks until one of them has ended. Whether that is only the other one.
+    fn ends_later(process: &OwnedHandle, other: &OwnedHandle) -> bool {
+        // SAFETY: the handles are open.
+        let first =
+            unsafe { WaitForMultipleObjects(&[handle(process), handle(other)], false, INFINITE) };
+        first.0 == WAIT_OBJECT_0.0 + 1
     }
 
     /// Blocks until it has ended.
@@ -230,6 +262,7 @@ mod process {
         /// Why nothing is written to the log.
         pub log_error: Option<String>,
         process: Arc<OwnedHandle>,
+        desktop_ended: Arc<AtomicBool>,
         family: Option<Apart>,
         ended: watch::Receiver<Option<i32>>,
     }
@@ -239,6 +272,17 @@ mod process {
         pub async fn wait(&mut self) -> Option<i32> {
             let ended = self.ended.wait_for(Option::is_some).await;
             ended.ok().and_then(|code| *code)
+        }
+
+        /// Whether it was ended because Explorer has ended.
+        pub fn desktop_ended(&self) -> bool {
+            self.desktop_ended.load(Relaxed)
+        }
+
+        /// Its process id, or 0 if Windows doesn't tell.
+        pub fn id(&self) -> u32 {
+            // SAFETY: the handle is open.
+            unsafe { GetProcessId(handle(&self.process)) }
         }
 
         /// Ends it, without waiting for that.
@@ -357,38 +401,51 @@ mod process {
 
     // ---------- the rights ----------
 
-    /// The rights of the user at the desktop: those of Explorer, never more than
-    /// an ordinary program has. Also whether some had to be taken away for that.
-    fn desktop_token() -> std::result::Result<(OwnedHandle, bool), StartError> {
+    pub(super) struct Desktop {
+        /// The rights of its user: those of Explorer, never more than an ordinary
+        /// program has.
+        pub token: OwnedHandle,
+        /// Whether some had to be taken away for that.
+        pub lowered: bool,
+        /// The process whose windows it is.
+        pub explorer: OwnedHandle,
+    }
+
+    pub(super) fn desktop() -> std::result::Result<Desktop, StartError> {
         let mut process = 0;
         // SAFETY: only asks. Without such a window the process stays 0.
         unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut process)) };
         if process == 0 {
             return Err(StartError::NoDesktop);
         }
-        let token = token_of(process).map_err(failed("the rights of the desktop's user"))?;
-        if is_ordinary(&token).map_err(failed("looking at the desktop's rights"))? {
-            return Ok((token, false));
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        // SAFETY: the handle is only ours.
+        let explorer = unsafe { OpenProcess(rights, false, process).map(|h| owned(h)) };
+        let explorer = explorer.map_err(failed("Explorer"))?;
+        let token = token_of(&explorer).map_err(failed("the rights of the desktop's user"))?;
+        let mut desktop = Desktop {
+            token,
+            lowered: false,
+            explorer,
+        };
+        if is_ordinary(&desktop.token).map_err(failed("looking at the desktop's rights"))? {
+            return Ok(desktop);
         }
         // With UAC switched off, Explorer is admin too.
-        let token = lowered(&token).map_err(failed("taking the admin rights away"))?;
-        match is_ordinary(&token) {
-            Ok(true) => Ok((token, true)),
+        desktop.token = lowered(&desktop.token).map_err(failed("taking the admin rights away"))?;
+        desktop.lowered = true;
+        match is_ordinary(&desktop.token) {
+            Ok(true) => Ok(desktop),
             _ => Err(StartError::Failed("the admin rights didn't go away".into())),
         }
     }
 
     /// A copy of a process's token, to start others with.
-    fn token_of(process: u32) -> Result<OwnedHandle> {
+    fn token_of(process: &OwnedHandle) -> Result<OwnedHandle> {
         // SAFETY: every handle is only ours, and closed when it is dropped.
         unsafe {
-            let process = owned(OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                process,
-            )?);
             let mut token = HANDLE::default();
-            OpenProcessToken(handle(&process), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)?;
+            OpenProcessToken(handle(process), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)?;
             let token = owned(token);
             let mut copy = HANDLE::default();
             DuplicateTokenEx(
@@ -693,6 +750,35 @@ mod windows_tests {
     fn the_folder_of_the_desktops_user_is_known() {
         // The same user as ours, where this runs.
         assert_eq!(local_app_data().unwrap(), paths::local());
+    }
+
+    #[tokio::test]
+    async fn it_ends_with_the_desktop() {
+        let job = Job::new().unwrap();
+        // It is Explorer here.
+        let mut explorer = sleeper(&job);
+        assert!(explorer.id() > 0);
+        let start = || {
+            let mut desktop = process::desktop().unwrap();
+            // SAFETY: the handle is only ours.
+            desktop.explorer = unsafe {
+                let process = OpenProcess(PROCESS_SYNCHRONIZE, false, explorer.id()).unwrap();
+                OwnedHandle::from_raw_handle(process.0)
+            };
+            let ping = paths::system().join("ping.exe");
+            let args = args(&["-n", "60", "127.0.0.1"]);
+            process::start_at(Ok(desktop), &ping, &args, &[], None, &job).unwrap()
+        };
+        let (mut one, mut two) = (start(), start());
+        one.kill();
+        timeout(LONG, one.wait()).await.unwrap();
+        assert!(!one.desktop_ended());
+        let early = timeout(Duration::from_millis(300), two.wait()).await;
+        assert!(early.is_err(), "ended with {early:?}");
+
+        explorer.kill();
+        timeout(LONG, two.wait()).await.expect("still running");
+        assert!(two.desktop_ended() && !one.desktop_ended());
     }
 
     #[tokio::test]

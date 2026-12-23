@@ -21,7 +21,7 @@
 !define RESOURCES "${__FILEDIR__}\..\..\dist\win-unpacked\resources"
 !define WEBVIEW2_CLIENT "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
-; Times in milliseconds.
+; Times in milliseconds. READER_LIMIT is for each look with PowerShell.
 !define OLD_UNINSTALLER_LIMIT 120000
 !define WEBVIEW2_LIMIT 600000
 !define READER_LIMIT 20000
@@ -150,6 +150,7 @@ Function ${UN}StopApp
       Call StopSensorReader
     ${EndIf}
   !endif
+  Call ${UN}StopPlayers
   Sleep 500 ; Windows lets go of their files a moment later
 
   nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
@@ -159,6 +160,33 @@ Function ${UN}StopApp
   ${Else}
     StrCpy $0 0
   ${EndIf}
+FunctionEnd
+
+; The wallpaper players end with the app, a moment later. One that doesn't is
+; closed here, but only one of this folder: anyone can have a frame-tools.exe
+; of their own. The path goes to PowerShell in a variable, as it can have an
+; apostrophe in it.
+Function ${UN}StopPlayers
+  ${For} $1 1 12
+    nsis_tauri_utils::FindProcess "frame-tools.exe"
+    Pop $0
+    ${If} $0 <> 0
+      Return
+    ${EndIf}
+    Sleep 250
+  ${Next}
+  System::Call 'kernel32::SetEnvironmentVariable(t "RGB_STUDIO_PLAYER", t "$INSTDIR\resources\bin\frame-rust\frame-tools.exe")'
+  nsExec::Exec /TIMEOUT=${READER_LIMIT} '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$mine = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq $$env:RGB_STUDIO_PLAYER }); $$mine | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }; exit 100 + $$mine.Count"'
+  Pop $0
+  !if "${UN}" == ""
+    ${If} $0 == "100"
+      ${Log} "a frame-tools.exe of another program goes on"
+    ${ElseIf} $0 > 100
+      ${Log} "closed a wallpaper player that was left"
+    ${Else}
+      ${Log} "couldn't look for wallpaper players that were left ($0), going on"
+    ${EndIf}
+  !endif
 FunctionEnd
 !macroend
 
@@ -686,5 +714,17 @@ FunctionEnd
   ${If} $UpdateMode <> 1
     nsExec::Exec '"$SYSDIR\schtasks.exe" /delete /tn "RGB Studio" /f'
     Pop $0
+  ${EndIf}
+  ; With "Delete the application data", also what the browsers of the wallpapers
+  ; have stored. The template has done the same for the app's own.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    FindFirst $0 $1 "$LOCALAPPDATA\rgb-studio\wallpaper-*"
+    ${DoWhile} $1 != ""
+      RMDir /r "$LOCALAPPDATA\rgb-studio\$1"
+      FindNext $0 $1
+    ${Loop}
+    FindClose $0
+    RMDir "$LOCALAPPDATA\rgb-studio"
   ${EndIf}
 !macroend
