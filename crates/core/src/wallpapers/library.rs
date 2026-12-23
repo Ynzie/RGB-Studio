@@ -19,7 +19,7 @@ const WORKSHOP: [&str; 4] = ["steamapps", "workshop", "content", "431960"];
 const PROJECT_LIMIT: u64 = 4 << 20;
 /// A larger preview isn't shown.
 const PREVIEW_LIMIT: u64 = 16 << 20;
-const MAX_TITLE: usize = 200;
+pub(super) const MAX_TITLE: usize = 200;
 /// So much of a video is looked at.
 const VIDEO_START: u64 = 64 << 10;
 
@@ -546,7 +546,7 @@ fn read_project(folder: &Path) -> Result<Map<String, Value>, &'static str> {
 }
 
 /// None if it can't be read or is too large. Bad UTF-8 is replaced.
-fn read_text(path: &Path) -> Option<String> {
+pub(super) fn read_text(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     let file = File::open(path).ok()?;
     file.take(PROJECT_LIMIT + 1).read_to_end(&mut bytes).ok()?;
@@ -610,7 +610,7 @@ fn plain_json(text: &str) -> String {
 
 /// Every Steam library: the folders themselves, and those that Steam lists in
 /// them.
-fn libraries(steam: &[PathBuf]) -> Vec<PathBuf> {
+pub(super) fn libraries(steam: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for root in steam {
@@ -655,7 +655,7 @@ fn library_paths(text: &str) -> Vec<String> {
 }
 
 /// The rest of a quoted word. None if it doesn't end.
-fn quoted(chars: &mut std::str::Chars) -> Option<String> {
+pub(super) fn quoted(chars: &mut std::str::Chars) -> Option<String> {
     let mut word = String::new();
     loop {
         match chars.next()? {
@@ -669,7 +669,7 @@ fn quoted(chars: &mut std::str::Chars) -> Option<String> {
     }
 }
 
-fn workshop_of(library: &Path) -> PathBuf {
+pub(super) fn workshop_of(library: &Path) -> PathBuf {
     let mut path = library.to_path_buf();
     path.extend(WORKSHOP);
     path

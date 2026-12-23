@@ -3,3 +3,4 @@
 pub mod choice;
 pub mod library;
 pub mod players;
+pub mod workshop;
