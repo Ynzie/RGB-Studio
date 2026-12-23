@@ -143,6 +143,7 @@ impl Players {
     pub fn new(shared: Arc<Shared>, host: Arc<dyn Host>) -> Players;
     pub async fn begin(&self);           // once, when the app starts
     pub async fn apply(&self);           // after any change; safe to repeat
+    pub async fn retry(&self, monitor: &str); // apply, and a failed one starts afresh
     pub fn status(&self) -> Value;       // {monitors: {id: {path, state, error}}}
     pub async fn stop(&self);
 }
@@ -174,7 +175,7 @@ impl Players {
 
 **Interfaces:**
 - Consumes: `desktop_user::start`, `Players`, `scan`.
-- Produces for the page, all with `{ok, error}` as elsewhere: `window.rgb.wallpapers = { get(), scan(), set(partial), pick(monitorId, path|null), add(), remove(path), onStatus(cb) }`, commands `wallpapers_get|scan|set|pick|add|remove`. `get` and `scan` answer `{engine: bool, engineRunning: bool, installed: bool, items: [{path, title, kind, preview, workshop, trouble}], monitors: [{id, name, primary}], choice, status}`. `monitorId` `null` means all monitors.
+- Produces for the page, all with `{ok, error}` as elsewhere: `window.rgb.wallpapers = { get(), scan(), set(partial), pick(monitorId, path|null), add(), remove(path), onStatus(cb) }`, commands `wallpapers_get|scan|set|pick|add|remove`. `get` and `scan` answer `{engine: bool, engineRunning: bool, installed: bool, items: [{path, title, kind, preview, workshop, trouble}], monitors: [{id, name, primary}], choice, status}`. `monitorId` `null` means all monitors. `pick` calls `Players::retry`, so that a second click on a failed wallpaper tries again. `settings_set` drops the key `wallpapers`: only these commands change it.
 
 - [ ] **Step 1: Write the failing tests:** in `bridge.test.js` the six calls with their arguments; in `app/src/wallpapers.rs` `pick_takes_only_what_the_library_has` and `one_with_trouble_is_not_picked`; in `monitors.rs` on Windows `every_monitor_has_an_id_and_a_name`.
 - [ ] **Step 2: Run them.** `node --test tests/ui/bridge.test.js` and `cargo test -p rgb-studio --lib` Expected: FAIL.
