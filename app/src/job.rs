@@ -266,6 +266,14 @@ mod object {
             assert_eq!(apart(), 2);
             first.kill().unwrap();
             first.wait().unwrap();
+            // The job counts it for a moment longer.
+            let its_job = job.0.apart.lock().unwrap()[0].clone();
+            let end = Instant::now() + Duration::from_secs(10);
+            while in_use(&its_job) {
+                assert!(Instant::now() < end, "still in use");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(its_job);
             let mut third = sleeper();
             job.add_apart(&third).unwrap();
             assert_eq!(apart(), 2);

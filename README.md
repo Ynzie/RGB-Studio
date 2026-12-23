@@ -65,8 +65,8 @@ for all or for one of them. **Stop** takes it away again.
   doesn't have to run. If it does, both draw on the desktop, so quit it.
 - **Videos** and **web pages** from the Workshop play without it. Programs
   ("application" wallpapers) are never started.
-- **Add file** adds videos and pictures of your own. They stay where they are;
-  the page only remembers them.
+- **Add file** adds videos, pictures, web pages and Live2D models of your own.
+  They stay where they are; the page only remembers them.
 - **Rescan** after you subscribed to something new, once Steam has downloaded it.
 - Videos are silent until you switch Mute off. Wallpapers pause while an app is
   fullscreen, and are shown again when RGB Studio starts, unless you switch that
