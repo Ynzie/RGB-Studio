@@ -869,7 +869,14 @@ test('the window buttons', async (t) => {
   await until(page, () => winMax.getAttribute('aria-label') === 'Restore');
   assert.deepEqual(await page.evaluate(() => ['.max', '.restore'].map((s) => getComputedStyle(winMax.querySelector(s)).display)), ['none', 'inline']);
   await page.evaluate(() => {
-    Object.defineProperty(screen, 'availWidth', { value: 2560 });
+    Object.defineProperty(screen, 'availWidth', { value: 2560, configurable: true });
+    window.dispatchEvent(new Event('resize'));
+  });
+  assert.equal(await page.getAttribute('#winMax', 'aria-label'), 'Maximize');
+  // On a small screen the window is larger than that without being maximized.
+  await page.evaluate(() => {
+    Object.defineProperty(screen, 'availWidth', { value: 1024 });
+    Object.defineProperty(screen, 'availHeight', { value: 720 });
     window.dispatchEvent(new Event('resize'));
   });
   assert.equal(await page.getAttribute('#winMax', 'aria-label'), 'Maximize');

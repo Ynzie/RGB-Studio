@@ -729,8 +729,9 @@ $('#winClose').onclick = () => window.rgb.win.hide(); // to the tray
 // Without the focus, or the next press of Space would be a click on it again.
 document.querySelectorAll('.titlebar button').forEach((b) => b.addEventListener('click', () => b.blur()));
 function showMaximized() {
-  // A maximized window fills the screen up to the taskbar (rounding aside).
-  const max = innerWidth >= screen.availWidth - 2 && innerHeight >= screen.availHeight - 2;
+  // A maximized window fills the screen up to the taskbar (rounding aside). One
+  // that is larger was made on a small screen.
+  const max = Math.abs(innerWidth - screen.availWidth) <= 2 && Math.abs(innerHeight - screen.availHeight) <= 2;
   $('#winMax').classList.toggle('maximized', max);
   $('#winMax').setAttribute('aria-label', max ? 'Restore' : 'Maximize');
 }
