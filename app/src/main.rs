@@ -6,6 +6,8 @@ mod commands;
 mod events;
 #[cfg(windows)]
 mod hotkeys;
+#[cfg(all(windows, feature = "smoke-test"))]
+mod smoke;
 #[cfg(windows)]
 mod studio;
 #[cfg(windows)]

@@ -4,7 +4,11 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-const AFTER: Duration = Duration::from_secs(10 * 60);
+const AFTER: Duration = Duration::from_secs(if cfg!(feature = "smoke-test") {
+    20
+} else {
+    10 * 60
+});
 /// The page may still be saving its changes when the time is up.
 const AGAIN_AFTER: Duration = Duration::from_secs(60);
 

@@ -289,10 +289,13 @@ async fn updater(app: &AppHandle, shared: &Arc<Shared>) -> Result<Updater, Strin
             when_ready(&app, |studio| async move { studio.refresh_tray().await });
         })
     };
+    let version = app.package_info().version.to_string();
+    #[cfg(feature = "smoke-test")]
+    let version = crate::smoke::version().unwrap_or(version);
     let config = UpdaterConfig {
         owner: OWNER.into(),
         repo: REPO.into(),
-        version: app.package_info().version.to_string(),
+        version,
         dir: shared.store.dir.join("updates"),
         log,
         on_status,
@@ -548,6 +551,8 @@ impl Studio {
         let Ok(installer) = self.updater.download().await else {
             return; // the status says why
         };
+        #[cfg(feature = "smoke-test")]
+        let installer = crate::smoke::installer(installer);
         let started = blocking(move || installer::run(&installer)).await;
         match started.and_then(|started| started) {
             Ok(held) => {

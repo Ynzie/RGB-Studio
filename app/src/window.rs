@@ -157,7 +157,10 @@ impl Inner {
         let last = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let back = last.and_then(|last| Some((last.place(&self.screens())?, last.maximized)));
         let app = self.app.clone();
-        let window = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::default())
+        let window = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::default());
+        #[cfg(feature = "smoke-test")]
+        let window = window.additional_browser_args(crate::smoke::BROWSER_ARGS);
+        let window = window
             .title("RGB Studio")
             .inner_size(1280.0, 820.0)
             .center()

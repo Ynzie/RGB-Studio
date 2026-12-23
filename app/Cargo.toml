@@ -19,6 +19,10 @@ name = "rgb-studio"
 path = "src/main.rs"
 test = false
 
+[features]
+# Lets tools\smoke-window.ps1 look into the app. Only for its own build.
+smoke-test = []
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
