@@ -5,7 +5,9 @@ use rgb_core::settings::Shared;
 use rgb_core::wallpapers::choice::Choice;
 use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
 use rgb_core::wallpapers::players::{Host, Monitor, Players};
+use rgb_core::wallpapers::workshop;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -95,7 +97,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let done = tokio::task::spawn_blocking(work).await;
@@ -103,7 +105,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// The page's way to say how it went.
-fn answered(done: Result<(), String>) -> Value {
+pub(crate) fn answered(done: Result<(), String>) -> Value {
     match done {
         Ok(()) => json!({"ok": true}),
         Err(e) => json!({"ok": false, "error": e}),
@@ -308,7 +310,7 @@ impl Wallpapers {
 
     async fn read_again_after(&self, change: Result<(), String>) -> Value {
         answered(match change {
-            Ok(()) => self.library(true).await.map(drop),
+            Ok(()) => self.read_again().await,
             Err(e) => Err(e),
         })
     }
@@ -352,6 +354,45 @@ impl Wallpapers {
         .await
     }
 
+    // ---------- items of the Workshop ----------
+
+    /// Those of these items that can be played, by their numbers, with the paths
+    /// that the page knows them by. Goes by the library as it was last read, but an
+    /// item that Steam is still changing isn't among them.
+    pub async fn playable(&self, ids: Vec<String>) -> HashMap<String, String> {
+        let Ok(library) = self.library(false).await else {
+            return HashMap::new();
+        };
+        let found = blocking(move || {
+            let items = library.items.iter();
+            let items = items.filter(|item| item.workshop && item.trouble.is_none());
+            let items = items.filter_map(|item| {
+                let id = item.path.file_name()?.to_str()?;
+                let wanted = ids.iter().any(|wanted| wanted == id);
+                (wanted && workshop::is_complete(&item.path))
+                    .then(|| (id.to_string(), text_of(&item.path)))
+            });
+            items.collect()
+        });
+        found.await.unwrap_or_default()
+    }
+
+    /// Those of these items that Steam has downloaded completely.
+    pub async fn downloaded(&self, ids: Vec<String>) -> Vec<String> {
+        let all = self.clone();
+        let there = blocking(move || {
+            let steam = all.0.pc.steam();
+            let there = |id: &String| workshop::downloaded(&steam, id).is_some();
+            ids.into_iter().filter(there).collect()
+        });
+        there.await.unwrap_or_default()
+    }
+
+    /// Reads the library anew, for the page to ask for it.
+    pub async fn read_again(&self) -> Result<(), String> {
+        self.library(true).await.map(drop)
+    }
+
     // ---------- the monitors ----------
 
     /// Call it when Windows tells that something about the monitors has changed,
@@ -387,8 +428,8 @@ fn monitors_for_page(monitors: &[Monitor]) -> Value {
     monitors.iter().map(one).collect()
 }
 
-fn for_page(item: &Wallpaper) -> Value {
-    let kind = match item.kind {
+pub(crate) fn kind_for_page(kind: Kind) -> &'static str {
+    match kind {
         Kind::Scene => "scene",
         Kind::Video => "video",
         Kind::Web => "web",
@@ -396,13 +437,19 @@ fn for_page(item: &Wallpaper) -> Value {
         Kind::Image => "image",
         Kind::Application => "application",
         Kind::Unknown => "unknown",
-    };
-    let text = |path: &Path| path.to_string_lossy().into_owned();
+    }
+}
+
+fn text_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn for_page(item: &Wallpaper) -> Value {
     json!({
-        "path": text(&item.path),
+        "path": text_of(&item.path),
         "title": item.title,
-        "kind": kind,
-        "preview": item.preview.as_deref().map(text),
+        "kind": kind_for_page(item.kind),
+        "preview": item.preview.as_deref().map(text_of),
         "workshop": item.workshop,
         "trouble": item.trouble,
     })
@@ -515,7 +562,7 @@ fn for_people(said: &str) -> String {
 }
 
 #[cfg(windows)]
-pub use this_pc::ThisPc;
+pub use this_pc::{steam_folders, ThisPc};
 
 #[cfg(windows)]
 mod this_pc {
@@ -590,23 +637,28 @@ mod this_pc {
         }
     }
 
+    /// Where Steam may be, by the registry.
+    pub fn steam_folders() -> Vec<PathBuf> {
+        let all = [
+            (
+                HKEY_CURRENT_USER,
+                w!(r"Software\Valve\Steam"),
+                w!("SteamPath"),
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\WOW6432Node\Valve\Steam"),
+                w!("InstallPath"),
+            ),
+        ];
+        let all = all.into_iter();
+        let all = all.filter_map(|(root, key, value)| registry_path(root, key, value));
+        all.filter(|path| path.is_absolute()).collect()
+    }
+
     impl Pc for ThisPc {
         fn steam(&self) -> Vec<PathBuf> {
-            let all = [
-                (
-                    HKEY_CURRENT_USER,
-                    w!(r"Software\Valve\Steam"),
-                    w!("SteamPath"),
-                ),
-                (
-                    HKEY_LOCAL_MACHINE,
-                    w!(r"SOFTWARE\WOW6432Node\Valve\Steam"),
-                    w!("InstallPath"),
-                ),
-            ];
-            let all = all.into_iter();
-            let all = all.filter_map(|(root, key, value)| registry_path(root, key, value));
-            all.filter(|path| path.is_absolute()).collect()
+            steam_folders()
         }
 
         fn installed(&self) -> bool {

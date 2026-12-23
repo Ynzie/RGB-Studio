@@ -64,6 +64,8 @@
     "allow-window-keep-page",
     "allow-window-minimize",
     "allow-window-toggle-maximize",
+    "allow-workshop-browse",
+    "allow-workshop-open",
     "allow-zone-set-format",
     "allow-zones-auto-set"
   ]

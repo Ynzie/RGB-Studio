@@ -91,6 +91,8 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             window_keep_page,
             window_minimize,
             window_toggle_maximize,
+            workshop_browse,
+            workshop_open,
             zone_set_format,
             zones_auto_set,
         ]);
@@ -507,6 +509,18 @@ async fn wallpapers_add(app: AppHandle) -> Value {
 #[command]
 async fn wallpapers_remove(app: AppHandle, path: String) -> Value {
     ready(&app).await.wallpapers.remove(path).await
+}
+
+/// A page of Steam's Workshop.
+#[command]
+async fn workshop_browse(app: AppHandle, query: Value) -> Value {
+    ready(&app).await.workshop.browse(&query).await
+}
+
+/// No id: the whole Workshop.
+#[command]
+async fn workshop_open(app: AppHandle, id: Option<String>) -> Value {
+    ready(&app).await.workshop.open(id).await
 }
 
 // ---------- the cooler's screen ----------

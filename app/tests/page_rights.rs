@@ -115,3 +115,21 @@ fn only_the_bundled_page_in_the_main_window_has_rights() {
     // Files are allowed one by one while the app runs.
     assert_eq!(security["assetProtocol"]["scope"], serde_json::json!([]));
 }
+
+#[test]
+fn the_page_may_only_load_pictures_from_steam() {
+    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let policy = config["app"]["security"]["csp"].as_str().unwrap();
+    for host in rgb_core::wallpapers::workshop::PICTURE_HOSTS {
+        let address = format!("https://{host}");
+        let allowing = policy.split(';').filter(|rule| rule.contains(host));
+        let rules: Vec<_> = allowing.collect();
+        assert_eq!(rules.len(), 1, "{host}");
+        let mut rule = rules[0].split_whitespace();
+        assert_eq!(rule.next(), Some("img-src"));
+        assert!(rule.any(|source| source == address), "{host}");
+    }
+    for asked_by_the_app in ["steamcommunity.com", "steampowered.com"] {
+        assert!(!policy.contains(asked_by_the_app));
+    }
+}

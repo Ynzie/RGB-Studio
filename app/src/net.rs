@@ -1,5 +1,5 @@
-//! What the app fetches from the internet: updates from GitHub, and GIFs picked
-//! in the GIPHY search.
+//! What the app fetches from the internet: updates from GitHub, GIFs picked in
+//! the GIPHY search, and Steam's Workshop.
 
 use url::Url;
 
@@ -28,12 +28,13 @@ fn gif_name(id: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub use client::{download_gif, GitHub};
+pub use client::{download_gif, GitHub, Steam};
 
 #[cfg(windows)]
 mod client {
     use super::*;
-    use reqwest::{header, redirect, Client};
+    use crate::workshop::Web;
+    use reqwest::{header, redirect, Client, RequestBuilder};
     use rgb_core::updater::{Body, Fetch, Response, USER_AGENT};
     use std::fs;
     use std::io::Write;
@@ -55,35 +56,67 @@ mod client {
         text
     }
 
-    /// Asks GitHub for the updater, which checks every address itself. So
-    /// redirects are answers here.
+    /// For those who check every address themselves. So redirects are answers.
+    fn without_redirects(user_agent: &str) -> Result<Client, String> {
+        Client::builder()
+            .user_agent(user_agent)
+            .redirect(redirect::Policy::none())
+            .https_only(true)
+            .connect_timeout(CONNECT_WITHIN)
+            .build()
+            .map_err(reason)
+    }
+
+    async fn send(request: RequestBuilder) -> Result<Response, String> {
+        let response = request.send().await.map_err(reason)?;
+        let location = response.headers().get(header::LOCATION);
+        Ok(Response {
+            status: response.status().as_u16(),
+            location: location.and_then(|l| Some(l.to_str().ok()?.to_string())),
+            content_length: response.content_length(),
+            body: Box::new(Rest(response)),
+        })
+    }
+
+    /// Asks GitHub for the updater.
     pub struct GitHub(Client);
 
     impl GitHub {
         pub fn new() -> Result<GitHub, String> {
-            Client::builder()
-                .user_agent(USER_AGENT)
-                .redirect(redirect::Policy::none())
-                .https_only(true)
-                .connect_timeout(CONNECT_WITHIN)
-                .build()
-                .map(GitHub)
-                .map_err(reason)
+            without_redirects(USER_AGENT).map(GitHub)
         }
     }
 
     #[async_trait::async_trait]
     impl Fetch for GitHub {
         async fn get(&self, url: &Url, accept: &str) -> Result<Response, String> {
-            let request = self.0.get(url.clone()).header(header::ACCEPT, accept);
-            let response = request.send().await.map_err(reason)?;
-            let location = response.headers().get(header::LOCATION);
-            Ok(Response {
-                status: response.status().as_u16(),
-                location: location.and_then(|l| Some(l.to_str().ok()?.to_string())),
-                content_length: response.content_length(),
-                body: Box::new(Rest(response)),
-            })
+            send(self.0.get(url.clone()).header(header::ACCEPT, accept)).await
+        }
+    }
+
+    /// Asks Steam for the Workshop's list. Without cookies, so nobody is signed
+    /// in.
+    pub struct Steam(Client);
+
+    impl Steam {
+        pub fn new() -> Result<Steam, String> {
+            without_redirects("RGB-Studio").map(Steam)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Web for Steam {
+        async fn send(&self, url: &Url, form: Option<&str>) -> Result<Response, String> {
+            const FORM: &str = "application/x-www-form-urlencoded";
+            let request = match form {
+                None => self.0.get(url.clone()),
+                Some(form) => {
+                    let request = self.0.post(url.clone()).body(form.to_string());
+                    request.header(header::CONTENT_TYPE, FORM)
+                }
+            };
+            // Tags and errors in the language that they are read in.
+            send(request.header(header::ACCEPT_LANGUAGE, "en")).await
         }
     }
 

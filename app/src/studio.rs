@@ -18,11 +18,12 @@ use rgb_studio_lib::hw::{self, Hardware};
 use rgb_studio_lib::job::Job;
 #[cfg(not(feature = "smoke-test"))]
 use rgb_studio_lib::monitors;
-use rgb_studio_lib::net::GitHub;
+use rgb_studio_lib::net::{GitHub, Steam};
 use rgb_studio_lib::paths::{self, Paths};
 use rgb_studio_lib::python::{self, Python, CANDIDATES};
 use rgb_studio_lib::sensors::{self, Sensors};
 use rgb_studio_lib::wallpapers::{without_wallpapers, ThisPc, Wallpapers};
+use rgb_studio_lib::workshop::{open_steam, Workshop};
 use rgb_studio_lib::{actions, installer, launcher, power};
 use serde_json::{json, Map, Value};
 use std::future::Future;
@@ -62,6 +63,7 @@ pub struct Studio {
     pub updater: Arc<Updater>,
     pub sensors: Sensors,
     pub wallpapers: Wallpapers,
+    pub workshop: Workshop,
     hardware: Arc<Mutex<Hardware>>,
     backend: Arc<OpenRgb>,
     hotkeys: Hotkeys,
@@ -227,6 +229,11 @@ pub async fn start(
         };
         Wallpapers::on(shared.clone(), Arc::new(this_pc))
     };
+    let workshop = {
+        let steam = Arc::new(Steam::new()?);
+        let open = Box::new(open_steam);
+        Workshop::on(shared.clone(), wallpapers.clone(), steam, open)
+    };
     let log = {
         let shared = shared.clone();
         Arc::new(move |line: String| shared.store.log(&line))
@@ -245,6 +252,7 @@ pub async fn start(
         lcd,
         sensors,
         wallpapers,
+        workshop,
         hardware,
         backend,
         tray,

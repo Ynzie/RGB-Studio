@@ -95,6 +95,8 @@ const WITH_OK = [
   ['wallpapers.pick', ['m1', 'D:\\a.mp4'], 'wallpapers_pick', { monitorId: 'm1', path: 'D:\\a.mp4' }],
   ['wallpapers.add', [], 'wallpapers_add', {}],
   ['wallpapers.remove', ['D:\\a.mp4'], 'wallpapers_remove', { path: 'D:\\a.mp4' }],
+  ['wallpapers.browse', [{ search: 'rain', page: 2 }], 'workshop_browse', { query: { search: 'rain', page: 2 } }],
+  ['wallpapers.openInSteam', ['1234567'], 'workshop_open', { id: '1234567' }],
 ];
 const WITHOUT_OK = [
   ['listEffects', [], 'effects_list', {}],
@@ -128,6 +130,7 @@ const EVENTS = [
   ['lcd.onRestore', 'lcd-restore'],
   ['wallpapers.onStatus', 'wallpapers-status'],
   ['wallpapers.onMonitors', 'wallpapers-monitors'],
+  ['wallpapers.onArrived', 'workshop-arrived'],
 ];
 
 test('every function calls its command with named arguments and passes the reply on', async () => {

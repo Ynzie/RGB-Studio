@@ -175,6 +175,13 @@
       remove: (path) => wallpaper('wallpapers_remove', { path }),
       onStatus: on('wallpapers-status'),
       onMonitors: on('wallpapers-monitors'),
+      // A page of Steam's Workshop.
+      browse: (query) => tell('workshop_browse', { query }),
+      // No id: the whole Workshop.
+      openInSteam: (id) => tell('workshop_open', { id }),
+      // An item that was opened in Steam is there now, or without a path, isn't
+      // waited for any more.
+      onArrived: on('workshop-arrived'),
     },
   };
 })();

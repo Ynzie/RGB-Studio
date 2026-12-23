@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob: https://*.giphy.com; media-src 'self' blob: https://*.giphy.com; connect-src ipc: http://ipc.localhost https://api.giphy.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob: https://*.giphy.com https://images.steamusercontent.com https://steamuserimages-a.akamaihd.net; media-src 'self' blob: https://*.giphy.com; connect-src ipc: http://ipc.localhost https://api.giphy.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
       "dangerousDisableAssetCspModification": ["style-src"],
       "capabilities": ["main"],
       "assetProtocol": {

@@ -23,6 +23,7 @@ pub mod python;
 pub mod sensors;
 pub mod unload;
 pub mod wallpapers;
+pub mod workshop;
 
 #[cfg(test)]
 mod testdir;
