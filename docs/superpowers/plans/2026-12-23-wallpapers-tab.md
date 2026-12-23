@@ -53,7 +53,7 @@ The riskiest part first. If Step 5 fails, stop and report: the design needs anot
 
 **Interfaces:**
 - Produces: `bin/frame-rust/` with `frame-tools.exe`, `libmpv-2.dll`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.txt`.
-- Produces: `desktop_user::start(exe: &Path, args: &[OsString], log: Option<&Path>, job: &Job) -> Result<Started, StartError>`, the program's output going to `log`; `StartError::{NoDesktop, Failed(String)}` (`NoDesktop`: Explorer isn't there yet); `Started: Process + Send` with `async fn wait(&mut self) -> Option<i32>`, `fn kill(&mut self)`, and killing on drop.
+- Produces: `desktop_user::start(exe: &Path, args: &[OsString], env: &[(OsString, OsString)], log: Option<&Path>, job: &Job) -> Result<Started, StartError>`, `env` on top of the user's own variables, the program's output going to `log`; `StartError::{NoDesktop, Failed(String)}` (`NoDesktop`: Explorer isn't there yet); `Started: Process + Send` with `async fn wait(&mut self) -> Option<i32>`, `fn kill(&mut self)`, killing on drop with all it started, `lowered: bool` (the desktop itself has admin rights, so the player had to be given less than it) and `log_error: Option<String>`.
 - Produces: `desktop_user::command_line(exe: &Path, args: &[OsString]) -> OsString`, built everywhere.
 
 - [ ] **Step 1: Write the failing tests** in `desktop_user.rs`: `command_line_quotes_as_windows_reads_it` (space, `"`, trailing `\`, empty argument, `ü`); on Windows `a_program_started_for_the_user_is_not_admin` (starts `whoami.exe /groups` with output to a file; the file has `S-1-16-8192` and not `S-1-16-12288`) and `it_ends_with_the_job`.
@@ -121,7 +121,8 @@ pub struct Monitor { pub id: String, pub device: String, pub name: String, pub p
 #[async_trait]
 pub trait Host: Send + Sync {
     fn monitors(&self) -> Vec<Monitor>;
-    async fn start(&self, args: Vec<OsString>) -> Result<Box<dyn Player>, HostError>;
+    /// `monitor`: its lasting id. The host keeps a log and a browser folder for each.
+    async fn start(&self, monitor: &str, args: Vec<OsString>) -> Result<Box<dyn Player>, HostError>;
 }
 pub enum HostError { NotYet, Failed(String) }
 #[async_trait]
@@ -136,6 +137,7 @@ impl Players {
 ```
 
 - Arguments of a player: `run-wallpaper <path> --no-tray --config <data>/wallpaper-player.json --monitor <device> --fps <n> --volume <n>`, then `--mute` or `--unmute`, `--no-pause` if `pause` is off, `--we-assets <engine>` for a scene. Its own settings file, so a frame-rust the user has installed is left alone.
+- Between ending a player and starting the next one on the same monitor: 500 ms, as its browser helpers go a moment later.
 - `state` is `playing`, `waiting` or `failed`. Event: `wallpapers-status`, the same value, on every change.
 
 - [ ] **Step 1: Write the failing tests** with a fake `Host` and paused time: `nothing_picked_starts_nothing`; `one_player_per_monitor`; `arguments_of_a_scene` (the exact list); `only_what_changed_starts_again`; `a_player_that_ends_is_started_again_later` (after 2, 10, 60 s); `three_quick_ends_in_a_row_are_a_failure` (each under 30 s; then only a new `apply` with a change tries again); `one_monitor_failing_leaves_the_other`; `a_missing_monitor_is_waited_for_and_gets_its_wallpaper_back`; `the_same_monitor_under_another_device_name`; `waits_for_the_desktop` (`NotYet`: again every 2 s, not counted as a failure); `a_deleted_item_is_a_failure_with_its_reason`; `not_at_startup_if_switched_off`; `stop_ends_all_and_nothing_comes_back`; `bad_values_in_the_settings_become_the_defaults`.
@@ -156,7 +158,7 @@ impl Players {
 
 - [ ] **Step 1: Write the failing tests:** in `bridge.test.js` the six calls with their arguments; in `app/src/wallpapers.rs` `pick_takes_only_what_the_library_has` and `one_with_trouble_is_not_picked`; in `monitors.rs` on Windows `every_monitor_has_an_id_and_a_name`.
 - [ ] **Step 2: Run them.** `node --test tests/ui/bridge.test.js` and `cargo test -p rgb-studio --lib` Expected: FAIL.
-- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `apply` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB.
+- [ ] **Step 3: Implement.** Lasting id: `EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`. Steam: `HKCU\Software\Valve\Steam\SteamPath`, then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. `power.rs` also tells of `WM_DISPLAYCHANGE`; 2 s after that and after waking up, `apply` runs. Previews go through `let_page_show`, one file at a time. `add` opens the file dialog. Players start after the lighting, and end in `Studio`'s shutdown before OpenRGB. Every monitor's player gets its own `WEBVIEW2_USER_DATA_FOLDER` in the user's `%LOCALAPPDATA%\rgb-studio` and its own log file: two players that share a browser folder share its process, and ending one blanks the other. A player that fails and was `lowered` says so: `Windows runs the desktop as administrator here, so the wallpaper can't be put behind the icons.`
 - [ ] **Step 4: Run them**, and `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS.
 - [ ] **Step 5: Commit** `Let the page pick wallpapers`
 
