@@ -1,0 +1,37 @@
+name: Pace
+on:
+  push:
+    branches: [claude/kind-lovelace-qhaae7]
+    paths: ['.github/workflows/pace.yml', 'tools/smoke-pace.ps1', 'tools/pace_server.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  clock:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo run -q --locked --example pace_client -p rgb-core
+  apps:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RGB-Studio-Setup
+          path: new
+          run-id: 51257052715
+          github-token: ${{ github.token }}
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+          mkdir old | Out-Null
+          Invoke-WebRequest 'https://github.com/Ynzie/RGB-Studio/releases/download/v1.1.1/RGB-Studio-Setup.exe' -OutFile old\RGB-Studio-Setup.exe -UseBasicParsing
+      - shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-pace.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Out results
