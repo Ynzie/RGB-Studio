@@ -14,3 +14,4 @@ pub mod rgbw;
 pub mod settings;
 pub mod store;
 pub mod updater;
+pub mod wallpapers;

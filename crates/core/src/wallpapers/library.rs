@@ -1,0 +1,1085 @@
+//! What wallpapers there are: Steam Workshop items for Wallpaper Engine, the
+//! user's own projects in it, and files the user added.
+//!
+//! All of it was made by strangers. Nothing found on disk makes a scan fail,
+//! and what can't be played says why.
+
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+/// Wallpaper Engine's folder of items in a Steam library.
+const WORKSHOP: [&str; 4] = ["steamapps", "workshop", "content", "431960"];
+
+/// No more than this of a text file is read.
+const PROJECT_LIMIT: u64 = 4 << 20;
+/// A larger preview isn't shown.
+const PREVIEW_LIMIT: u64 = 16 << 20;
+const MAX_TITLE: usize = 200;
+
+const GONE: &str = "This one is gone, or its drive is.";
+const INCOMPLETE: &str = "A part of this one is missing. Steam may still be downloading it.";
+const UNREADABLE: &str = "This one is damaged: its project.json can't be read.";
+const OUTSIDE: &str = "This one is damaged: its file isn't in its own folder.";
+const UNSUPPORTED: &str = "RGB Studio can't play this kind of wallpaper.";
+const PROGRAM: &str = "This one is a program. RGB Studio doesn't run those.";
+const NO_ENGINE: &str = "Needs Wallpaper Engine installed through Steam";
+const BASE_MISSING: &str = "The wallpaper this preset is based on isn't installed.";
+const BASE_IS_PRESET: &str = "This preset is based on another preset, which can't be played.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Scene,
+    Video,
+    Web,
+    Live2d,
+    Image,
+    Application,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wallpaper {
+    /// The folder of a Workshop item, or the file.
+    pub path: PathBuf,
+    pub title: String,
+    /// Of a preset: that of what it is based on.
+    pub kind: Kind,
+    pub preview: Option<PathBuf>,
+    pub workshop: bool,
+    /// Why it can't be played, for the user.
+    pub trouble: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Library {
+    /// Wallpaper Engine's `assets` folder. Scenes need it.
+    pub engine: Option<PathBuf>,
+    pub items: Vec<Wallpaper>,
+}
+
+/// `steam`: where Steam may be, the likeliest first. `own`: added by the user.
+pub fn scan(steam: &[PathBuf], own: &[PathBuf]) -> Library {
+    let libraries = libraries(steam);
+    let engine = libraries
+        .iter()
+        .map(|library| tidy(&library.join("steamapps/common/wallpaper_engine/assets")))
+        .find(|assets| assets.is_dir());
+
+    let mut folders: Vec<PathBuf> = libraries.iter().map(|l| workshop_of(l)).collect();
+    if let Some(program) = engine.as_deref().and_then(Path::parent) {
+        folders.push(program.join("projects").join("myprojects"));
+    }
+    let mut paths: Vec<PathBuf> = folders.iter().flat_map(|f| folders_in(f)).collect();
+    paths.extend_from_slice(own);
+
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(identity(path)));
+    let mut items: Vec<Wallpaper> = paths
+        .iter()
+        .map(|path| look_at(path, engine.as_deref()))
+        .collect();
+    items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.path.clone()));
+    Library { engine, items }
+}
+
+/// One of them again, right before it starts.
+pub fn look_at(path: &Path, engine: Option<&Path>) -> Wallpaper {
+    let mut found = Wallpaper {
+        path: path.to_path_buf(),
+        title: String::new(),
+        kind: Kind::Unknown,
+        preview: None,
+        workshop: in_workshop(path),
+        trouble: None,
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let trouble = if path.is_dir() {
+        found.title = name.into_owned();
+        look_at_folder(&mut found, engine)
+    } else {
+        found.kind = kind_of_file(&name);
+        found.title = title_of_file(&name).to_string();
+        look_at_file(&mut found)
+    };
+    found.trouble = trouble.map(str::to_string);
+    found
+}
+
+fn look_at_file(found: &mut Wallpaper) -> Option<&'static str> {
+    let Ok(file) = fs::metadata(&found.path) else {
+        return Some(GONE);
+    };
+    let gif = extension(&found.path) == "gif";
+    if (found.kind == Kind::Image || gif) && file.len() <= PREVIEW_LIMIT {
+        found.preview = Some(found.path.clone());
+    }
+    match found.kind {
+        Kind::Application => Some(PROGRAM),
+        Kind::Unknown => Some(UNSUPPORTED),
+        _ => None,
+    }
+}
+
+fn look_at_folder(found: &mut Wallpaper, engine: Option<&Path>) -> Option<&'static str> {
+    let project = read_project(&found.path);
+    if let Ok(project) = &project {
+        let title = text(project, "title");
+        if !title.is_empty() {
+            found.title = title.chars().take(MAX_TITLE).collect();
+        }
+        found.preview = file_in(&found.path, &text(project, "preview"))
+            .ok()
+            .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
+    }
+
+    let (kind, trouble) = match &project {
+        Ok(project) if is_preset(project) && !has_program(&found.path) => {
+            match base_of(&found.path, &text(project, "dependency"), engine) {
+                None => (Kind::Unknown, Some(BASE_MISSING)),
+                Some(base) => match read_project(&base) {
+                    // One level only, so that no chain leads in a circle.
+                    Ok(project) if is_preset(&project) => (Kind::Unknown, Some(BASE_IS_PRESET)),
+                    project => judge(&base, &project, engine),
+                },
+            }
+        }
+        _ => judge(&found.path, &project, engine),
+    };
+    found.kind = kind;
+    trouble
+}
+
+/// What the item in `folder` is, and why it can't be played. Not for presets.
+fn judge(
+    folder: &Path,
+    project: &Result<Map<String, Value>, &'static str>,
+    engine: Option<&Path>,
+) -> (Kind, Option<&'static str>) {
+    // The player goes by the files if it can't read a project.json, and might
+    // then start a program that isn't mentioned there. So a folder with one in
+    // it is never given to the player, whatever else it says it is.
+    if has_program(folder) {
+        return (Kind::Application, Some(PROGRAM));
+    }
+    let project = match project {
+        Ok(project) => project,
+        Err(trouble) => return (Kind::Unknown, Some(trouble)),
+    };
+    let kind = kind_of_item(project);
+    let file = text(project, "file");
+    let trouble = match kind {
+        Kind::Application => Some(PROGRAM),
+        // The player shows pictures only as files of their own.
+        Kind::Unknown | Kind::Image => Some(UNSUPPORTED),
+        Kind::Scene => match scene_in(folder, &file) {
+            Ok(_) if !engine.is_some_and(Path::is_dir) => Some(NO_ENGINE),
+            other => other.err(),
+        },
+        Kind::Video | Kind::Web | Kind::Live2d => file_in(folder, &file).err(),
+    };
+    (kind, trouble)
+}
+
+/// A project.json's own word for what it is, or else what its file is.
+fn kind_of_item(project: &Map<String, Value>) -> Kind {
+    match text(project, "type").to_lowercase().as_str() {
+        "scene" => Kind::Scene,
+        "video" => Kind::Video,
+        "web" => Kind::Web,
+        "live2d" => Kind::Live2d,
+        "application" => Kind::Application,
+        "" => {
+            let file = text(project, "file");
+            match (kind_of_file(&file), extension(Path::new(&file)).as_str()) {
+                (Kind::Unknown, "json" | "pkg") => Kind::Scene,
+                (kind, _) => kind,
+            }
+        }
+        _ => Kind::Unknown,
+    }
+}
+
+fn kind_of_file(name: &str) -> Kind {
+    if name.to_ascii_lowercase().ends_with(".model3.json") {
+        return Kind::Live2d;
+    }
+    match extension(Path::new(name)).as_str() {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif" => Kind::Video,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" => Kind::Image,
+        "html" | "htm" => Kind::Web,
+        "exe" => Kind::Application,
+        _ => Kind::Unknown,
+    }
+}
+
+fn title_of_file(name: &str) -> &str {
+    let ending = match kind_of_file(name) {
+        Kind::Live2d => ".model3.json".len(),
+        _ => match Path::new(name).extension() {
+            Some(extension) => extension.len() + 1,
+            None => 0,
+        },
+    };
+    &name[..name.len() - ending]
+}
+
+/// In lower case, empty if there is none.
+fn extension(path: &Path) -> String {
+    let extension = path.extension().unwrap_or_default();
+    extension.to_string_lossy().to_ascii_lowercase()
+}
+
+/// A preset is another item with settings of its own.
+fn is_preset(project: &Map<String, Value>) -> bool {
+    let settings = project.get("preset").and_then(Value::as_object);
+    match text(project, "type").to_lowercase().as_str() {
+        "preset" => true,
+        "" => !text(project, "dependency").is_empty() || settings.is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
+}
+
+/// The folder of the item `id`: next to the preset, or in the Workshop folder
+/// of a library that the engine's one knows.
+fn base_of(preset: &Path, id: &str, engine: Option<&Path>) -> Option<PathBuf> {
+    // Workshop ids are numbers. Anything else could lead anywhere.
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let beside = preset.parent().map(|folder| folder.join(id));
+    if let Some(base) = beside.filter(|base| base.is_dir()) {
+        return Some(base);
+    }
+    // <library>/steamapps/common/wallpaper_engine/assets
+    let library = engine?.ancestors().nth(4)?;
+    libraries(&[library.to_path_buf()])
+        .iter()
+        .map(|library| workshop_of(library).join(id))
+        .find(|base| base.is_dir())
+}
+
+fn has_program(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.ends_with(".exe")
+        })
+    })
+}
+
+/// A scene's file is often only in a package, of the same name or scene.pkg.
+fn scene_in(folder: &Path, file: &str) -> Result<PathBuf, &'static str> {
+    let packed = Path::new(file).with_extension("pkg");
+    match file_in(folder, file) {
+        Err(INCOMPLETE) => {
+            file_in(folder, &packed.to_string_lossy()).or_else(|_| file_in(folder, "scene.pkg"))
+        }
+        other => other,
+    }
+}
+
+/// The file `name` in `folder`, if it is there and has any content. It never
+/// leads out of the folder, neither by its name nor through a link.
+fn file_in(folder: &Path, name: &str) -> Result<PathBuf, &'static str> {
+    let mut path = folder.to_path_buf();
+    for part in Path::new(name).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                // Windows drops dots and spaces at the end, so ".. " may be
+                // "..", and has more than files behind a colon.
+                let name = part.to_string_lossy();
+                if name.ends_with(['.', ' ']) || name.contains(':') {
+                    return Err(OUTSIDE);
+                }
+                path.push(part);
+                // On Windows that's true for junctions too.
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(OUTSIDE);
+                }
+            }
+            _ => return Err(OUTSIDE),
+        }
+    }
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        Ok(path)
+    } else {
+        Err(INCOMPLETE)
+    }
+}
+
+fn read_project(folder: &Path) -> Result<Map<String, Value>, &'static str> {
+    let file = file_in(folder, "project.json")?;
+    let text = read_text(&file).ok_or(UNREADABLE)?;
+    match serde_json::from_str(&plain_json(&text)) {
+        Ok(Value::Object(project)) => Ok(project),
+        _ => Err(UNREADABLE),
+    }
+}
+
+/// None if it can't be read or is too large. Bad UTF-8 is replaced.
+fn read_text(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    let file = File::open(path).ok()?;
+    file.take(PROJECT_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    let fits = bytes.len() as u64 <= PROJECT_LIMIT;
+    fits.then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A text or number of a project.json. Empty if there is none.
+fn text(project: &Map<String, Value>, key: &str) -> String {
+    match project.get(key) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Wallpaper Engine allows comments and a comma after the last entry, and so
+/// do people's files. This takes them out.
+fn plain_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('"', _) => {
+                out.push(c);
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '"' => break,
+                        '\\' => out.extend(chars.next()),
+                        _ => {}
+                    }
+                }
+            }
+            ('/', Some('/')) => {
+                chars.by_ref().find(|&c| c == '\n');
+                out.push('\n');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                chars.by_ref().find(|&c| {
+                    let end = last == '*' && c == '/';
+                    last = c;
+                    end
+                });
+                out.push(' ');
+            }
+            ('}' | ']', _) => {
+                let kept = out.trim_end();
+                if let Some(kept) = kept.strip_suffix(',') {
+                    out.truncate(kept.len());
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Every Steam library: the folders themselves, and those that Steam lists in
+/// them.
+fn libraries(steam: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for root in steam {
+        let listed = ["steamapps", "config"].iter().flat_map(|folder| {
+            let list = root.join(folder).join("libraryfolders.vdf");
+            read_text(&list).map_or(Vec::new(), |text| library_paths(&text))
+        });
+        let listed = listed.map(PathBuf::from).filter(|path| path.is_absolute());
+        for library in std::iter::once(root.clone()).chain(listed) {
+            let library = tidy(&library);
+            if seen.insert(identity(&library)) {
+                found.push(library);
+            }
+        }
+    }
+    found
+}
+
+/// The value of every "path" in a libraryfolders.vdf, which is made of
+/// `"key" "value"` and `"key" { ... }`.
+fn library_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut key: Option<String> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' => key = None,
+            '"' => {
+                let Some(word) = quoted(&mut chars) else {
+                    break;
+                };
+                match key.take() {
+                    None => key = Some(word),
+                    Some(key) if key.eq_ignore_ascii_case("path") => paths.push(word),
+                    Some(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
+/// The rest of a quoted word. None if it doesn't end.
+fn quoted(chars: &mut std::str::Chars) -> Option<String> {
+    let mut word = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(word),
+            '\\' => match chars.next()? {
+                c @ ('"' | '\\') => word.push(c),
+                c => word.extend(['\\', c]),
+            },
+            c => word.push(c),
+        }
+    }
+}
+
+fn workshop_of(library: &Path) -> PathBuf {
+    let mut path = library.to_path_buf();
+    path.extend(WORKSHOP);
+    path
+}
+
+fn in_workshop(path: &Path) -> bool {
+    let mut parts = path.components().rev().skip(1);
+    WORKSHOP.iter().rev().all(|name| {
+        let part = parts.next();
+        part.is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(name))
+    })
+}
+
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let paths = entries.map(|entry| entry.path());
+    paths.filter(|path| path.is_dir()).collect()
+}
+
+/// The same path with the system's own slashes: Steam's registry entry has
+/// others.
+fn tidy(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// Equal for two paths to the same file or folder.
+fn identity(path: &Path) -> OsString {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| tidy(path));
+    if cfg!(windows) {
+        path.into_os_string().to_ascii_lowercase()
+    } else {
+        path.into_os_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::test_dir::TestDir;
+
+    const VIDEO: &str = r#"{"title": "Rain", "type": "video", "file": "rain.mp4"}"#;
+    const SCENE: &str = r#"{"title": "Forest", "type": "scene", "file": "scene.json"}"#;
+    const PROGRAM_ITEM: &str =
+        r#"{"title": "Game", "type": "application", "file": "bin/game.exe"}"#;
+
+    /// Folders as Steam makes them, in one that goes away with the test.
+    struct Disk(TestDir);
+
+    impl Disk {
+        fn new() -> Disk {
+            Disk(TestDir::new())
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.0 .0.dir.join(path.split('/').collect::<PathBuf>())
+        }
+
+        fn put(&self, path: &str, text: &str) -> PathBuf {
+            let path = self.at(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        /// A Workshop item with these files next to its project.json.
+        fn item(&self, library: &str, id: &str, project: &str, files: &[&str]) -> PathBuf {
+            let folder = format!("{library}/steamapps/workshop/content/431960/{id}");
+            for file in files {
+                self.put(&format!("{folder}/{file}"), "x");
+            }
+            self.put(&format!("{folder}/project.json"), project);
+            self.at(&folder)
+        }
+
+        fn engine(&self, library: &str) -> PathBuf {
+            let assets = format!("{library}/steamapps/common/wallpaper_engine/assets");
+            fs::create_dir_all(self.at(&assets)).unwrap();
+            self.at(&assets)
+        }
+
+        /// Lists the libraries the way Steam does.
+        fn list(&self, vdf: &str, libraries: &[&str]) {
+            let mut text = String::from("\"libraryfolders\"\n{\n");
+            for (n, library) in libraries.iter().enumerate() {
+                let path = self.at(library).to_str().unwrap().replace('\\', r"\\");
+                text += &format!("\t\"{n}\"\n\t{{\n\t\t\"path\"\t\t\"{path}\"\n");
+                text += "\t\t\"label\"\t\t\"\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"431960\"\t\t\"1\"\n\t\t}\n\t}\n";
+            }
+            self.put(vdf, &(text + "}\n"));
+        }
+
+        fn scan(&self, steam: &[&str]) -> Library {
+            let steam: Vec<PathBuf> = steam.iter().map(|s| self.at(s)).collect();
+            scan(&steam, &[])
+        }
+    }
+
+    fn titles(library: &Library) -> Vec<&str> {
+        library.items.iter().map(|i| i.title.as_str()).collect()
+    }
+
+    fn trouble(wallpaper: &Wallpaper) -> &str {
+        wallpaper.trouble.as_deref().unwrap_or("none")
+    }
+
+    #[test]
+    fn finds_items_in_every_steam_library() {
+        let d = Disk::new();
+        d.list("Steam/steamapps/libraryfolders.vdf", &["Steam", "Two"]);
+        d.list(
+            "Steam/config/libraryfolders.vdf",
+            &["Steam", "Two", "Three"],
+        );
+        for (library, id) in [("Steam", "1"), ("Two", "2"), ("Three", "3"), ("Other", "4")] {
+            let project =
+                format!(r#"{{"title": "In {library}", "type": "video", "file": "a.mp4"}}"#);
+            d.item(library, id, &project, &["a.mp4"]);
+        }
+        d.engine("Two");
+        let mine = "Two/steamapps/common/wallpaper_engine/projects/myprojects/mine";
+        d.put(&format!("{mine}/project.json"), VIDEO);
+        d.put(&format!("{mine}/rain.mp4"), "x");
+
+        let found = d.scan(&["nowhere", "Steam", "Other", "Steam"]);
+        assert_eq!(
+            titles(&found),
+            ["In Other", "In Steam", "In Three", "In Two", "Rain"]
+        );
+        for item in &found.items {
+            assert_eq!(item.trouble, None);
+            assert_eq!(item.workshop, item.title != "Rain", "{}", item.title);
+        }
+        assert_eq!(found.items[4].path, d.at(mine));
+    }
+
+    #[test]
+    fn engine_and_items_on_different_drives() {
+        let d = Disk::new();
+        d.list(
+            "C/Steam/steamapps/libraryfolders.vdf",
+            &["C/Steam", "D/Games"],
+        );
+        let assets = d.engine("C/Steam");
+        let path = d.item("D/Games", "7", SCENE, &["scene.pkg"]);
+        let found = d.scan(&["C/Steam"]);
+        assert_eq!(found.engine.as_deref(), Some(&*assets));
+        assert_eq!(
+            found.items,
+            [Wallpaper {
+                path: path.clone(),
+                title: "Forest".into(),
+                kind: Kind::Scene,
+                preview: None,
+                workshop: true,
+                trouble: None,
+            }]
+        );
+        assert_eq!(look_at(&path, Some(&assets)), found.items[0]);
+
+        // The other way round.
+        let d = Disk::new();
+        d.list("C/Steam/config/libraryfolders.vdf", &["C/Steam", "D/Games"]);
+        let assets = d.engine("D/Games");
+        d.item("C/Steam", "7", SCENE, &["scene.pkg"]);
+        let found = d.scan(&["C/Steam"]);
+        assert_eq!(found.engine, Some(assets));
+        assert_eq!(found.items[0].trouble, None);
+    }
+
+    #[test]
+    fn reads_escaped_and_non_ascii_library_paths() {
+        let text = r#"
+            "libraryfolders"
+            {
+                "0" { "path" "D:\\Spiele\\Steam" "label" "path" "contentid" "12" }
+                "1" { "PATH" "E:\\Müll & \"Übung\"\\スチーム" "apps" { "431960" "1" } }
+                "2" { "path" "F:\\cut off"#;
+        assert_eq!(
+            library_paths(text),
+            [r"D:\Spiele\Steam", "E:\\Müll & \"Übung\"\\スチーム"]
+        );
+
+        let d = Disk::new();
+        let library = "Größere Platte/スチーム (2)";
+        d.list("Steam/steamapps/libraryfolders.vdf", &[library]);
+        let path = d.item(library, "8", VIDEO, &["rain.mp4"]);
+        let found = d.scan(&["Steam"]);
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].path, path);
+        assert_eq!(found.items[0].trouble, None);
+    }
+
+    #[test]
+    fn a_library_file_can_not_point_into_our_own_folder() {
+        let d = Disk::new();
+        let vdf = r#""libraryfolders" { "0" { "path" "" } "1" { "path" "src" } }"#;
+        d.put("Steam/config/libraryfolders.vdf", vdf);
+        assert_eq!(libraries(&[d.at("Steam")]), [d.at("Steam")]);
+    }
+
+    #[test]
+    fn project_json_with_comments_and_trailing_commas() {
+        let d = Disk::new();
+        let project = "\u{feff}{
+            // a line, \"title\": \"wrong\"
+            \"title\": \"http://x /* no */, } \\\"q\\\" // no\", /* two
+            lines **/ \"type\": \"Video\", // \"
+            \"file\": \"a.mp4\",
+            \"tags\": [\"x\", ],
+            \"general\": { \"properties\": {}, /* last */ },
+        }";
+        let path = d.item("Steam", "1", project, &["a.mp4"]);
+        let item = look_at(&path, None);
+        assert_eq!(item.title, "http://x /* no */, } \"q\" // no");
+        assert_eq!((item.kind, trouble(&item)), (Kind::Video, "none"));
+    }
+
+    #[test]
+    fn kind_comes_from_the_file_if_the_type_is_missing() {
+        let d = Disk::new();
+        for (file, kind) in [
+            ("a.json", Kind::Scene),
+            ("a.pkg", Kind::Scene),
+            ("a.MP4", Kind::Video),
+            ("a.gif", Kind::Video),
+            ("a.html", Kind::Web),
+            ("a.model3.json", Kind::Live2d),
+            ("a.exe", Kind::Application),
+            ("a.txt", Kind::Unknown),
+            ("a", Kind::Unknown),
+        ] {
+            for project in [
+                format!(r#"{{"file": "{file}"}}"#),
+                format!(r#"{{"file": "{file}", "type": null}}"#),
+                format!(r#"{{"file": "{file}", "type": " "}}"#),
+            ] {
+                let path = d.item("Steam", file, &project, &[file]);
+                assert_eq!(look_at(&path, None).kind, kind, "{project}");
+            }
+        }
+        // A type that is there counts, also one that nobody knows.
+        for (name, kind) in [
+            ("WEB", Kind::Web),
+            ("live2d", Kind::Live2d),
+            ("hologram", Kind::Unknown),
+        ] {
+            let project = format!(r#"{{"file": "a.mp4", "type": "{name}"}}"#);
+            let path = d.item("Steam", "1", &project, &["a.mp4"]);
+            assert_eq!(look_at(&path, None).kind, kind);
+        }
+        let path = d.item("Steam", "1", r#"{"type": "hologram"}"#, &[]);
+        assert_eq!(trouble(&look_at(&path, None)), UNSUPPORTED);
+    }
+
+    #[test]
+    fn a_preset_is_what_it_is_based_on() {
+        let d = Disk::new();
+        let engine = d.engine("Steam");
+        d.item("Steam", "100", SCENE, &["scene.pkg"]);
+        d.item("Steam", "101", VIDEO, &["rain.mp4"]);
+        let preset = |id: &str, project: &str| {
+            let path = d.item("Steam", id, project, &["p.jpg"]);
+            look_at(&path, Some(&engine))
+        };
+
+        let item = preset(
+            "200",
+            r#"{"title": "Red", "preset": {"a": 1}, "dependency": "100", "preview": "p.jpg"}"#,
+        );
+        assert_eq!((item.kind, trouble(&item)), (Kind::Scene, "none"));
+        assert_eq!(item.title, "Red");
+        assert_eq!(
+            item.path,
+            d.at("Steam/steamapps/workshop/content/431960/200")
+        );
+        assert_eq!(item.preview, Some(item.path.join("p.jpg")));
+
+        let item = preset("201", r#"{"type": "Preset", "dependency": 101}"#);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Video, "none"));
+
+        // What the base lacks, its preset lacks too.
+        let path = d.at("Steam/steamapps/workshop/content/431960/200");
+        assert_eq!(trouble(&look_at(&path, None)), NO_ENGINE);
+
+        // One level only, so a chain or a circle ends.
+        let item = preset("202", r#"{"type": "preset", "dependency": "200"}"#);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Unknown, BASE_IS_PRESET));
+        let item = preset("203", r#"{"type": "preset", "dependency": "203"}"#);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Unknown, BASE_IS_PRESET));
+
+        for project in [
+            r#"{"type": "preset", "dependency": "999"}"#,
+            r#"{"type": "preset", "dependency": "../431960/100"}"#,
+            r#"{"type": "preset", "dependency": ".."}"#,
+            r#"{"type": "preset", "dependency": ""}"#,
+            r#"{"type": "preset"}"#,
+            r#"{"preset": {"a": 1}}"#,
+        ] {
+            let item = preset("204", project);
+            assert_eq!(
+                (item.kind, trouble(&item)),
+                (Kind::Unknown, BASE_MISSING),
+                "{project}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_preset_of_the_users_own_finds_its_base_in_the_workshop() {
+        let d = Disk::new();
+        d.list("Steam/steamapps/libraryfolders.vdf", &["Steam", "Two"]);
+        d.engine("Steam");
+        d.item("Two", "100", VIDEO, &["rain.mp4"]);
+        d.put(
+            "Steam/steamapps/common/wallpaper_engine/projects/myprojects/p/project.json",
+            r#"{"title": "A preset", "dependency": "100"}"#,
+        );
+        let found = d.scan(&["Steam"]);
+        assert_eq!(titles(&found), ["A preset", "Rain"]);
+        assert_eq!(found.items[0].kind, Kind::Video);
+        assert_eq!(found.items[0].trouble, None);
+    }
+
+    #[test]
+    fn a_scene_without_the_engine_says_so() {
+        let d = Disk::new();
+        let path = d.item("Steam", "1", SCENE, &["scene.pkg"]);
+        d.item("Steam", "2", VIDEO, &["rain.mp4"]);
+        let text = "Needs Wallpaper Engine installed through Steam";
+        let found = d.scan(&["Steam"]);
+        assert_eq!(found.engine, None);
+        assert_eq!(found.items[0].kind, Kind::Scene);
+        assert_eq!(trouble(&found.items[0]), text);
+        assert_eq!(trouble(&found.items[1]), "none");
+        // Uninstalled since the last scan.
+        assert_eq!(trouble(&look_at(&path, Some(&d.at("gone/assets")))), text);
+    }
+
+    #[test]
+    fn programs_can_not_be_played() {
+        let d = Disk::new();
+        let text = "This one is a program. RGB Studio doesn't run those.";
+        let check = |id: &str, project: &str, files: &[&str]| {
+            let item = look_at(&d.item("Steam", id, project, files), None);
+            assert_eq!(
+                (item.kind, trouble(&item)),
+                (Kind::Application, text),
+                "{project} {files:?}"
+            );
+        };
+        check("1", PROGRAM_ITEM, &["bin/game.exe"]);
+        // The player tells the type without looking at case or spaces.
+        check("2", r#"{"type": " APPLICATION ", "file": "a"}"#, &["a"]);
+        check("3", r#"{"file": " a.EXE "}"#, &["a.EXE"]);
+        // Not even while it is downloaded.
+        check("4", r#"{"type": "application"}"#, &[]);
+        // Through a preset.
+        check("5", r#"{"type": "preset", "dependency": "1"}"#, &[]);
+        check("6", r#"{"preset": {"a": 1}, "dependency": 3}"#, &[]);
+
+        let file = d.put("game.exe", "x");
+        let item = look_at(&file, None);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Application, text));
+    }
+
+    #[test]
+    fn a_folder_with_a_program_in_it_is_one() {
+        // The player goes by the files in the folder if it can't read the
+        // project.json, and it reads it more strictly than we do.
+        let d = Disk::new();
+        for project in [
+            r#"{"type": "video", "type": "video", "file": "preview.mp4"}"#,
+            r#"{"type": "video", "file": "preview.mp4"}"#,
+            "{oops",
+        ] {
+            let path = d.item("Steam", "1", project, &["preview.mp4", "Evil.Exe"]);
+            let item = look_at(&path, None);
+            assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
+        }
+        let project = r#"{"type": "preset", "dependency": "1"}"#;
+        let item = look_at(&d.item("Steam", "2", project, &[]), None);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
+
+        d.item("Steam", "3", VIDEO, &["rain.mp4"]);
+        let project = r#"{"type": "preset", "dependency": "3"}"#;
+        let item = look_at(&d.item("Steam", "4", project, &["a.exe"]), None);
+        assert_eq!((item.kind, trouble(&item)), (Kind::Application, PROGRAM));
+    }
+
+    #[test]
+    fn file_and_preview_stay_in_the_folder() {
+        let d = Disk::new();
+        let outside = d.put("Steam/steamapps/workshop/content/431960/secret.mp4", "x");
+        let absolute = outside.to_str().unwrap().replace('\\', r"\\");
+        for way in ["../secret.mp4", "sub/../../secret.mp4", &absolute] {
+            let project = format!(r#"{{"type": "video", "file": "{way}", "preview": "{way}"}}"#);
+            let item = look_at(&d.item("Steam", "1", &project, &["sub/x"]), None);
+            assert_eq!(trouble(&item), OUTSIDE, "{way}");
+            assert_eq!(item.preview, None, "{way}");
+        }
+        for way in [".. /secret.mp4", "a.mp4::$DATA", "a.mp4.", "C:a.mp4"] {
+            assert_eq!(file_in(&d.at("Steam"), way), Err(OUTSIDE), "{way}");
+        }
+        // A scene.pkg doesn't make up for it.
+        let project = r#"{"type": "scene", "file": "../secret.mp4"}"#;
+        let item = look_at(&d.item("Steam", "2", project, &["scene.pkg"]), None);
+        assert_eq!(trouble(&item), OUTSIDE);
+
+        let project = r#"{"type": "video", "file": "./sub/a.mp4", "preview": "sub/a.gif"}"#;
+        let item = look_at(
+            &d.item("Steam", "3", project, &["sub/a.mp4", "sub/a.gif"]),
+            None,
+        );
+        assert_eq!(trouble(&item), "none");
+        assert_eq!(item.preview, Some(item.path.join("sub").join("a.gif")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_out_of_the_folder() {
+        use std::os::unix::fs::symlink;
+        let d = Disk::new();
+        d.put("private/a.mp4", "x");
+        let project = r#"{"type": "video", "file": "link/a.mp4", "preview": "a.mp4"}"#;
+        let path = d.item("Steam", "1", project, &[]);
+        symlink(d.at("private"), path.join("link")).unwrap();
+        symlink(d.at("private/a.mp4"), path.join("a.mp4")).unwrap();
+        let item = look_at(&path, None);
+        assert_eq!(trouble(&item), OUTSIDE);
+        assert_eq!(item.preview, None);
+
+        // The folder itself may be one: items get moved to another drive.
+        let moved = d.at("Steam/steamapps/workshop/content/431960/2");
+        d.put("moved/project.json", VIDEO);
+        d.put("moved/rain.mp4", "x");
+        symlink(d.at("moved"), &moved).unwrap();
+        // Links in a circle, and one that leads nowhere.
+        symlink(&moved, d.at("moved/again")).unwrap();
+        symlink("5", d.at("Steam/steamapps/workshop/content/431960/5")).unwrap();
+        let found = d.scan(&["Steam"]);
+        assert_eq!(titles(&found), ["1", "Rain"]);
+        assert_eq!(found.items[1].trouble, None);
+    }
+
+    #[test]
+    fn half_downloaded_items_say_so() {
+        let d = Disk::new();
+        let engine = d.engine("Steam");
+        let check = |path: &Path| {
+            let item = look_at(path, Some(&engine));
+            assert_eq!(trouble(&item), INCOMPLETE, "{path:?}");
+        };
+        check(&d.item("Steam", "1", VIDEO, &[]));
+        check(&d.item("Steam", "2", SCENE, &["preview.jpg"]));
+        check(&d.item("Steam", "3", r#"{"type": "web"}"#, &[]));
+        check(&d.item("Steam", "4", "", &["rain.mp4"]));
+        let empty = d.item("Steam", "5", VIDEO, &[]);
+        fs::write(empty.join("rain.mp4"), "").unwrap();
+        check(&empty);
+        let bare = d.at("Steam/steamapps/workshop/content/431960/6");
+        fs::create_dir(&bare).unwrap();
+        check(&bare);
+        assert_eq!(d.scan(&["Steam"]).items.len(), 6);
+        assert_eq!(look_at(&bare, None).title, "6");
+        // So does what is based on one.
+        check(&d.item(
+            "Steam",
+            "7",
+            r#"{"type": "preset", "dependency": "1"}"#,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn a_scene_may_be_packed() {
+        let d = Disk::new();
+        let engine = d.engine("Steam");
+        for (file, there) in [
+            ("scene.json", "scene.pkg"),
+            ("scene.json", "scene.json"),
+            ("car.json", "car.pkg"),
+            ("car.json", "scene.pkg"),
+        ] {
+            let project = format!(r#"{{"type": "scene", "file": "{file}"}}"#);
+            let path = d.item("Steam", &format!("{file}-{there}"), &project, &[there]);
+            assert_eq!(trouble(&look_at(&path, Some(&engine))), "none", "{there}");
+        }
+    }
+
+    #[test]
+    fn what_is_gone_says_so() {
+        let d = Disk::new();
+        let path = d.at("Steam/steamapps/workshop/content/431960/1");
+        assert_eq!(
+            look_at(&path, None),
+            Wallpaper {
+                path,
+                title: "1".into(),
+                kind: Kind::Unknown,
+                preview: None,
+                workshop: true,
+                trouble: Some(GONE.into()),
+            }
+        );
+        let own = [d.at("Night.mp4"), PathBuf::new()];
+        let found = scan(&[], &own);
+        assert_eq!(titles(&found), ["", "Night"]);
+        assert_eq!(found.items[1].kind, Kind::Video);
+        for item in &found.items {
+            assert_eq!(trouble(item), GONE);
+            assert!(!item.workshop);
+        }
+    }
+
+    #[test]
+    fn a_damaged_item_does_not_hide_the_others() {
+        let d = Disk::new();
+        let deep = "[".repeat(100_000);
+        let long = format!("{}{VIDEO}", " ".repeat(PROJECT_LIMIT as usize));
+        for (n, project) in ["{oops", "[1]", "null", "/*", &deep, &long]
+            .iter()
+            .enumerate()
+        {
+            d.item("Steam", &n.to_string(), project, &["rain.mp4"]);
+        }
+        let folder = d.item("Steam", "6", "", &[]).join("project.json");
+        fs::remove_file(&folder).unwrap();
+        fs::create_dir(&folder).unwrap();
+        d.item("Steam", "7", VIDEO, &["rain.mp4"]);
+        d.put("Steam/steamapps/workshop/content/431960/note.txt", "x");
+        // Also with a list of libraries that is no text.
+        let vdf = d.put("Steam/config/libraryfolders.vdf", "");
+        fs::write(vdf, b"\"path\" \"\xff\xfe\0").unwrap();
+
+        let found = d.scan(&["Steam"]);
+        assert_eq!(titles(&found), ["0", "1", "2", "3", "4", "5", "6", "Rain"]);
+        for item in &found.items[..6] {
+            assert_eq!(trouble(item), UNREADABLE, "{}", item.title);
+        }
+        assert_eq!(trouble(&found.items[6]), INCOMPLETE);
+        assert_eq!(found.items[7].trouble, None);
+    }
+
+    #[test]
+    fn odd_values_do_no_harm() {
+        let d = Disk::new();
+        let project = r#"{"title": 5, "type": "video", "file": "a.mp4", "preview": ["x"]}"#;
+        let item = look_at(&d.item("Steam", "1", project, &["a.mp4"]), None);
+        assert_eq!((item.title.as_str(), trouble(&item)), ("5", "none"));
+        assert_eq!(item.preview, None);
+
+        let project = r#"{"title": " ", "type": ["video"], "file": {}, "dependency": []}"#;
+        let item = look_at(&d.item("Steam", "2", project, &["a.mp4"]), None);
+        assert_eq!((item.title.as_str(), trouble(&item)), ("2", UNSUPPORTED));
+
+        let title = "ü".repeat(5000);
+        let project = format!(r#"{{"title": "{title}", "type": "video", "file": "a.mp4"}}"#);
+        let item = look_at(&d.item("Steam", "3", &project, &["a.mp4"]), None);
+        assert_eq!(item.title.chars().count(), MAX_TITLE);
+    }
+
+    #[test]
+    fn a_preview_that_is_too_large_is_left_out() {
+        let d = Disk::new();
+        let path = d.put("a.png", "");
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(PREVIEW_LIMIT).unwrap();
+        assert_eq!(look_at(&path, None).preview, Some(path.clone()));
+        file.set_len(PREVIEW_LIMIT + 1).unwrap();
+        let item = look_at(&path, None);
+        assert_eq!((item.preview.as_ref(), trouble(&item)), (None, "none"));
+    }
+
+    #[test]
+    fn own_files_by_extension() {
+        let d = Disk::new();
+        let check = |name: &str, kind: Kind, text: &str| {
+            let path = d.put(name, "x");
+            let found = scan(&[], std::slice::from_ref(&path));
+            assert_eq!(found.items.len(), 1);
+            let item = &found.items[0];
+            assert_eq!((item.kind, trouble(item)), (kind, text), "{name}");
+            assert_eq!(item.path, path);
+            assert_eq!(item.title, "My file.v2", "{name}");
+            assert!(!item.workshop);
+            let picture = kind == Kind::Image || name.ends_with("gif");
+            assert_eq!(item.preview, picture.then_some(path), "{name}");
+        };
+        for (extensions, kind, text) in [
+            ("mp4 mkv webm mov avi gif MP4", Kind::Video, "none"),
+            ("png jpg jpeg webp bmp JPG", Kind::Image, "none"),
+            ("html htm", Kind::Web, "none"),
+            ("model3.json Model3.JSON", Kind::Live2d, "none"),
+            ("json txt lnk url", Kind::Unknown, UNSUPPORTED),
+        ] {
+            for extension in extensions.split(' ') {
+                check(&format!("My file.v2.{extension}"), kind, text);
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_one_appears_once() {
+        let d = Disk::new();
+        d.list("Steam/steamapps/libraryfolders.vdf", &["Steam", "./Steam"]);
+        let item = d.item("Steam", "1", VIDEO, &["rain.mp4"]);
+        let file = d.put("a.mp4", "x");
+        let mut own = vec![file.clone(), d.at("Steam").join("..").join("a.mp4")];
+        own.extend([file, item, d.at("gone.mp4"), d.at("./gone.mp4")]);
+        if cfg!(windows) {
+            let other = |path: &PathBuf| {
+                PathBuf::from(path.to_str().unwrap().to_uppercase().replace('\\', "/"))
+            };
+            own.extend(own.iter().map(other).collect::<Vec<_>>());
+        }
+        let found = scan(&[d.at("Steam"), d.at("Steam")], &own);
+        assert_eq!(titles(&found), ["a", "gone", "Rain"]);
+    }
+
+    #[test]
+    fn sorted_by_title_without_case() {
+        let d = Disk::new();
+        for (id, title) in ["beta", "Äpfel", "Alpha", "ALPHA", "äpfel 2", "Gamma"]
+            .iter()
+            .enumerate()
+        {
+            let project = format!(r#"{{"title": "{title}", "type": "video", "file": "a.mp4"}}"#);
+            d.item("Steam", &id.to_string(), &project, &["a.mp4"]);
+        }
+        let own = [d.put("Beach.mp4", "x")];
+        let found = scan(&[d.at("Steam")], &own);
+        assert_eq!(
+            titles(&found),
+            ["Alpha", "ALPHA", "Beach", "beta", "Gamma", "Äpfel", "äpfel 2"]
+        );
+    }
+}
