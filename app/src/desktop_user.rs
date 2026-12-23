@@ -2,6 +2,10 @@
 //! as admin, and what shows wallpapers must not: they come from strangers.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(any(windows, test))]
+use std::fs::{File, OpenOptions};
+#[cfg(any(windows, test))]
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The command line for these arguments, as Windows programs take it apart.
@@ -38,37 +42,71 @@ fn quote(arg: &OsStr) -> OsString {
     unsafe { OsString::from_encoded_bytes_unchecked(quoted) }
 }
 
+/// A log that has become longer than this while its program runs is shortened.
+#[cfg(any(windows, test))]
+const LOG_LIMIT: u64 = 1024 * 1024;
+/// What is left of it then: more than anybody reads to find out why the program
+/// has ended.
+#[cfg(any(windows, test))]
+const LOG_REST: u64 = 128 * 1024;
+
+/// Written anew, so that no older reason is taken for this start's. What the
+/// program prints is always added at the end, also after `shorten`.
+#[cfg(any(windows, test))]
+fn open_log(path: &Path) -> io::Result<File> {
+    File::create(path)?;
+    OpenOptions::new().append(true).open(path)
+}
+
+/// Takes out all but the last lines of a log that is too long. A program may be
+/// writing to it.
+#[cfg(any(windows, test))]
+fn shorten(path: &Path) -> io::Result<()> {
+    let mut log = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = log.metadata()?.len();
+    if length <= LOG_LIMIT {
+        return Ok(());
+    }
+    log.seek(SeekFrom::Start(length - LOG_REST))?;
+    let mut rest = Vec::new();
+    (&log).take(LOG_REST).read_to_end(&mut rest)?;
+    let line = rest.iter().position(|&byte| byte == b'\n');
+    log.set_len(0)?;
+    let mut end = OpenOptions::new().append(true).open(path)?;
+    end.write_all(&rest[line.map_or(0, |line| line + 1)..])
+}
+
 #[cfg(windows)]
-pub use process::{local_app_data, start, StartError, Started};
+pub use process::{local_app_data, start, StartError, Started, User};
 
 #[cfg(windows)]
 mod process {
     use super::*;
     use crate::job::{Apart, Job, Process};
     use std::ffi::c_void;
-    use std::fs::{self, File, OpenOptions};
-    use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Arc;
     use std::thread;
+    use std::time::Duration;
     use tokio::sync::watch;
     use windows::core::{Error, Result, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+        SetHandleInformation, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows::Win32::Security::{
         AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx,
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-        InitializeAcl, SecurityImpersonation, SetTokenInformation, TokenDefaultDacl,
-        TokenElevation, TokenIntegrityLevel, TokenOwner, TokenPrimary, TokenUser,
-        WinLocalSystemSid, WinMediumLabelSid, ACL, ACL_REVISION, LUA_TOKEN, PSID,
-        SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
-        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+        ImpersonateLoggedOnUser, InitializeAcl, RevertToSelf, SecurityImpersonation,
+        SetTokenInformation, TokenDefaultDacl, TokenElevation, TokenIntegrityLevel, TokenOwner,
+        TokenPrimary, TokenUser, WinLocalSystemSid, WinMediumLabelSid, ACL, ACL_REVISION,
+        LUA_TOKEN, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::SystemServices::{
@@ -83,8 +121,8 @@ mod process {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
-    /// A log that has become longer than this is started anew.
-    const LOG_LIMIT: u64 = 1024 * 1024;
+    /// Between two looks at how long a running program's log is.
+    const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 180_000 });
 
     /// What CreateProcessWithTokenW takes, in UTF-16 units.
     const LINE_LIMIT: usize = 1024;
@@ -103,9 +141,10 @@ mod process {
     /// Starts a program as the user whose desktop this is, without admin rights,
     /// in its own folder and without a console window. It has the user's
     /// environment variables, and those in `env` on top of them or in their
-    /// place. What it prints is added to `log`. It ends when the desktop does,
-    /// which takes every window that was put into it along. Only works with admin
-    /// rights, and blocks for a moment.
+    /// place. What it prints goes to `log`, which is written anew, with the rights
+    /// of that user. It ends when the desktop does, which takes every window that
+    /// was put into it along. Only works with admin rights, and blocks for a
+    /// moment.
     pub fn start(
         exe: &Path,
         args: &[OsString],
@@ -141,12 +180,15 @@ mod process {
             lowered,
             explorer,
         } = desktop?;
-        let users = users_variables(&token).map_err(failed("the user's environment"))?;
+        let user = User(Arc::new(token));
+        let users = users_variables(&user.0).map_err(failed("the user's environment"))?;
         let environment = environment_block(users, ours);
         let nothing = shared(File::options().read(true).write(true).open("NUL"));
         let nothing = nothing.map_err(failed("NUL"))?;
         // A program that works matters more than its log.
-        let (log, log_error) = match log.map(|log| shared(open_log(log))) {
+        let opened = |log| shared(user.with_rights(|| open_log(log))?);
+        let look_after = log.map(|log| (user.clone(), log.to_path_buf()));
+        let (log, log_error) = match log.map(opened) {
             Some(Ok(log)) => (Some(log), None),
             Some(Err(e)) => (None, Some(e.to_string())),
             None => (None, None),
@@ -169,7 +211,7 @@ mod process {
         // makes are only ours.
         let (process, thread) = unsafe {
             CreateProcessWithTokenW(
-                handle(&token),
+                handle(&user.0),
                 CREATE_PROCESS_LOGON_FLAGS(0), // the user's profile is loaded
                 &HSTRING::from(exe),
                 Some(PWSTR(line.as_mut_ptr())),
@@ -187,9 +229,11 @@ mod process {
         // killed ourselves before it is in the job, it would stay, suspended.
         // This call can't start a program in a job, so there is no way around.
         let (tell, ended) = watch::channel(None);
+        let look_after = look_after.filter(|_| log_error.is_none());
         let mut started = Started {
             lowered,
             log_error,
+            user,
             process: Arc::new(process),
             desktop_ended: Arc::default(),
             family: None,
@@ -204,7 +248,13 @@ mod process {
         thread::Builder::new()
             .name("wait for a program".into())
             .spawn(move || {
-                if ends_later(&process, &explorer) {
+                let look = || {
+                    if let Some((user, log)) = &look_after {
+                        // If that fails, the next look may do it.
+                        let _ = user.with_rights(|| shorten(log));
+                    }
+                };
+                if ends_later(&process, &explorer, look) {
                     desktop_ended.store(true, Relaxed);
                     family.end();
                 }
@@ -234,12 +284,19 @@ mod process {
         found.ok_or_else(|| StartError::Failed("the user's own folder is unknown".into()))
     }
 
-    /// Blocks until one of them has ended. Whether that is only the other one.
-    fn ends_later(process: &OwnedHandle, other: &OwnedHandle) -> bool {
-        // SAFETY: the handles are open.
-        let first =
-            unsafe { WaitForMultipleObjects(&[handle(process), handle(other)], false, INFINITE) };
-        first.0 == WAIT_OBJECT_0.0 + 1
+    /// Blocks until one of them has ended, and does something now and then until
+    /// that. Whether it is only the other one.
+    fn ends_later(process: &OwnedHandle, other: &OwnedHandle, meanwhile: impl Fn()) -> bool {
+        let both = [handle(process), handle(other)];
+        loop {
+            // SAFETY: the handles are open.
+            let first =
+                unsafe { WaitForMultipleObjects(&both, false, LOOK_EVERY.as_millis() as u32) };
+            if first != WAIT_TIMEOUT {
+                return first.0 == WAIT_OBJECT_0.0 + 1;
+            }
+            meanwhile();
+        }
     }
 
     /// Blocks until it has ended.
@@ -261,6 +318,8 @@ mod process {
         pub lowered: bool,
         /// Why nothing is written to the log.
         pub log_error: Option<String>,
+        /// As whom it runs.
+        pub user: User,
         process: Arc<OwnedHandle>,
         desktop_ended: Arc<AtomicBool>,
         family: Option<Apart>,
@@ -315,15 +374,6 @@ mod process {
     /// The handle must be open, and nobody else may close it.
     unsafe fn owned(handle: HANDLE) -> OwnedHandle {
         OwnedHandle::from_raw_handle(handle.0)
-    }
-
-    /// Added to what is there: with a start after a crash, its reason would be
-    /// gone otherwise.
-    fn open_log(path: &Path) -> io::Result<File> {
-        if fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
-            File::create(path)?;
-        }
-        OpenOptions::new().create(true).append(true).open(path)
     }
 
     /// Lets a program that we start have this file.
@@ -400,6 +450,31 @@ mod process {
     }
 
     // ---------- the rights ----------
+
+    /// The user whose desktop this is, with the rights of an ordinary program.
+    #[derive(Clone)]
+    pub struct User(pub(super) Arc<OwnedHandle>);
+
+    impl User {
+        /// Does something with that user's rights in place of ours. They count on
+        /// this thread only, and only until it is done.
+        pub fn with_rights<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+            struct Ours;
+            impl Drop for Ours {
+                fn drop(&mut self) {
+                    // SAFETY: only about this thread.
+                    if unsafe { RevertToSelf() }.is_err() {
+                        // Nothing may go on with rights that aren't its own.
+                        std::process::abort();
+                    }
+                }
+            }
+            // SAFETY: the handle is open.
+            unsafe { ImpersonateLoggedOnUser(handle(&self.0))? };
+            let _ours = Ours; // also after a panic
+            Ok(work())
+        }
+    }
 
     pub(super) struct Desktop {
         /// The rights of its user: those of Explorer, never more than an ordinary
@@ -568,6 +643,7 @@ mod process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
 
     fn line(args: &[&str]) -> OsString {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -597,6 +673,35 @@ mod tests {
         let expected = r#""C:\RGB Studio\player.exe" a "" "b c""#;
         assert_eq!(line(&["a", "", "b c"]), expected);
     }
+
+    #[test]
+    fn a_log_that_is_too_long_keeps_its_end() {
+        let dir = TestDir::new();
+        let path = dir.file("log.txt");
+        std::fs::write(&path, "Error: of the last start\n").unwrap();
+        let mut log = open_log(&path).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read(), "");
+        log.write_all(b"begin\n").unwrap();
+        shorten(&path).unwrap();
+        assert_eq!(read(), "begin\n");
+
+        log.write_all(&b"\xc3\xa4 frame was not drawn\n".repeat(60_000))
+            .unwrap();
+        log.write_all(b"Error: the last word\n").unwrap();
+        assert!(log.metadata().unwrap().len() > LOG_LIMIT);
+        shorten(&path).unwrap();
+        // The program writes on, with the file it has.
+        log.write_all(b"bye\n").unwrap();
+        let said = read();
+        assert!(said.len() as u64 <= LOG_REST + 4, "{}", said.len());
+        assert!(said.len() as u64 > LOG_REST - 100, "{}", said.len());
+        assert!(said.starts_with("\u{e4} frame was not drawn\n"));
+        assert!(said.ends_with("drawn\nError: the last word\nbye\n"));
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+        assert!(shorten(&path).is_err() && !path.exists());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -607,13 +712,17 @@ mod windows_tests {
     use crate::{launcher, paths};
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::time::{sleep, timeout};
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Security::TOKEN_QUERY;
     use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        GetCurrentThread, OpenProcess, OpenThreadToken, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -674,9 +783,8 @@ mod windows_tests {
         }
         let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
         println!("{said}");
-        // Medium, not high. And both runs are there: a crash can be looked into
-        // after the next start.
-        assert_eq!(said.matches("S-1-16-8192").count(), 2);
+        // Medium, not high. And only the last run is there.
+        assert_eq!(said.matches("S-1-16-8192").count(), 1);
         assert!(!said.contains("S-1-16-12288"));
     }
 
@@ -908,6 +1016,75 @@ mod windows_tests {
         let mut started = start(&t.0.join("missing").join("log.txt"));
         assert!(started.log_error.is_some());
         assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+    }
+
+    /// Whether this thread has other rights than the program.
+    fn has_borrowed_rights() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: only asks, and the handle is only ours.
+        unsafe {
+            let borrowed = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            if borrowed.is_ok() {
+                drop(OwnedHandle::from_raw_handle(token.0));
+            }
+            borrowed.is_ok()
+        }
+    }
+
+    #[test]
+    fn a_thread_has_its_own_rights_again() {
+        let user = process::User(Arc::new(process::desktop().unwrap().token));
+        assert!(!has_borrowed_rights());
+        assert!(user.with_rights(has_borrowed_rights).unwrap());
+        assert!(!has_borrowed_rights());
+        let fault = AssertUnwindSafe(|| user.with_rights(|| panic!("as planned")));
+        assert!(catch_unwind(fault).is_err());
+        assert!(!has_borrowed_rights());
+    }
+
+    #[tokio::test]
+    async fn a_log_is_only_made_where_the_user_may() {
+        assert_admin();
+        let t = TestDir::new();
+        // The administrators and nobody else.
+        let icacls = quiet(paths::system().join("icacls.exe"))
+            .arg(&t.0)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"])
+            .output()
+            .unwrap();
+        assert!(icacls.status.success(), "{icacls:?}");
+        let (log, new) = (t.0.join("log.txt"), t.0.join("new.txt"));
+        std::fs::write(&log, "kept").unwrap(); // we could
+
+        let job = Job::new().unwrap();
+        let whoami = paths::system().join("whoami.exe");
+        for log in [&log, &new] {
+            let mut started = start(&whoami, &[], &[], Some(log), &job).unwrap();
+            assert!(started.log_error.is_some());
+            assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept");
+        assert!(!new.exists());
+    }
+
+    #[tokio::test]
+    async fn a_log_stays_short_while_its_program_runs() {
+        assert_admin();
+        let t = TestDir::new();
+        let (log, long) = (t.0.join("log.txt"), t.0.join("long.txt"));
+        std::fs::write(&long, "It goes on and on.\r\n".repeat(100_000)).unwrap();
+        let script = format!(
+            "type {} & ping -n 4 127.0.0.1 >nul & echo Error: the end",
+            long.display()
+        );
+        let job = Job::new().unwrap();
+        let cmd = paths::system().join("cmd.exe");
+        let args = args(&["/d", "/c", &script]);
+        let mut started = start(&cmd, &args, &[], Some(&log), &job).unwrap();
+        assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.len() as u64 <= LOG_LIMIT, "{}", said.len());
+        assert!(said.trim_end().ends_with("Error: the end"));
     }
 
     #[test]

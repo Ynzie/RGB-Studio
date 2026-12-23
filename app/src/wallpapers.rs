@@ -627,7 +627,8 @@ mod this_pc {
 
     struct Running {
         started: Started,
-        log: PathBuf,
+        /// None if nothing is written there.
+        log: Option<PathBuf>,
         /// When to look whether there is a video. None once that is done.
         look: Option<Instant>,
         why: Option<String>,
@@ -649,9 +650,6 @@ mod this_pc {
         let browser = browser.join(format!("wallpaper-{name}"));
         let env = [("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into())];
         let log = shared.store.dir.join(format!("wallpaper-{name}.log"));
-        // Written anew, so that no older reason is taken for this one's. If that
-        // fails, the start tells why there is no log.
-        let _ = File::create(&log);
         let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
         if let Some(e) = &started.log_error {
             shared
@@ -659,11 +657,24 @@ mod this_pc {
                 .log(&format!("wallpaper player without a log: {e}"));
         }
         Ok(Running {
+            log: started.log_error.is_none().then_some(log),
             started,
-            log,
             look: Some(Instant::now() + VIDEO_WITHIN),
             why: None,
         })
+    }
+
+    impl Running {
+        /// What `read` finds in the log. It is read as the player writes it: with
+        /// the rights of the desktop's user.
+        async fn read_log<T: Send + 'static>(
+            &self,
+            read: impl FnOnce(&Path) -> T + Send + 'static,
+        ) -> Option<T> {
+            let (user, log) = (self.started.user.clone(), self.log.clone()?);
+            let read = blocking(move || user.with_rights(|| read(&log)).ok());
+            read.await.ok().flatten()
+        }
     }
 
     #[async_trait]
@@ -674,9 +685,10 @@ mod this_pc {
                     biased;
                     _ = self.started.wait() => {}
                     () = sleep_until(look) => {
-                        let (log, id) = (self.log.clone(), self.started.id());
-                        let missing = move || has_no_video(&log) && !has_window(id, "mpv");
-                        if blocking(missing).await.unwrap_or(false) {
+                        let id = self.started.id();
+                        let missing = self.read_log(has_no_video).await == Some(true)
+                            && blocking(move || !has_window(id, "mpv")).await == Ok(true);
+                        if missing {
                             self.why = Some(NO_VIDEO.into());
                             self.started.kill();
                         }
@@ -690,8 +702,7 @@ mod this_pc {
             } else if self.started.lowered {
                 self.why = Some(LOWERED.into());
             } else if self.why.is_none() {
-                let log = self.log.clone();
-                self.why = blocking(move || reason(&log)).await.ok().flatten();
+                self.why = self.read_log(reason).await.flatten();
             }
             code
         }
