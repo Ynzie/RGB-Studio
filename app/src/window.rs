@@ -86,8 +86,24 @@ pub fn hide(app: &AppHandle) {
         return;
     };
     let _ = window.hide();
+    tell_page(&window);
     let turn = inner.unloading.hidden();
     tauri::async_runtime::spawn(async move { Unloading::wait(|| inner.unload(turn)).await });
+}
+
+/// Tells the page whether it can be seen (`document.hidden`): WebView2 doesn't
+/// notice by itself that its window is hidden, and keeps drawing the page and
+/// its pictures. Looks at the window only once it is its turn on the UI thread,
+/// so that a page in view is never left hidden when both happen at once.
+fn tell_page(window: &WebviewWindow) {
+    let there = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let page: &tauri::Webview = there.as_ref();
+        let _ = match there.is_visible() {
+            Ok(false) => page.hide(),
+            _ => page.show(),
+        };
+    });
 }
 
 /// The page has changes that aren't saved yet, or hasn't any more.
@@ -106,6 +122,7 @@ impl Inner {
             if let Some(window) = inner.app.get_webview_window(LABEL) {
                 let _ = window.unminimize();
                 window.show()?;
+                tell_page(&window);
                 window.set_focus()
             } else {
                 inner.create().map(drop)
