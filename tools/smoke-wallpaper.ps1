@@ -6,7 +6,7 @@
 #     -New <new setup> -Smoke <rgb-studio.exe made with --features smoke-test> -Out <folder for pictures and logs>
 #
 # The app's exe is replaced by the one of the test build (app\src\smoke.rs), which
-# plays the picture in RGB_STUDIO_WALLPAPER.
+# plays the pictures in RGB_STUDIO_WALLPAPER.
 param(
   [Parameter(Mandatory)][string]$New,
   [Parameter(Mandatory)][string]$Smoke,
@@ -85,6 +85,7 @@ public static class Desktop {
     }, IntPtr.Zero);
     return names.ToArray();
   }
+  public static void Hide(IntPtr window) { ShowWindowAsync(window, 0); }
 }
 '@
 
@@ -95,6 +96,8 @@ $exe = Join-Path $ownFolder 'RGB Studio.exe'
 $player = Join-Path $ownFolder 'resources\bin\frame-rust\frame-tools.exe'
 $wallpaper = Join-Path $env:PUBLIC 'Pictures\my wallpaper.png'
 $pink = [Drawing.Color]::FromArgb(230, 20, 120)
+$secondWallpaper = Join-Path $env:PUBLIC 'Pictures\second wallpaper.png'
+$green = [Drawing.Color]::FromArgb(20, 170, 90)
 
 function Get-Player { Get-Process 'frame-tools' -ErrorAction SilentlyContinue }
 # Its window, once that is in one of the desktop's.
@@ -108,8 +111,13 @@ function Wait-Gone($family) {
   [void](Wait-For 20 { -not (& $running) })
   & $running | ForEach-Object { $_.Name }
 }
-# How much of the screen is in the wallpaper's color, in percent.
-function Get-Pink {
+# The parts of a player's WebView2 that show the page: the browser and those that
+# draw. Others come and go.
+function Get-Browser([int]$id) {
+  @(Get-WebViews $id | Where-Object { $_.CommandLine -notmatch '--type=' -or $_.CommandLine -match '--type=(renderer|gpu-process)' })
+}
+# How much of the screen is in a wallpaper's color, in percent.
+function Get-Share($wanted) {
   $file = Join-Path $Out 'wallpaper.png'
   Save-Screenshot $file
   $picture = New-Object Drawing.Bitmap $file
@@ -117,7 +125,7 @@ function Get-Pink {
   for ($y = 0; $y -lt $picture.Height; $y += 8) {
     for ($x = 0; $x -lt $picture.Width; $x += 8) {
       $color = $picture.GetPixel($x, $y); $all++
-      if ([math]::Abs($color.R - $pink.R) + [math]::Abs($color.G - $pink.G) + [math]::Abs($color.B - $pink.B) -lt 12) { $count++ }
+      if ([math]::Abs($color.R - $wanted.R) + [math]::Abs($color.G - $wanted.G) + [math]::Abs($color.B - $wanted.B) -lt 12) { $count++ }
     }
   }
   $picture.Dispose()
@@ -169,7 +177,7 @@ $parts = [ordered]@{
     $env:RGB_STUDIO_WALLPAPER = $null
     $script:app = Wait-For 30 { Get-MainApp $exe }
     Check 'the app runs as admin' ([Desktop]::Integrity($app.ProcessId) -eq 12288 -and [Native]::IsElevated($app.ProcessId)) "integrity level $([Desktop]::Integrity($app.ProcessId))"
-    Check 'the app waits for the desktop' (Wait-For 60 { (Read-Log 'app.log') -match ' wallpaper: waiting for the desktop$' }) ((Read-Log 'app.log') -match 'wallpaper:')
+    Check 'the app waits for the desktop' (Wait-For 60 { (Read-Log 'app.log') -match ' wallpaper 1: waiting for the desktop$' }) ((Read-Log 'app.log') -match 'wallpaper \d:')
     Check 'no player runs' (-not (Get-Player))
   }
   'a wallpaper' = {
@@ -187,17 +195,17 @@ $parts = [ordered]@{
     if ($window) { Check 'it fills the screen' ("$([Native]::RectOf($window))" -eq "$($screen.X),$($screen.Y) $($screen.Width)x$($screen.Height)") "$([Native]::RectOf($window)), the screen has $($screen.Width)x$($screen.Height)" }
     # The runner's console, for one.
     Note "hidden, as they are in front of it: $([Desktop]::Clear() -join '; ')"
-    $seen = Wait-For 60 { $part = Get-Pink; if ($part -gt 60) { $part } }
-    if (-not $seen) { $seen = Get-Pink }
+    $seen = Wait-For 60 { $part = Get-Share $pink; if ($part -gt 60) { $part } }
+    if (-not $seen) { $seen = Get-Share $pink }
     Check 'it can be seen' ($seen -gt 60) "$seen% of the screen"
-    Check 'what the player says is kept' ((Read-Log 'wallpaper.log') -match 'wallpaper running') ((Read-Log 'wallpaper.log') -join ' / ')
+    Check 'what the player says is kept' ((Read-Log 'wallpaper-1.log') -match 'wallpaper running') ((Read-Log 'wallpaper-1.log') -join ' / ')
     $family = @(Get-Family $found.Id)
     Show-Memory 'player with a picture' $found.Id
     $high = @($family | Where-Object { [Desktop]::Integrity($_.ProcessId) -gt 8192 })
     Check 'nothing that it started is admin' ($high.Count -eq 0) "$($family.Count) processes: $(($family.Name | Sort-Object -Unique) -join ', ')"
 
     Check 'it is still the same one' (@(Get-Player).Count -eq 1 -and (Get-Player).Id -eq $found.Id) "process $((Get-Player).Id)"
-    $said = @((Read-Log 'app.log') -match ' wallpaper: started')[-1]
+    $said = @((Read-Log 'app.log') -match ' wallpaper 1: started')[-1]
     Check 'it has the rights that Explorer has here' ($said -match ', lowered: false$') $said
   }
   'the player is killed' = {
@@ -222,13 +230,56 @@ $parts = [ordered]@{
     $left = @(Wait-Gone $family)
     Check 'and so is all that it had started' ($family.Count -gt 1 -and $left.Count -eq 0) "of $($family.Count) processes: $(if ($left) { $left -join ', ' } else { 'none left' })"
   }
-  'the log' = { Test-AppLog 0 'wallpaper: (waiting for the desktop|started, lowered: false|ended with Some\(-?1\))$|no tray icon' }
+  'two wallpapers' = {
+    # Both on the only screen: the one that was put there last covers the other.
+    $env:RGB_STUDIO_WALLPAPER = "$wallpaper;$secondWallpaper"
+    [void](Start-App $exe '--minimized')
+    $env:RGB_STUDIO_WALLPAPER = $null
+    $script:app = Wait-For 30 { Get-MainApp $exe }
+    [void](Wait-For 60 { $all = @(Get-Player); $all.Count -eq 2 -and -not ($all | Where-Object { -not (Get-WallpaperWindow $_.Id) }) })
+    # Their WebView2 has started its own programs by then.
+    Start-Sleep 10
+    $first, $second = Get-Player | Sort-Object StartTime
+    Check 'two players run' ($first -and $second) "process $($first.Id), then $($second.Id)"
+    if (-not $second) { return }
+    foreach ($one in $first, $second) {
+      $folders = @(Get-WebViews $one.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?([^"]+?)"?( --|$)') { $Matches[1] } } | Sort-Object -Unique)
+      $n = if ($one.Id -eq $first.Id) { 1 } else { 2 }
+      Check "player $n has a WebView2 of its own" (@(Get-Browser $one.Id).Count -ge 3) "$(@(Get-WebViews $one.Id).Count) processes"
+      Check 'in its own folder' ($folders.Count -eq 1 -and $folders[0] -like "$data\wallpaper-$n-webview\*") ($folders -join ', ')
+    }
+    $usual = Join-Path $env:LOCALAPPDATA 'frame-rust\webview-media\EBWebView'
+    Check 'and not in the one that all players share' (-not (Test-Path $usual)) $usual
+
+    $window = Get-WallpaperWindow $second.Id
+    $browser = @(Get-Browser $second.Id)
+    Stop-Process -Id $first.Id -Force
+    $next = Wait-For 30 { Get-Player | Where-Object { $_.Id -notin $first.Id, $second.Id } }
+    $over = Wait-For 30 { Get-WallpaperWindow $next.Id }
+    Start-Sleep 5
+    $left = @($browser | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+    Check 'the first is killed: the second still runs' (Get-Process -Id $second.Id -ErrorAction SilentlyContinue) "process $($second.Id), the first is $($next.Id) now"
+    Check 'with the WebView2 it had' ($browser.Count -gt 0 -and $left.Count -eq $browser.Count) "$($left.Count) of $($browser.Count) processes"
+    Check 'and with its window' ($window -and (Get-WallpaperWindow $second.Id) -eq $window) $(if ($window) { [Desktop]::Path($window) -join ' < ' })
+    # The first one has been put in front of it again.
+    if ($over) { [Desktop]::Hide($over) }
+    [void][Desktop]::Clear()
+    $seen = Wait-For 20 { $part = Get-Share $green; if ($part -gt 60) { $part } }
+    if (-not $seen) { $seen = Get-Share $green }
+    Copy-Item (Join-Path $Out 'wallpaper.png') (Join-Path $Out 'second-wallpaper.png')
+    Check 'it can still be seen' ($seen -gt 60) "$seen% of the screen"
+    Stop-Process -Id $app.ProcessId -Force
+    Check 'both end with the app' (Wait-For 20 { -not (Get-Player) })
+  }
+  'the log' = { Test-AppLog 0 'wallpaper \d: (waiting for the desktop|started, lowered: false|ended with Some\(-?1\))$|no tray icon' }
 }
 
-$drawing = New-Object Drawing.Bitmap 640, 400
-[Drawing.Graphics]::FromImage($drawing).Clear($pink)
-$drawing.Save($wallpaper)
-$drawing.Dispose()
+foreach ($picture in @($wallpaper, $pink), @($secondWallpaper, $green)) {
+  $drawing = New-Object Drawing.Bitmap 640, 400
+  [Drawing.Graphics]::FromImage($drawing).Clear($picture[1])
+  $drawing.Save($picture[0])
+  $drawing.Dispose()
+}
 
 foreach ($name in $parts.Keys) {
   Start-Case $name
@@ -238,7 +289,7 @@ foreach ($name in $parts.Keys) {
     try { Save-Screenshot (Join-Path $Out "failed-$($name -replace ' ', '-').png") } catch { }
   }
 }
-foreach ($name in 'app.log', 'wallpaper.log') {
+foreach ($name in 'app.log', 'wallpaper-1.log', 'wallpaper-2.log') {
   Write-Host "  ${name}:"
   Show-Log $name
 }

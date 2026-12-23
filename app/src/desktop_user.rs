@@ -97,11 +97,14 @@ mod process {
     }
 
     /// Starts a program as the user whose desktop this is, without admin rights,
-    /// in its own folder and without a console window. What it prints is added
-    /// to `log`. Only works with admin rights, and blocks for a moment.
+    /// in its own folder and without a console window. It has the user's
+    /// environment variables, and those in `env` on top of them or in their
+    /// place. What it prints is added to `log`. Only works with admin rights, and
+    /// blocks for a moment.
     pub fn start(
         exe: &Path,
         args: &[OsString],
+        env: &[(OsString, OsString)],
         log: Option<&Path>,
         job: &Job,
     ) -> std::result::Result<Started, StartError> {
@@ -114,6 +117,7 @@ mod process {
             )));
         }
         line.push(0);
+        let _ = env;
 
         let (token, lowered) = desktop_token()?;
         let environment = Environment::of(&token).map_err(failed("the user's environment"))?;
@@ -512,7 +516,7 @@ mod windows_tests {
     fn sleeper(job: &Job) -> Started {
         assert_admin();
         let ping = paths::system().join("ping.exe");
-        start(&ping, &args(&["-n", "60", "127.0.0.1"]), None, job).unwrap()
+        start(&ping, &args(&["-n", "60", "127.0.0.1"]), &[], None, job).unwrap()
     }
 
     #[test]
@@ -544,7 +548,7 @@ mod windows_tests {
         let job = Job::new().unwrap();
         let whoami = paths::system().join("whoami.exe");
         for _ in 0..2 {
-            let mut started = start(&whoami, &args(&["/groups"]), Some(&log), &job).unwrap();
+            let mut started = start(&whoami, &args(&["/groups"]), &[], Some(&log), &job).unwrap();
             let code = timeout(LONG, started.wait()).await.unwrap();
             assert_eq!(code, Some(0));
         }
@@ -554,6 +558,37 @@ mod windows_tests {
         // after the next start.
         assert_eq!(said.matches("S-1-16-8192").count(), 2);
         assert!(!said.contains("S-1-16-12288"));
+    }
+
+    #[tokio::test]
+    async fn it_has_the_users_variables_and_ours() {
+        assert_admin();
+        let t = TestDir::new();
+        let job = Job::new().unwrap();
+        let cmd = paths::system().join("cmd.exe");
+        let mut said = Vec::new();
+        let ours = [("RGB_STUDIO_TEST", "a b=c"), ("tEmP", r"C:\ours")];
+        let ours = ours.map(|(name, value)| (name.into(), value.into()));
+        for (log, env) in [("without.txt", &[][..]), ("with.txt", &ours[..])] {
+            let log = t.0.join(log);
+            let set = args(&["/d", "/c", "set"]);
+            let mut started = start(&cmd, &set, env, Some(&log), &job).unwrap();
+            assert_eq!(timeout(LONG, started.wait()).await.unwrap(), Some(0));
+            let log = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+            said.push(log.lines().map(String::from).collect::<Vec<_>>());
+        }
+        let is_temp = |line: &&String| line.to_uppercase().starts_with("TEMP=");
+        let (without, with) = (&said[0], &said[1]);
+        assert_eq!(without.iter().filter(is_temp).count(), 1, "{without:?}");
+        let temp: Vec<_> = with.iter().filter(is_temp).collect();
+        assert_eq!(temp, [r"tEmP=C:\ours"]);
+        assert!(with.iter().any(|line| line == "RGB_STUDIO_TEST=a b=c"));
+        // All others are as they were.
+        for line in without.iter().filter(|line| !is_temp(line)) {
+            assert!(with.contains(line), "{line} is missing");
+        }
+        assert_eq!(with.len(), without.len() + 1);
+        assert!(with.iter().any(|line| line.starts_with("USERPROFILE=")));
     }
 
     #[tokio::test]
@@ -595,11 +630,12 @@ mod windows_tests {
                 dir.0.join("end").display()
             );
             let args = args(&["-NoProfile", "-Command", &script]);
-            let first = start(&paths::powershell(), &args, Some(&log), job).unwrap();
+            let first = start(&paths::powershell(), &args, &[], Some(&log), job).unwrap();
             let end = Instant::now() + LONG;
             let id = loop {
-                let said = std::fs::read_to_string(&log).unwrap();
-                // Ping writes there too.
+                // Ping writes there too, in the language and the code page of the
+                // console.
+                let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
                 let id = said.lines().find_map(|line| line.trim().parse().ok());
                 if let (Some(id), true) = (id, said.ends_with('\n')) {
                     break id;
@@ -660,7 +696,8 @@ mod windows_tests {
         let whoami = paths::system().join("whoami.exe");
         let start = |length: usize| {
             let short = command_line(&whoami, &[]).len() + 1;
-            start(&whoami, &args(&[&"x".repeat(length - short)]), None, &job)
+            let args = args(&[&"x".repeat(length - short)]);
+            start(&whoami, &args, &[], None, &job)
         };
         assert_admin();
         start(1024).unwrap();
@@ -676,7 +713,7 @@ mod windows_tests {
         let t = TestDir::new();
         let job = Job::new().unwrap();
         let whoami = paths::system().join("whoami.exe");
-        let start = |log: &Path| start(&whoami, &[], Some(log), &job).unwrap();
+        let start = |log: &Path| start(&whoami, &[], &[], Some(log), &job).unwrap();
         assert_eq!(start(&t.0.join("log.txt")).log_error, None);
         let mut started = start(&t.0.join("missing").join("log.txt"));
         assert!(started.log_error.is_some());

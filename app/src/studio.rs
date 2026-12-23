@@ -209,7 +209,7 @@ pub async fn start(
     events::forward(app.clone(), &shared);
     engine.start();
     #[cfg(feature = "smoke-test")]
-    crate::smoke::play_wallpaper(&shared, &paths, &job);
+    crate::smoke::play_wallpapers(&shared, &paths, &job);
 
     let log = {
         let shared = shared.clone();

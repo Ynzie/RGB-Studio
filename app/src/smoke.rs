@@ -38,26 +38,40 @@ pub fn installer(downloaded: Installer) -> Installer {
     }
 }
 
-/// Plays the wallpaper in RGB_STUDIO_WALLPAPER, if there is one. A player that
-/// ends is started again, as it does when Explorer crashes.
-pub fn play_wallpaper(shared: &Arc<Shared>, paths: &Paths, job: &Job) {
-    let Some(wallpaper) = env::var_os("RGB_STUDIO_WALLPAPER") else {
-        return;
-    };
+/// Plays the wallpapers in RGB_STUDIO_WALLPAPER, if there are any: each in a
+/// player of its own, with ";" between them.
+pub fn play_wallpapers(shared: &Arc<Shared>, paths: &Paths, job: &Job) {
+    let wallpapers = env::var_os("RGB_STUDIO_WALLPAPER").unwrap_or_default();
+    let wallpapers = env::split_paths(&wallpapers).filter(|path| path.is_absolute());
+    for (i, wallpaper) in wallpapers.enumerate() {
+        play_wallpaper(i as u64 + 1, wallpaper, shared, paths, job);
+    }
+}
+
+/// A player that ends is started again, as it does when Explorer crashes.
+fn play_wallpaper(n: u64, wallpaper: PathBuf, shared: &Arc<Shared>, paths: &Paths, job: &Job) {
     let (shared, paths, job) = (shared.clone(), paths.clone(), job.clone());
     let data = shared.store.dir.clone();
-    let log = move |line: &str| shared.store.log(&format!("wallpaper: {line}"));
+    let log = move |line: &str| shared.store.log(&format!("wallpaper {n}: {line}"));
     let start = move || {
         let player = paths.bundled("bin/frame-rust/frame-tools.exe");
         let player = player.ok_or(StartError::Failed("the player is missing".into()))?;
-        let settings = data.join("wallpaper-player.json").into_os_string();
-        let mut args: Vec<OsString> = vec!["run-wallpaper".into(), wallpaper.clone()];
+        let settings = data.join(format!("wallpaper-{n}.json")).into_os_string();
+        let mut args: Vec<OsString> = vec!["run-wallpaper".into(), wallpaper.clone().into()];
         args.extend(["--no-tray".into(), "--config".into(), settings]);
         let rest = ["--monitor", r"\\.\DISPLAY1", "--fps", "30", "--mute"];
         args.extend(rest.map(OsString::from));
-        desktop_user::start(&player, &args, Some(&data.join("wallpaper.log")), &job)
+        // Players with the same folder would share one browser, which ends with
+        // the player that has started it. The player makes the folder, so that it
+        // belongs to the user.
+        let browser = data.join(format!("wallpaper-{n}-webview"));
+        let env = [("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into())];
+        let log = data.join(format!("wallpaper-{n}.log"));
+        desktop_user::start(&player, &args, &env, Some(&log), &job)
     };
     spawn(async move {
+        // One after the other, so that it is clear which one was first.
+        sleep(Duration::from_secs(5 * (n - 1))).await;
         let mut waiting = false;
         loop {
             let start = start.clone();
