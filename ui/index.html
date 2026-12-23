@@ -2015,6 +2015,7 @@ async function periphScan() {
     periphScanned = false;
     return;
   }
+  periphScanned = true; // also when it was the button: another scan would drop unsaved edits
   const prevKb = periphMice.find((x) => x.kind === 'keyboard');
   const [r, kr] = await Promise.all([window.rgb.periph.scan(), window.rgb.periph.kbScan ? window.rgb.periph.kbScan() : Promise.resolve(null)]);
   $('#btnPeriphScan').disabled = false;

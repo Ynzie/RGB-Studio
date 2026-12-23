@@ -674,6 +674,23 @@ test('Reconnect while the first attach() still waits does not ask twice', async 
   assert.equal(await count(page, 'app_attach'), 1);
 });
 
+test('edits made after a failed attach() survive leaving the page', async (t) => {
+  const page = await open(t, { early: () => { app.rejects.app_attach = 'refused by Tauri'; }, expected: ['refused by Tauri'] });
+  await label(page, 'Failed');
+  await go(page, 'periph');
+  await until(page, () => $('#periphMsg').textContent.startsWith('Could not read'));
+  await page.evaluate(() => { delete app.rejects.app_attach; });
+  await page.click('#btnConnect');
+  await label(page, CONNECTED);
+  await page.click('#btnPeriphScan');
+  await page.click('.rate-btn[data-hz="500"]');
+  await go(page, 'devices');
+  await go(page, 'periph');
+  await page.waitForTimeout(100);
+  assert.equal(await count(page, 'periph_scan'), 1);
+  assert.equal(await page.getAttribute('.rate-btn.on', 'data-hz'), '500');
+});
+
 test('saved lists are never replaced by a page that could not read them', async (t) => {
   const page = await open(t, {
     early: () => { app.rejects.app_attach = 'refused by Tauri'; },
