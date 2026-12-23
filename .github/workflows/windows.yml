@@ -21,6 +21,23 @@ defaults:
     shell: cmd
 
 jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache what Cargo has downloaded and built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            target
+          key: cargo-tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+
   build:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -41,7 +58,7 @@ jobs:
           path: |
             ~\.cargo\registry
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       # The same three steps as in "Build Installer.bat".
       - name: Look for the tools, get the Tauri one if it is missing
@@ -60,9 +77,6 @@ jobs:
           [IO.File]::WriteAllText("$PWD\$setup.sha256", "$hash  RGB-Studio-Setup.exe`n", (New-Object Text.ASCIIEncoding))
           Get-Item $setup, 'dist\win-unpacked\RGB Studio.exe' | ForEach-Object { '{0}  {1:N0} bytes' -f $_.Name, $_.Length }
           "sha256 $hash"
-
-      - name: Tests
-        run: cargo test --workspace --locked
 
       # The same app with a debugging port, for smoke-window.ps1. Made last, so
       # that it can't get into the installer.

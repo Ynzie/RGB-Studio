@@ -17,7 +17,7 @@ $global:results = New-Object Collections.ArrayList
 $global:case = ''
 
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -TypeDefinition @'
+Add-Type -IgnoreWarnings -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
