@@ -144,7 +144,7 @@ impl Players {
     pub async fn begin(&self);           // once, when the app starts
     pub async fn apply(&self);           // after any change; safe to repeat
     pub async fn retry(&self, monitor: &str); // apply, and a failed one starts afresh
-    pub async fn monitors_changed(&self); // apply, and those that failed over a minute ago start afresh
+    pub async fn monitors_changed(&self); // apply, and those that failed get one more try, after 1 min, 10 min, then 1 h
     pub fn status(&self) -> Value;       // {monitors: {id: {path, state, error}}}
     pub async fn stop(&self);
 }

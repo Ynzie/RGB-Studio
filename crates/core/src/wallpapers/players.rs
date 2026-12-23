@@ -37,6 +37,13 @@ const LONG_RUN: Duration = Duration::from_secs(600);
 const QUICK_END: Duration = Duration::from_secs(30);
 /// So many of those in a row, and it is given up.
 const TRIES: u32 = 3;
+/// From a failure to the next try that a change of the monitors may bring: the
+/// first time, the second, and from then on.
+const AGAIN: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
 /// Between two looks whether the desktop is there.
 const DESKTOP: Duration = Duration::from_secs(2);
 /// From the end of a player to the next one on the same monitor: its browser
@@ -195,9 +202,9 @@ impl Players {
     }
 
     /// Like `apply`, when Windows tells of a change of the monitors, or after
-    /// waking up. What has failed gets another try: the cause may be gone. Only
-    /// if that was a while ago: a player that crashes the graphics driver causes
-    /// such a change itself, and would be started for ever.
+    /// waking up. What has failed gets one more try: the cause may be gone. Not at
+    /// once, and later each time: a player that crashes the graphics driver causes
+    /// such a change itself, also for those on other monitors.
     pub async fn monitors_changed(&self) {
         lock(&self.0.wishes).changes += 1;
         self.apply().await;
@@ -302,6 +309,7 @@ impl Players {
             wish: receiver,
             retries: 0,
             changes: 0,
+            changed: false,
             attempt: Attempt::nothing(),
             next: Instant::now(),
         };
@@ -380,6 +388,8 @@ struct Keeper {
     /// Those of the last wish that was looked at.
     retries: u64,
     changes: u64,
+    /// They have changed since it failed.
+    changed: bool,
     attempt: Attempt,
     /// Nothing is started before this, whatever it is and whatever device the
     /// monitor has by then: the last player's helpers may still be there.
@@ -405,13 +415,15 @@ impl Drop for Taken<'_> {
 /// What was tried last, and how that went.
 struct Attempt {
     path: PathBuf,
-    /// With the sound, also where another monitor has it: which one that is
-    /// makes no new attempt. Empty if the wallpaper can't be played.
+    /// Without the device, and with the sound also where another monitor has it:
+    /// neither makes a new attempt. Empty if the wallpaper can't be played.
     args: Vec<OsString>,
     /// Quick ends in a row.
     quick: u32,
     /// How many pauses there were since the last long run.
     pauses: usize,
+    /// How many tries a change of the monitors has brought since then.
+    again: usize,
     /// Not started before this.
     next: Instant,
     /// Set once it is given up.
@@ -464,15 +476,25 @@ impl Keeper {
         }
         if self.changes != wish.changes {
             self.changes = wish.changes;
-            if self.attempt.is_old_failure() {
-                self.attempt = Attempt::nothing();
-            }
+            self.changed = true;
         }
         let Some(device) = &wish.device else {
             self.show(&wish, State::Waiting);
             let _ = self.wish.changed().await;
             return;
         };
+        if self.attempt.failure.is_none() {
+            self.changed = false; // it is tried anyway
+        } else if self.changed && self.attempt.is_due() {
+            self.changed = false;
+            self.attempt.once_more();
+            self.show(&wish, State::Waiting);
+            if wish.silent && !wish.choice.muted {
+                // It may have it back. If that comes late, it starts twice.
+                self.share_the_sound();
+                return self.wait_until(Instant::now() + GAP).await;
+            }
+        }
         // The look may take a while. What has failed stays so until then.
         if self.attempt.path != wish.path || self.attempt.failure.is_none() {
             self.show(&wish, State::Waiting);
@@ -489,11 +511,14 @@ impl Keeper {
             _ = self.wish.changed() => return,
             seen = look => seen,
         };
-        let args = arguments(&item, engine.as_deref(), device, &wish.choice, false);
+        let args = arguments(&item, engine.as_deref(), "", &wish.choice, false);
         let playable = args.is_some();
         let args = args.unwrap_or_default();
         if self.attempt.path != wish.path || self.attempt.args != args {
+            let again = self.attempt.again;
+            let same = self.attempt.path == wish.path;
             self.attempt = Attempt::new(wish.path.clone(), args);
+            self.attempt.again = if same { again } else { 0 };
         }
         if !playable {
             self.attempt.failure = Some(item.trouble.clone().unwrap_or(UNSUPPORTED.into()));
@@ -504,10 +529,11 @@ impl Keeper {
             if self.show(&wish, State::Failed(why)) {
                 self.players.log(&line);
                 if !wish.silent && !wish.choice.muted {
-                    // Another monitor may have the sound now.
-                    let players = self.players.clone();
-                    tokio::spawn(async move { players.apply().await });
+                    self.share_the_sound(); // another one may have it now
                 }
+            }
+            if self.changed && playable {
+                return self.wait_until(self.attempt.next).await;
             }
             let _ = self.wish.changed().await;
             return;
@@ -526,6 +552,12 @@ impl Keeper {
                 _ = self.wish.changed() => {}
             },
         }
+    }
+
+    /// Has it decided anew which monitor is heard.
+    fn share_the_sound(&self) {
+        let players = self.players.clone();
+        tokio::spawn(async move { players.apply().await });
     }
 
     /// Until then, or until there is another wish.
@@ -637,15 +669,23 @@ impl Attempt {
             args,
             quick: 0,
             pauses: 0,
+            again: 0,
             next: Instant::now(),
             failure: None,
         }
     }
 
-    /// Whether it was given up, and that is longer ago than the pause that would
-    /// have followed.
-    fn is_old_failure(&self) -> bool {
-        self.failure.is_some() && !self.args.is_empty() && self.next <= Instant::now()
+    /// Whether what was given up may be tried again. What can't be played is
+    /// looked at each time anyway.
+    fn is_due(&self) -> bool {
+        !self.args.is_empty() && self.next <= Instant::now()
+    }
+
+    /// One try for what was given up. If that is a quick end too, it is again.
+    fn once_more(&mut self) {
+        self.failure = None;
+        self.quick = TRIES - 1;
+        self.again += 1;
     }
 
     /// A player has run for so long, whatever ended it.
@@ -655,6 +695,7 @@ impl Attempt {
         }
         if time >= LONG_RUN {
             self.pauses = 0;
+            self.again = 0;
         }
     }
 
@@ -666,6 +707,7 @@ impl Attempt {
             self.quick += 1;
             if self.quick >= TRIES {
                 self.failure = Some(why());
+                self.next = Instant::now() + AGAIN[self.again.min(AGAIN.len() - 1)];
             }
         }
     }
@@ -1620,13 +1662,6 @@ mod tests {
             assert_eq!(rig.state("a"), "failed");
         };
         fail().await;
-        // The player itself may have caused that, as by a crash of the graphics
-        // driver.
-        for _ in 0..5 {
-            rig.players.monitors_changed().await;
-            sleep(secs(10)).await;
-        }
-        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
         sleep(HOUR).await;
         assert_eq!(rig.starts("a"), 3);
         rig.players.monitors_changed().await;
@@ -1634,7 +1669,9 @@ mod tests {
         assert_eq!(rig.state("a"), "playing");
 
         // The same when it was unplugged and is back.
-        fail().await;
+        rig.last("a").end(Some(7));
+        sleep(secs(1)).await;
+        assert_eq!(rig.state("a"), "failed");
         let last = lock(&rig.host.monitors).remove(0);
         rig.players.monitors_changed().await;
         sleep(HOUR).await;
@@ -1648,24 +1685,141 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn changed_monitors_say_nothing_new_of_a_deleted_one() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.file("rain.mp4");
+        rig.pick("a", Some(&rain));
+        fs::remove_file(&rain).unwrap();
+        rig.begin().await;
+        assert_eq!(rig.state("a"), "failed");
+        let told = rig.events.len();
+        for _ in 0..3 {
+            sleep(HOUR).await;
+            rig.players.monitors_changed().await;
+        }
+        assert_eq!(rig.events.len(), told);
+        // It is back, and has all its tries.
+        rig.file("rain.mp4");
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        assert_eq!(rig.comes_back("a", 7).await, Some(2));
+        assert_eq!(rig.comes_back("a", 7).await, Some(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_soon_after_a_failure_is_not_forgotten() {
+        let rig = Rig::new(&["a"]);
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        rig.begin().await;
+        let fail = async || {
+            rig.last("a").end(Some(7));
+            sleep(secs(1)).await;
+            assert_eq!(rig.state("a"), "failed");
+        };
+        assert_eq!(rig.comes_back("a", 7).await, Some(2));
+        assert_eq!(rig.comes_back("a", 7).await, Some(10));
+        fail().await;
+        // One try, and a longer wait for the next one each time.
+        for (wait, starts) in [(60, 4), (600, 5), (3600, 6), (3600, 7)] {
+            sleep(secs(wait / 2)).await;
+            rig.players.monitors_changed().await;
+            sleep(secs(wait / 2 - 5)).await;
+            assert_eq!(
+                (rig.state("a"), rig.starts("a")),
+                ("failed".into(), starts - 1)
+            );
+            sleep(secs(5)).await;
+            assert_eq!(
+                (rig.state("a"), rig.starts("a")),
+                ("playing".into(), starts)
+            );
+            fail().await;
+        }
+        // From the beginning after the user's own try, and after a long run.
+        for long_run in [false, true] {
+            if long_run {
+                rig.players.monitors_changed().await;
+                sleep(2 * HOUR).await;
+            } else {
+                rig.players.retry("a").await;
+                sleep(secs(1)).await;
+            }
+            while rig.state("a") != "failed" {
+                assert_eq!(rig.state("a"), "playing");
+                rig.last("a").end(Some(7));
+                sleep(secs(61)).await;
+            }
+            rig.players.monitors_changed().await;
+            sleep(secs(1)).await;
+            assert_eq!(rig.state("a"), "playing");
+            fail().await;
+        }
+    }
+
+    /// Each player ends after that time, and the monitors change with it, as by a
+    /// crash of the graphics driver.
+    async fn crashes(rig: &Rig, after: Duration, time: Duration) {
+        let begin = Instant::now();
+        while begin.elapsed() < time {
+            for id in ["a", "b"] {
+                let last = lock(&rig.host.lives)
+                    .iter()
+                    .rfind(|l| l.monitor == id)
+                    .cloned();
+                let last = last.filter(|l| l.runs() && l.started.elapsed() >= after);
+                if let Some(last) = last {
+                    last.end(Some(7));
+                    let players = rig.players.clone();
+                    tokio::spawn(async move {
+                        sleep(secs(2)).await;
+                        players.monitors_changed().await;
+                    });
+                }
+            }
+            sleep(ms(500)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_players_that_change_the_monitors_do_not_go_on_for_ever() {
+        let rig = Rig::new(&["a", "b"]);
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        rig.begin().await;
+        crashes(&rig, secs(20), secs(65)).await;
+        rig.pick("b", Some(&rig.file("snow.mp4")));
+        rig.players.apply().await;
+        crashes(&rig, secs(20), HOUR).await;
+        let starts = |rig: &Rig| (rig.starts("a"), rig.starts("b"));
+        // Three at first, then one after a minute and one after ten.
+        assert_eq!(starts(&rig), (5, 5));
+        crashes(&rig, secs(20), 5 * HOUR).await;
+        let (a, b) = starts(&rig);
+        assert!(a <= 10 && b <= 10, "{a} and {b}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sound_comes_back_with_the_one_that_had_it() {
+        let rig = Rig::new(&["a", "b"]);
+        let rain = rig.file("rain.mp4");
+        rig.pick("a", Some(&rain));
+        rig.pick("b", Some(&rain));
+        rig.set(|c| c.muted = false);
+        rig.begin().await;
+        while rig.comes_back("a", 7).await.is_some() {}
+        assert_eq!(heard(&rig), ["b"]);
+        rig.players.monitors_changed().await;
+        sleep(secs(2)).await;
+        assert_eq!((heard(&rig), rig.running()), (vec!["a".into()], 2));
+        assert_eq!(rig.starts("a"), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_player_that_changes_the_monitors_is_given_up_too() {
         let rig = Rig::new(&["a"]);
         rig.pick("a", Some(&rig.file("rain.mp4")));
         rig.begin().await;
-        let begin = Instant::now();
-        while begin.elapsed() < HOUR {
-            let last = rig.last("a");
-            if last.runs() {
-                last.end(Some(7));
-                let players = rig.players.clone();
-                tokio::spawn(async move {
-                    sleep(secs(2)).await;
-                    players.monitors_changed().await;
-                });
-            }
-            sleep(ms(500)).await;
-        }
-        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 3));
+        crashes(&rig, ms(0), HOUR).await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("failed", 5));
     }
 
     #[tokio::test(start_paused = true)]
