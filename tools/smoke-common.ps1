@@ -8,6 +8,7 @@ $ProgressPreference = 'SilentlyContinue'
 if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
 
 $root = Split-Path -Parent $PSScriptRoot
+$version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
 $data = Join-Path $env:APPDATA 'rgb-studio'
 $ownFolder = Join-Path $env:LOCALAPPDATA 'Programs\RGB Studio'
 $oldGuid = '30087bc8-604d-562e-a473-3c6edd703c4b'

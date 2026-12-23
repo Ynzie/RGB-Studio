@@ -131,7 +131,7 @@ function Test-Page($app) {
   $global:page = Open-Page 9222 $address
   Check 'the page is loaded' $page $page.Url
   if (-not $page) { throw 'no page' }
-  Check 'it has the state of the app' ((Read-Page "document.querySelector('#appVersion').textContent" '\d') -match '1\.3') (Read-Page "document.querySelector('#appVersion').textContent")
+  Check 'it has the state of the app' ((Read-Page "document.querySelector('#appVersion').textContent" '\d') -eq "`"v$version`"") (Read-Page "document.querySelector('#appVersion').textContent")
   $label = Read-Page "document.querySelector('#connLabel').textContent" 'Connected|Failed' 90
   Check 'it says that OpenRGB is connected' ($label -match 'Connected') $label
   Check 'it shows the effects' ((Read-Page "document.querySelectorAll('#effectTiles > *').length" '[1-9]') -match '^[1-9]') (Read-Page "document.querySelectorAll('#effectTiles > *').length")

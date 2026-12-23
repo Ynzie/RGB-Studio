@@ -21,7 +21,6 @@ $Old = (Resolve-Path $Old).Path
 $New = (Resolve-Path $New).Path
 $Files = (Resolve-Path $Files).Path
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
-$version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
 $newFiles = @(Get-ChildItem $Files -Recurse -File | ForEach-Object { $_.FullName.Substring($Files.Length + 1) })
 # With letters beyond ASCII and an apostrophe. (This file is read as ANSI.)
 $oddFolder = "C:\Pat's Apps & Gr$([char]0xF6)$([char]0xDF)e\RGB Studio"
@@ -70,11 +69,15 @@ function Test-UserData {
     ((Get-Content (Join-Path $data 'profiles.json') -Raw) -ceq $profiles -and (Get-Content (Join-Path $data 'peripheral-backups\demo-mouse.json') -Raw) -ceq $backup)
 }
 
+# What a page says while it may still be loading: then there is nobody to ask.
+function Read-Early($page, $script) { try { Invoke-Page $page $script } catch { "$_" } }
 # Starts v1.1.1 with a debugging port and returns its page.
 function Open-OldPage($exe) {
   [void](Start-App $exe '--remote-debugging-port=9333')
   $page = Open-Page 9333 'file:///*index.html*' 90
   if (-not $page) { throw "v1.1.1's page didn't open" }
+  # It has its address before it is loaded, and no storage until then.
+  if (-not (Wait-For 60 { (Read-Early $page "localStorage.length >= 0 && document.readyState === 'complete'") -eq 'true' })) { throw "v1.1.1's page didn't load: $(Read-Early $page '[location.href, document.readyState]')" }
   $page
 }
 # Installs v1.1.1 and lets it run once: it makes its scheduled task and stores the
