@@ -638,7 +638,7 @@ mod tests {
         format!(
             "<!DOCTYPE html><html><head><title>Steam \"Workshop\"</title></head>\
              <body><div data-x=\"1\">It's</div>\
-             <script type=\"application/json\" id=\"valve-ssr-data\">{data}</script>\
+             <script type=\"application/json\" id=\"valve-ssr-data\" nonce=\"1-a\">{data}</script>\
              <script>{{const e=document.getElementById(\"valve-ssr-data\");\
              const d=JSON.parse(e.textContent);}}</script></body></html>"
         )

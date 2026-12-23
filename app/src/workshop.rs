@@ -360,6 +360,7 @@ async fn fetch(web: &dyn Web, ask: &Ask) -> Result<Vec<u8>, Trouble> {
                 let to = url.join(&to).ok().filter(|to| same_host(to, first));
                 let away = || Trouble::unreadable("Steam's page is somewhere else now".into());
                 url = to.ok_or_else(away)?;
+                sleep(PAUSE).await;
             }
             429 => return Err(Trouble::new(TOO_MANY, None)),
             status => {
@@ -926,8 +927,14 @@ mod tests {
             Does::Says(page_with(&json!([item("11", "Rain")]))),
         ]);
         assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
-        let last = lock(&rig.steam.asked).last().unwrap().1.to_string();
-        assert_eq!(last, format!("{BROWSE}?new=1"));
+        {
+            let asked = lock(&rig.steam.asked);
+            let [.., before, last] = &asked[..] else {
+                panic!("it asked only once");
+            };
+            assert_eq!(last.1.as_str(), format!("{BROWSE}?new=1"));
+            assert!(last.0 - before.0 >= PAUSE);
+        }
 
         let before = rig.questions();
         rig.next((0..20).map(|_| Does::LeadsTo("/workshop/browse/")));
@@ -1131,6 +1138,9 @@ mod tests {
         match &page {
             Ok(page) => {
                 println!("  read: {} pages, {} items", page.pages, page.count);
+                let everyone = page.items.iter().filter(|item| item.everyone).count();
+                let here = page.items.len();
+                println!("  here: {here}, rated for everyone: {everyone}");
                 for item in page.items.iter().take(3) {
                     println!("  {item:?}");
                 }
@@ -1169,17 +1179,6 @@ mod tests {
             ("nothing", json!({"search": "qzxjvkwqzxjvkwqzxjvkw"})),
         ] {
             all.push(ask_steam(&web, name, query_of(&query)).await);
-        }
-        let first = all.first().and_then(|page| page.as_ref()?.as_ref().ok());
-        let pictures = first.iter().flat_map(|page| &page.items);
-        for picture in pictures.filter_map(|item| item.picture.as_ref()).take(4) {
-            for size in ["", "?imw=320&imh=320&ima=fit&impolicy=Letterbox"] {
-                sleep(PAUSE).await;
-                let url = Url::parse(&format!("{picture}{size}")).unwrap();
-                let answer = web.send(&url, None).await;
-                let answer = answer.map(|a| (a.status, a.content_length));
-                println!("a picture{size}: {answer:?}");
-            }
         }
         if all.iter().any(Option::is_none) {
             println!(
