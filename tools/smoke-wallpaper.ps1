@@ -866,8 +866,11 @@ $parts = [ordered]@{
   # The same end as before an update (studio::quit). A program that is killed
   # can't write to its log that it has ended the player.
   'Quit in the tray' = {
+    $begin = @(Read-Log 'app.log').Count
     Open-App
     [void](Wait-Shown 'before Quit' 'Smoke Page' $colors.web)
+    # Or it says in its log that it couldn't connect, as it is closing.
+    Check 'before Quit: OpenRGB is connected' (Wait-For 60 { @(Read-Log 'app.log' | Select-Object -Skip $begin) -match ' connected: ' })
     Close-Page $page
     $global:page = $null
     $family = @(Get-Family $app.ProcessId)
