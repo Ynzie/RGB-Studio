@@ -138,7 +138,6 @@ if (-not $openRGB) {
   if ($Installer -and -not $WithoutOpenRGB) { throw $missing }
   Write-Warning $missing
 }
-$player = Test-Path (Join-Path $root 'bin\frame-rust\frame-tools.exe')
 & (Join-Path $PSScriptRoot 'update-wallpaper-player.ps1') -Check
 if ($LASTEXITCODE -ne 0) {
   $missing = 'The wallpaper player in bin\frame-rust is missing, not complete or another version. tools\update-wallpaper-player.ps1 downloads it.'

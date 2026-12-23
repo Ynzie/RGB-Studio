@@ -333,7 +333,7 @@ $cases = [ordered]@{
     $other = Start-Process $other '-n 3000 127.0.0.1' -PassThru -WindowStyle Hidden
     Stop-Desktop
     [void](Start-Desktop)
-    $lines = 'wallpaper player started on \S+: Video$'
+    $lines = 'wallpaper player started on \S+: Video$|log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$'
 
     [void](Update-ToNew)
     $first = Wait-OwnPlayer

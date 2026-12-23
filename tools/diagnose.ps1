@@ -10,14 +10,21 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $report = Join-Path $out 'report.txt'
 # Folders of users are written without the user's name, with \ or / in them.
 $ownName = '(?i)([a-z]:[\\/]+users[\\/]+)(?!public[\\/])[^\\/"`]+'
-function W($s) { $s = "$s" -replace $ownName, '$1<user>'; Add-Content -Path $report -Value $s -Encoding ASCII }
+# The start of a network folder, \\server or \\?\UNC\server, and not of \\.\DISPLAY1.
+# Some logs and all JSON files have each \ twice.
+$network = '(?<![\\\w.?])(?:\\\\){1,2}(?:\?\\+UNC\\+)?(?![.?\\\s])'
+# Here such a path ends at two spaces: what follows is the report's.
+function W($s) {
+    $s = "$s" -replace $ownName, '$1<user>' -replace "(?i)$network(?:(?!  )[^``""<>|:*?])*", '<network folder>'
+    Add-Content -Path $report -Value $s -Encoding ASCII
+}
 # A line of a player's log without the names of what was played: a path becomes
 # the number of the Workshop item, or only says what kind of file it is.
 function Hide-Names($line) {
     $line = $line -replace 'title="(\\.|[^"\\])*"(, )?', '' -replace '(entry=`)[^`]*?(\.\w+)?`', '$1<file>$2`'
-    [regex]::Replace($line, '(?i)(\\\\\?\\)?(?<![a-z])[a-z]:[\\/][^`"<>|:*?]*', {
+    [regex]::Replace($line, "(?i)(?:(?:\\\\+\?\\+)?(?<![a-z])[a-z]:[\\/]|$network)[^``""<>|:*?]*", {
         param($path)
-        if ($path.Value -match '[\\/]431960[\\/](\d+)(?![^\\/])') { return "<Workshop $($Matches[1])>" }
+        if ($path.Value -match '[\\/]431960[\\/]+(\d+)(?![^\\/])') { return "<Workshop $($Matches[1])>" }
         '<file>' + [regex]::Match($path.Value, '\.\w+(?=\s*$)').Value
     })
 }
@@ -130,16 +137,18 @@ if ($shell) {
     if ($its) { $roaming = $its }
 }
 W ('settings of frame-rust''s own app: ' + $(if (Test-Path -LiteralPath (Join-Path $roaming 'frame-rust\settings.json')) { 'THERE' } else { 'none' }))
-# The last start on each monitor. A Workshop item is told by its number.
+# The last start on each monitor, and which log it has. A Workshop item is told by
+# its number.
 $ud = Join-Path $env:APPDATA 'rgb-studio'
 $last = [ordered]@{}
+$logOf = @{}
 foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app.log') -ErrorAction SilentlyContinue) {
-    if ($line -match '^(\S+) wallpaper player started on (\S+): (.+)$') { $last[$Matches[2]] = '{0}  at {1}' -f $Matches[3], $Matches[1] }
+    if ($line -match '^\S+ log of the wallpaper player on (\S+): (\S+)$') { $logOf[$Matches[1]] = $Matches[2] }
+    elseif ($line -match '^(\S+) wallpaper player started on (\S+): (.+)$') { $last[$Matches[2]] = '{0}  at {1}' -f $Matches[3], $Matches[1] }
 }
-foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}' -f $monitor, $last[$monitor]) }
+foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}{2}' -f $monitor, $last[$monitor], $(if ($logOf[$monitor]) { ', see ' + $logOf[$monitor] })) }
 # What a player has said of the card, of what it left out of a scene, and of trouble.
-# Each monitor has a log. Its time tells which start it belongs to: most is said
-# in the first seconds. A monitor that is gone has an old one.
+# Each monitor has a log. A monitor that is gone has an old one.
 $telling = '^(DPI|Host Mode|GPU|Scene Stats|Model Stats|Target FPS) *: | render warning: |device lost|\] (vo=|video stopped|could not)|^Error: |^Worker panic at '
 foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) {
     W ('{0}: last written at {1:yyyy-MM-ddTHH:mm:ss}Z' -f $log.BaseName, $log.LastWriteTimeUtc)
@@ -191,7 +200,14 @@ W ($ids -join '  ')
 # ---- copy logs / configs ----
 foreach ($f in @('app.log', 'app.log.old', 'install.log', 'settings.json', 'state.json', 'zones.json', 'zonefmt.json')) {
     $src = Join-Path $ud $f
-    if (Test-Path $src) { Copy-Item $src (Join-Path $out $f) }
+    if (-not (Test-Path $src)) { continue }
+    if ($f -notmatch '^(app|settings)\.') { Copy-Item $src (Join-Path $out $f); continue }
+    # Without the paths of the user's own files. Other lines of app.log than those
+    # of wallpapers only have the app's.
+    $text = @(Get-Content -LiteralPath $src -Encoding UTF8 | ForEach-Object {
+        $(if ($f -eq 'settings.json' -or $_ -match 'wallpaper') { Hide-Names $_ } else { $_ }) -replace $ownName, '$1<user>'
+    })
+    [IO.File]::WriteAllLines((Join-Path $out $f), [string[]]$text)
 }
 $cfg = Join-Path $ud 'openrgb-config'
 if (Test-Path $cfg) {

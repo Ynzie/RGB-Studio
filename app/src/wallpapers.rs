@@ -780,6 +780,11 @@ mod this_pc {
             shared
                 .store
                 .log(&format!("wallpaper player without a log: {e}"));
+        } else if let Some(at) = args.iter().position(|arg| arg == "--monitor") {
+            // Its name doesn't tell which monitor it is of.
+            let device = args[at + 1].to_string_lossy();
+            let line = format!("log of the wallpaper player on {device}: wallpaper-{name}");
+            shared.store.log(&line);
         }
         let hidden = args.iter().any(|arg| arg == READY_EVENT);
         Ok(Running {
