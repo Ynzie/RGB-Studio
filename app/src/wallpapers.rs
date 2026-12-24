@@ -626,11 +626,26 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// The name of a player's log and of its folder. The first place has the one that
-/// a monitor's only player had up to 1.4: there is what web pages have stored.
+/// The name of a player's log, and for the first place that of the monitor's folder.
 fn files_name(monitor: &str, place: usize) -> String {
     let second = if place == 0 { "" } else { "-2" };
     format!("wallpaper-{}{second}", short_name(monitor))
+}
+
+/// Where the browser of a monitor's players keeps what web pages have stored, the
+/// same for both places, and where the player of this place has its settings.
+#[cfg(any(windows, test))]
+fn folders(all: &Path, monitor: &str, place: usize) -> (PathBuf, PathBuf) {
+    let browser = all.join(files_name(monitor, 0));
+    let own = browser.join(if place == 0 { "player" } else { "player-2" });
+    (browser, own)
+}
+
+#[cfg(any(windows, test))]
+fn make_ready(all: &Path, monitor: &str, place: usize, settings: &str) -> std::io::Result<()> {
+    // Some builds, none of them released, had a second folder for browsers.
+    let _ = std::fs::remove_dir_all(all.join(files_name(monitor, 1)));
+    write_settings(&folders(all, monitor, place).1, settings)
 }
 
 /// Puts them where the player looks for them. Anew before each start, so that
@@ -831,8 +846,9 @@ mod this_pc {
             orders: Orders,
         ) -> Result<Box<dyn Player>, HostError> {
             let (shared, paths, job) = (self.shared.clone(), self.paths.clone(), self.job.clone());
-            let name = files_name(monitor, place);
-            let start = blocking(move || start(&name, &orders, &shared, &paths, &job));
+            let monitor = monitor.to_string();
+            let start = move || start(&monitor, place, &orders, &shared, &paths, &job);
+            let start = blocking(start);
             match timeout(START_WITHIN, start).await {
                 Ok(started) => Ok(Box::new(started.map_err(HostError::Failed)??)),
                 Err(_) => Err(HostError::Failed(TOO_SLOW.into())),
@@ -900,7 +916,8 @@ mod this_pc {
     }
 
     fn start(
-        name: &str,
+        monitor: &str,
+        place: usize,
         Orders { args, settings }: &Orders,
         shared: &Shared,
         paths: &Paths,
@@ -909,21 +926,21 @@ mod this_pc {
         let player = paths.bundled(PLAYER);
         let player = player.ok_or(HostError::Failed(MISSING.into()))?;
         // Players with the same folder would share one browser, which ends with
-        // the player that has started it, also if one replaces the other. The
-        // settings of a frame-rust of the user's own are where all programs keep
-        // theirs, so ours gets another such place.
-        let files = desktop_user::local_app_data()?.join("rgb-studio");
-        let files = files.join(name);
-        let own = files.join("player");
+        // the player that has started it. A monitor's players have one folder, but
+        // never two browsers at a time. The settings of a frame-rust of the user's
+        // own are where all programs keep theirs, so ours gets another such place.
+        let all = desktop_user::local_app_data()?.join("rgb-studio");
+        let (browser, own) = folders(&all, monitor, place);
         // Made as the user, so that it belongs to them.
-        if let Err(e) = desktop_user::as_user(|| write_settings(&own, settings))? {
+        if let Err(e) = desktop_user::as_user(|| make_ready(&all, monitor, place, settings))? {
             let line = format!("wallpaper player without its settings: {e}");
             shared.store.log(&line);
         }
         let env = [
-            ("WEBVIEW2_USER_DATA_FOLDER".into(), files.into()),
+            ("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into()),
             ("APPDATA".into(), own.into()),
         ];
+        let name = files_name(monitor, place);
         let log = shared.store.dir.join(format!("{name}.log"));
         let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
         if let Some(e) = &started.log_error {
@@ -1244,9 +1261,8 @@ mod this_pc {
             }
         }
 
-        fn files_of(monitor: &str, place: usize) -> PathBuf {
-            let name = files_name(monitor, place);
-            crate::paths::local().join("rgb-studio").join(name)
+        fn files_of(monitor: &str) -> PathBuf {
+            folders(&crate::paths::local().join("rgb-studio"), monitor, 0).0
         }
 
         /// Goes away with the test.
@@ -1274,7 +1290,7 @@ mod this_pc {
                 ..Orders::default()
             };
             let mut player = pc.start("c", 0, orders).await.unwrap();
-            let _files = Files(files_of("c", 0));
+            let _files = Files(files_of("c"));
             let name = format!("{}.log", files_name("c", 0));
             let log = pc.shared.store.dir.join(name);
             let begin = std::time::Instant::now();
@@ -1302,8 +1318,7 @@ mod this_pc {
             assert!(pc.installed());
             let say = "cd /d %APPDATA%& type frame-rust\\settings.json& echo.& \
                        echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
-            let places = [("a", 0), ("a", 1), ("b", 0)];
-            let _files = places.map(|(monitor, place)| Files(files_of(monitor, place)));
+            let _files = ["a", "b"].map(|monitor| Files(files_of(monitor)));
             for (monitor, place, settings) in [
                 ("a", 0, r#"{"longer": 1}"#),
                 ("a", 0, "{}"),
@@ -1321,7 +1336,7 @@ mod this_pc {
                 let log = pc.shared.store.dir.join(format!("{name}.log"));
                 // Only of the last start.
                 let said = std::fs::read_to_string(&log).unwrap();
-                let line = files_of(monitor, place).display().to_string();
+                let line = files_of(monitor).display().to_string();
                 let said: Vec<_> = said.lines().collect();
                 assert_eq!(said, [settings, &format!("Error: {line}")]);
                 assert_eq!(reason(&log), Some(line.clone()));
@@ -2280,11 +2295,34 @@ mod tests {
     }
 
     #[test]
-    fn two_players_of_a_monitor_share_no_files() {
-        // What pages have stored up to 1.4 is at the first place.
-        assert_eq!(files_name("a", 0), format!("wallpaper-{}", short_name("a")));
-        assert_eq!(files_name("a", 1), files_name("a", 0) + "-2");
-        assert_ne!(files_name("a", 1), files_name("b", 1));
+    fn two_players_of_a_monitor_share_only_what_pages_have_stored() {
+        let dir = TestDir::new();
+        // What pages have stored up to 1.4 is there.
+        let first = format!("wallpaper-{}", short_name("a"));
+        assert_eq!(files_name("a", 0), first);
+        assert_eq!(files_name("a", 1), format!("{first}-2"));
+        let (browser, own) = folders(&dir.0, "a", 0);
+        assert_eq!(
+            (&browser, &own),
+            (&dir.0.join(&first), &browser.join("player"))
+        );
+        let (same, other) = folders(&dir.0, "a", 1);
+        assert_eq!((&same, &other), (&browser, &browser.join("player-2")));
+        assert_ne!(folders(&dir.0, "b", 0).0, browser);
+
+        // An unreleased build had another folder for the second one.
+        dir.file(&format!("{first}/EBWebView/stored"));
+        dir.file(&format!("{first}-2/EBWebView/stored"));
+        dir.file(&format!("{}-2/stored", files_name("b", 0)));
+        for (place, settings) in [(0, "{}"), (1, r#"{"a": 1}"#)] {
+            make_ready(&dir.0, "a", place, settings).unwrap();
+        }
+        let read = |own: &Path| fs::read_to_string(own.join("frame-rust/settings.json"));
+        assert_eq!(read(&own).unwrap(), "{}");
+        assert_eq!(read(&other).unwrap(), r#"{"a": 1}"#);
+        assert!(browser.join("EBWebView/stored").exists());
+        assert!(!dir.0.join(format!("{first}-2")).exists());
+        assert!(dir.0.join(format!("{}-2", files_name("b", 0))).exists());
     }
 
     #[test]

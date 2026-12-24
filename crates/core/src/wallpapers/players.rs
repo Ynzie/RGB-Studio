@@ -4,7 +4,8 @@
 //! Every such monitor has a task of its own, its `Keeper`. `apply` only tells
 //! the keepers what is wanted; each starts and ends its player by itself, so that
 //! none is ever forgotten or doubled. There are two on a monitor only while one
-//! replaces another: the old one goes on until the next one's first picture.
+//! replaces another: the old one goes on until the next one's first picture, unless
+//! both need the monitor's browser or it is to be silent.
 
 use super::choice::{self, Choice};
 use super::library::{is_gif, look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
@@ -80,8 +81,9 @@ pub trait Host: Send + Sync {
     /// Wallpaper Engine's `assets`, asked before each start.
     fn engine(&self) -> Option<PathBuf>;
     /// `monitor`: its lasting id. `place`: 0 or 1. While one player replaces another,
-    /// both run, each at a place of its own. The host keeps a log and a folder for each
-    /// place. Never dropped halfway, so it has to return at some time.
+    /// both run, each at a place of its own, but never two with a browser. The host
+    /// keeps a log and settings for each place, and one folder for the browsers of a
+    /// monitor. Never dropped halfway, so it has to return at some time.
     async fn start(
         &self,
         monitor: &str,
@@ -232,7 +234,11 @@ impl Wish {
             Kind::Video => !item.play.as_deref().is_some_and(is_gif),
             _ => false,
         };
-        has_sound && !self.silent && !self.choice.muted && self.choice.volume > 0
+        has_sound && !self.is_silent()
+    }
+
+    fn is_silent(&self) -> bool {
+        self.silent || self.choice.muted || self.choice.volume == 0
     }
 }
 
@@ -534,6 +540,7 @@ struct Old {
     place: usize,
     path: PathBuf,
     heard: bool,
+    browser: bool,
 }
 
 /// While a monitor's device is taken. When this is dropped, it is given back for a
@@ -637,17 +644,19 @@ impl Keeper {
         self.players.log(&line);
     }
 
-    /// Another monitor has the sound of the old one now.
-    fn lost_its_sound(&self, wish: &Wish) -> bool {
+    /// The old one is heard and must not be any more: nothing is, or another monitor
+    /// has its sound now.
+    fn is_too_loud(&self, wish: &Wish) -> bool {
+        let elsewhere = |old: &Old| wish.elsewhere.iter().any(|path| same_item(path, &old.path));
         let old = self.old.as_ref().filter(|old| old.heard);
-        old.is_some_and(|old| wish.elsewhere.iter().any(|path| same_item(path, &old.path)))
+        old.is_some_and(|old| wish.is_silent() || elsewhere(old))
     }
 
     /// One step towards the wish. Returns when it is time for a new look at
     /// everything, always without a player but an old one.
     async fn follow(&mut self, wish: Wish) {
         let moved = |taken: &Taken| Some(&taken.device) != wish.device.as_ref();
-        if self.taken.as_ref().is_some_and(moved) || self.lost_its_sound(&wish) {
+        if self.taken.as_ref().is_some_and(moved) || self.is_too_loud(&wish) {
             self.clear().await;
         }
         if self.retries != wish.retries {
@@ -702,7 +711,8 @@ impl Keeper {
         };
         let orders = orders(&seen, "", None, &wish.choice, false);
         let hidden = |orders: &Orders| orders.args.iter().any(|arg| arg == READY_EVENT);
-        if !orders.as_ref().is_some_and(hidden) {
+        let browser = |old: &Old| old.browser && has_browser(&seen.item);
+        if !orders.as_ref().is_some_and(hidden) || self.old.as_ref().is_some_and(browser) {
             self.clear().await; // nothing can wait behind the old one
         }
         let playable = orders.is_some();
@@ -832,7 +842,7 @@ impl Keeper {
                         break None;
                     }
                     let now = self.wish.borrow().clone();
-                    if now.is_some_and(|now| self.lost_its_sound(&now)) {
+                    if now.is_some_and(|now| self.is_too_loud(&now)) {
                         self.end_old().await;
                     }
                 }
@@ -874,6 +884,7 @@ impl Keeper {
                 place,
                 path: wish.path.clone(),
                 heard,
+                browser: has_browser(item),
             });
             return;
         };
@@ -966,6 +977,16 @@ impl Attempt {
 
 fn code_text(code: Option<i32>) -> String {
     code.map_or("no code".into(), |code| format!("code {code}"))
+}
+
+/// Those that a browser shows. What pages have stored must be there after each
+/// change, so a monitor has one folder for that, and two can't use it at a time.
+fn has_browser(item: &Wallpaper) -> bool {
+    match item.kind {
+        Kind::Web | Kind::Image => true,
+        Kind::Video => item.play.as_deref().is_some_and(is_gif),
+        _ => false,
+    }
 }
 
 /// Those that the player draws itself. Unless it is told otherwise, it does so on
@@ -1122,6 +1143,12 @@ mod tests {
         hopeless: bool,
     }
 
+    /// By what the player is told.
+    fn opens_browser(args: &[String]) -> bool {
+        let hidden = args.iter().any(|arg| arg == READY_EVENT);
+        args[0] == "run-web" || args[0] == "run-video" && hidden
+    }
+
     impl Life {
         fn runs(&self) -> bool {
             self.ended.borrow().is_none()
@@ -1257,17 +1284,23 @@ mod tests {
             let (running, over): (Vec<_>, Vec<_>) =
                 lives.iter().filter(near).partition(|l| l.runs());
             // Only one that hides its window may start beside another: the one it is to
-            // replace, which must be seen and have another folder.
+            // replace, which must be seen and be at another place. Nor may both have a
+            // browser.
             let hidden = args.iter().any(|arg| arg == READY_EVENT);
             let replaced = |l: &Life| {
                 let seen = *l.stage.borrow() == Stage::Shown;
-                hidden && seen && l.device == device && l.monitor == monitor && l.place != place
+                let both = opens_browser(&l.args) && opens_browser(&args);
+                let here = l.device == device && l.monitor == monitor && l.place != place;
+                hidden && seen && here && !both
             };
             if running.len() > 1 || running.iter().any(|l| !replaced(l)) {
                 let wrong = format!("{monitor} on {device} beside {}", running.len());
                 lock(&self.wrong).push(wrong);
             }
-            let same_place = |l: &Life| l.monitor == monitor && l.place == place;
+            let same_place = |l: &Life| {
+                let both = opens_browser(&l.args) && opens_browser(&args);
+                l.monitor == monitor && (l.place == place || both)
+            };
             for life in over {
                 let gap = lock(&life.ended_at).unwrap().elapsed();
                 // An old one may end by itself just as the next one starts.
@@ -3049,17 +3082,18 @@ mod tests {
             let path = path.clone();
             Box::new(move |c| drop(c.monitors.insert("a".into(), path)))
         };
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 11] = [
             ("fps", Box::new(|c| c.fps = 15)),
             ("mute", Box::new(|c| c.muted = false)),
             ("volume", Box::new(|c| c.volume = 80)),
             ("pause", Box::new(|c| c.pause = false)),
             ("look", Box::new(|c| c.change_look(&scene, |l| *l = look))),
             ("page", show(&page)),
-            ("picture", show(&sea)),
-            ("GIF", show(&waves)),
             ("Live2D", show(&cat)),
-            ("scene", show(&scene)),
+            ("picture", show(&sea)),
+            ("scene after a picture", show(&scene)),
+            ("GIF", show(&waves)),
+            ("scene after a GIF", show(&scene)),
         ];
         let replaced = async |what: &str, old: Arc<Life>| {
             for _ in 0..2 {
@@ -3122,6 +3156,127 @@ mod tests {
         rig.last("a").stage.send_replace(Stage::Shown);
         sleep(secs(1)).await;
         assert_eq!((video.runs(), rig.state("a").as_str()), (false, "playing"));
+    }
+
+    /// What a page has stored must be there after each change, so a monitor has one
+    /// folder for browsers. Pictures and GIFs are shown by one too.
+    #[tokio::test(start_paused = true)]
+    async fn before_a_browser_the_one_before_it_ends() {
+        let rig = Rig::new(&["a"]);
+        *lock(&rig.host.dying) = ms(300);
+        let (page, other) = (
+            rig.item("1", "web", "a.html"),
+            rig.item("2", "web", "b.html"),
+        );
+        let (sea, waves) = (rig.file("sea.png"), rig.file("waves.gif"));
+        rig.pick("a", Some(&page));
+        rig.begin().await;
+        type Change<'a> = Box<dyn FnOnce(&mut Choice) + 'a>;
+        let show = |path: &PathBuf| -> Change {
+            let path = path.clone();
+            Box::new(move |c| drop(c.monitors.insert("a".into(), path)))
+        };
+        let changes: [(&str, Change); 6] = [
+            ("a page's FPS", Box::new(|c| c.fps = 15)),
+            ("another page", show(&other)),
+            ("a picture after a page", show(&sea)),
+            ("a GIF after a picture", show(&waves)),
+            ("a page after a GIF", show(&page)),
+            ("its FPS", Box::new(|c| c.fps = 60)),
+        ];
+        *lock(&rig.host.slow) = true;
+        for (what, change) in changes {
+            let old = rig.last("a");
+            rig.change(change).await;
+            let new = rig.last("a");
+            assert!(!old.runs() && new.runs(), "{what}");
+            let gap = new.started - lock(&old.ended_at).unwrap();
+            assert_eq!((gap.as_millis() / 10, new.place), (50, 0), "{what}");
+            assert_eq!((rig.running(), rig.state("a").as_str()), (1, "waiting"));
+            new.stage.send_replace(Stage::Shown);
+            sleep(ms(10)).await;
+            assert_eq!(rig.state("a"), "playing", "{what}");
+        }
+
+        // A page waits behind a scene that loads. If a page is wanted after all, both
+        // of them end.
+        let old = rig.last("a");
+        rig.pick("a", Some(&rig.item("3", "scene", "scene.pkg")));
+        rig.apply().await;
+        let scene = rig.last("a");
+        assert!(old.runs() && scene.runs() && rig.running() == 2);
+        rig.pick("a", Some(&other));
+        rig.players.apply().await;
+        sleep(secs(2)).await;
+        assert!(!old.runs() && !scene.runs() && rig.last("a").runs());
+
+        // And over a scene, each page that loads waits for the end of the last.
+        rig.last("a").stage.send_replace(Stage::Shown);
+        rig.pick("a", Some(&rig.item("3", "scene", "scene.pkg")));
+        rig.apply().await;
+        let scene = rig.last("a");
+        scene.stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        for path in [&page, &sea, &other] {
+            let before = rig.last("a");
+            rig.pick("a", Some(path));
+            rig.apply().await;
+            assert!(scene.runs() && rig.last("a").runs() && rig.running() == 2);
+            assert_eq!(before.runs(), Arc::ptr_eq(&before, &scene));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mute_is_at_once() {
+        let mute = |c: &mut Choice| c.muted = true;
+        let to_zero = |c: &mut Choice| c.volume = 0;
+        type Set<'a> = &'a dyn Fn(&mut Choice);
+        let ways: [(&str, Set); 2] = [("mute", &mute), ("volume 0", &to_zero)];
+        for (way, set) in ways {
+            // Also if the wallpaper is on a drive that doesn't answer.
+            let rig = Rig::new(&["a"]);
+            let scene = rig.item("1", "scene", "scene.pkg");
+            rig.pick("a", Some(&scene));
+            rig.set(|c| c.muted = false);
+            rig.begin().await;
+            let old = rig.last("a");
+            let (answer, looking) = mpsc::channel();
+            *lock(&rig.host.looking) = Some(looking);
+            *lock(&rig.host.slow) = true;
+            rig.set(set);
+            rig.players.apply().await;
+            until("the look", || lock(&rig.host.looking).is_none()).await;
+            assert!(!old.runs(), "{way}");
+            drop(answer);
+            sleep(secs(1)).await;
+            assert_eq!((rig.running(), rig.last("a").place), (1, 0), "{way}");
+
+            // While the next one loads: with sound, and without any of its own.
+            let (page, sea) = (rig.item("2", "web", "a.html"), rig.file("sea.png"));
+            for (next, starts) in [(&page, 3), (&sea, 2)] {
+                let rig = Rig::new(&["a"]);
+                rig.set(|c| (c.muted, c.volume) = (false, 40));
+                let [old, new] = rig.replace("a", &scene, next).await;
+                assert!(old.runs() && new.runs(), "{way}");
+                // Louder or not, that can wait.
+                rig.change(|c| c.volume = 70).await;
+                assert!(old.runs() && rig.running() == 2, "{way}");
+                rig.set(set);
+                rig.players.apply().await;
+                sleep(ms(10)).await;
+                assert!(!old.runs(), "{way}");
+                sleep(secs(1)).await;
+                assert_eq!((rig.running(), rig.starts("a")), (1, starts), "{way}");
+                assert_eq!(rig.state("a"), "waiting", "{way}");
+            }
+        }
+
+        // One that isn't heard can stay.
+        let rig = Rig::new(&["a"]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let [old, _] = rig.replace("a", &scene, &rig.file("sea.png")).await;
+        rig.change(|c| c.volume = 0).await;
+        assert!(old.runs() && rig.running() == 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3208,27 +3363,28 @@ mod tests {
         assert_eq!(rig.state("a"), "playing");
     }
 
-    /// Its folder must be free again, and what plays goes on until then.
+    /// Its files must be free again, and what plays goes on until then.
     #[tokio::test(start_paused = true)]
     async fn a_place_is_used_again_half_a_second_after_its_player_ended() {
         let rig = Rig::new(&["a"]);
-        let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
-        let [first, second] = rig.replace("a", &sea, &sky).await;
+        let cat = |id: &str| rig.item(id, "live2d", "cat.model3.json");
+        let (one, two) = (cat("1"), cat("2"));
+        let [first, second] = rig.replace("a", &one, &two).await;
         second.stage.send_replace(Stage::Shown);
         sleep(ms(100)).await;
         assert!(!first.runs());
-        rig.pick("a", Some(&sea));
+        rig.pick("a", Some(&one));
         rig.apply().await;
         let third = rig.last("a");
         let gap = third.started - lock(&first.ended_at).unwrap();
         assert_eq!((gap.as_millis() / 10, third.place), (50, first.place));
         assert!(second.runs() && third.runs());
 
-        // With nothing left it begins at the first place, where the most is stored.
+        // With nothing left it begins at the first place.
         rig.pick("a", None);
         rig.apply().await;
         assert_eq!((rig.running(), rig.state("a").as_str()), (0, "none"));
-        rig.pick("a", Some(&sea));
+        rig.pick("a", Some(&one));
         rig.apply().await;
         assert_eq!((rig.running(), rig.last("a").place), (1, 0));
     }
@@ -3307,10 +3463,17 @@ mod tests {
         assert_eq!((with_stop.len(), without.len()), (24, 6));
         for order in with_stop.iter().chain(&without) {
             // At once, so that the keeper finds several together, or one by one: while
-            // it still ends a player, and after that.
-            for pause in [None, Some(ms(10)), Some(ms(300)), Some(ms(1500))] {
+            // it still ends a player, and after that. The last one is a picture, which
+            // can't start beside the page, or a cat, which can.
+            let pauses = [None, Some(ms(10)), Some(ms(300)), Some(ms(1500))];
+            for (pause, picture) in pauses.into_iter().flat_map(|p| [(p, true), (p, false)]) {
                 let rig = Rig::new(&["a"]);
-                let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+                let sea = rig.item("2", "scene", "scene.pkg");
+                let sky = if picture {
+                    rig.file("sky.png")
+                } else {
+                    rig.item("3", "live2d", "cat.model3.json")
+                };
                 *lock(&rig.host.dying) = ms(100);
                 let [old, new] = rig
                     .replace("a", &sea, &rig.item("1", "web", "a.html"))
@@ -3334,7 +3497,7 @@ mod tests {
                         sleep(pause).await;
                     }
                 }
-                let case = format!("{order:?} {pause:?}");
+                let case = format!("{order:?} {pause:?} {picture}");
                 if let Some(stop) = stop {
                     stop.await.unwrap();
                     assert_eq!(rig.running(), 0, "{case}");
@@ -3364,7 +3527,7 @@ mod tests {
         }
     }
 
-    /// The fake host tells of three on a monitor, of two that share a folder, and of
+    /// The fake host tells of three on a monitor, of two that share their files, and of
     /// one that comes too soon after another.
     #[tokio::test(start_paused = true)]
     async fn whatever_happens_the_last_wish_plays_alone() {
@@ -3375,6 +3538,7 @@ mod tests {
                 rig.item("2", "web", "a.html"),
                 rig.file("rain.mp4"),
                 rig.file("sea.png"),
+                rig.item("5", "live2d", "cat.model3.json"),
             ];
             let mut state = seed;
             let mut dice = |sides: u64| {
@@ -3394,9 +3558,9 @@ mod tests {
                 let id = ["a", "b"][n];
                 let lives = lock(&rig.host.lives).clone();
                 let player = lives.iter().rfind(|l| l.monitor == id);
-                match (dice(7), player) {
+                match (dice(8), player) {
                     (0..=2, _) => {
-                        last[n] = dice(4) as usize;
+                        last[n] = dice(5) as usize;
                         rig.pick(id, Some(&items[last[n]]));
                     }
                     (3, _) => rig.set(|c| c.fps = [15, 30, 60][dice(3) as usize]),
@@ -3405,6 +3569,7 @@ mod tests {
                         .send_modify(|now| *now = (*now).max(Stage::Loaded)),
                     (5, Some(player)) => drop(player.stage.send_replace(Stage::Shown)),
                     (6, Some(player)) => player.end(Some(7)),
+                    (7, _) => rig.set(|c| c.muted = dice(2) == 0),
                     _ => {}
                 }
                 rig.players.apply().await;
@@ -3428,7 +3593,8 @@ mod tests {
             assert_eq!(rig.running(), 2, "{seed}");
             for (id, n) in [("a", last[0]), ("b", last[1])] {
                 assert!(rig.last(id).runs(), "{seed}");
-                assert_eq!(rig.last(id).args[1], items[n].to_str().unwrap(), "{seed}");
+                let args = &rig.last(id).args;
+                assert!(args[1].starts_with(items[n].to_str().unwrap()), "{seed}");
                 assert_eq!(rig.state(id), "playing", "{seed}");
             }
             rig.players.stop().await;
@@ -3445,7 +3611,7 @@ mod tests {
         type Set<'a> = &'a dyn Fn(&mut Choice);
         // What there is first and next, and whether the old one stays once the next is
         // loaded.
-        let cases: [(&str, Set, &str, Set, bool); 10] = [
+        let cases: [(&str, Set, &str, Set, bool); 9] = [
             ("scene", &loud, "web", &loud, false),
             ("web", &loud, "scene", &loud, false),
             ("video", &loud, "scene", &loud, false),
@@ -3456,7 +3622,6 @@ mod tests {
                 &|c: &mut Choice| c.volume = 41,
                 false,
             ),
-            ("scene", &loud, "scene", &quiet, true),
             ("scene", &quiet, "scene", &loud, true),
             ("scene", &at_zero, "web", &at_zero, true),
             ("scene", &loud, "image", &loud, true),
@@ -3543,8 +3708,8 @@ mod tests {
         rig.apply().await;
         rig.last("b").stage.send_replace(Stage::Shown);
         sleep(secs(1)).await;
-        rig.pick("a", Some(&rig.file("sea.png")));
-        rig.pick("b", Some(&rig.file("sky.png")));
+        rig.pick("a", Some(&rig.item("3", "live2d", "cat.model3.json")));
+        rig.pick("b", Some(&rig.item("4", "live2d", "dog.model3.json")));
         rig.apply().await;
         let old = lock(&rig.host.lives).clone();
         let next = rig.last("a");
@@ -3561,7 +3726,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_old_one_may_end_by_itself_while_the_next_one_loads() {
         let rig = Rig::new(&["a"]);
-        let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+        let (sea, sky) = (rig.item("1", "scene", "scene.pkg"), rig.file("sky.png"));
         let [old, new] = rig.replace("a", &sea, &sky).await;
         old.end(Some(9));
         rig.apply().await;
@@ -3583,7 +3748,7 @@ mod tests {
             if place == "kill of the old one" {
                 *lock(&rig.host.panics) = Some("kill");
             }
-            rig.pick("a", Some(&rig.file("sea.png")));
+            rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
             rig.begin().await;
             assert_eq!(rig.state("a"), "playing");
             *lock(&rig.host.slow) = true;
