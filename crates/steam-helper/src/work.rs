@@ -79,8 +79,8 @@ struct Asked {
     order: Order,
     id: u64,
     since: Instant,
-    /// It had the mark of a subscription since then.
-    was_subscribed: bool,
+    /// The last time that it had the mark of a subscription, or `since`.
+    marked: Instant,
 }
 
 struct Coming {
@@ -144,7 +144,6 @@ impl Work {
         };
         news.push(Said::State(id, State::Asking));
         self.coming.retain(|one| one.id != id);
-        let was_subscribed = steam.state(id) & SUBSCRIBED != 0;
         match order {
             Order::Subscribe(_) => steam.subscribe(id),
             _ => steam.unsubscribe(id),
@@ -153,7 +152,7 @@ impl Work {
             order,
             id,
             since: now,
-            was_subscribed,
+            marked: now,
         });
     }
 
@@ -163,7 +162,9 @@ impl Work {
         };
         let (id, waited) = (asked.id, now.duration_since(asked.since));
         let subscribed = steam.state(id) & SUBSCRIBED != 0;
-        asked.was_subscribed |= subscribed;
+        if subscribed {
+            asked.marked = now;
+        }
         let state = match asked.order {
             Order::Subscribe(_) if subscribed => {
                 let said = State::Downloading { done: 0, of: 0 };
@@ -173,11 +174,8 @@ impl Work {
                 }
                 state
             }
-            Order::Unsubscribe(_)
-                if !subscribed && (asked.was_subscribed || waited >= SURE_AFTER) =>
-            {
-                State::Gone
-            }
+            // Not at once: a Steam that is ending has no marks either.
+            Order::Unsubscribe(_) if now.duration_since(asked.marked) >= SURE_AFTER => State::Gone,
             _ if waited >= ANSWER_WITHIN => State::Refused,
             _ => return,
         };
@@ -359,34 +357,44 @@ mod tests {
         );
         rig.steam.mark(7, 0);
         rig.steam.mark(5, SUBSCRIBED | INSTALLED);
-        assert_eq!(rig.after(250), ["state 7 gone", "state 5 done"]);
+        assert_eq!(rig.after(250), ["state 5 done"]);
+        assert_eq!(rig.after(3000), ["state 7 gone"]);
         assert_eq!(rig.steam.asked(), ["+6", "-7"]);
     }
 
     #[test]
-    fn an_item_is_gone_once_steam_has_taken_its_mark() {
+    fn an_item_is_gone_once_its_mark_stays_away() {
         let mut rig = Rig::new();
         rig.steam.mark(5, SUBSCRIBED | INSTALLED);
         rig.take(&["unsubscribe 5"]);
         assert_eq!(rig.after(0), ["state 5 asking"]);
         assert!(rig.after(10_000).is_empty());
         rig.steam.mark(5, INSTALLED); // its files go later
-        assert_eq!(rig.after(250), ["state 5 gone"]);
+        assert!(rig.after(2900).is_empty());
+        rig.steam.mark(5, SUBSCRIBED | INSTALLED); // it is back
+        assert!(rig.after(250).is_empty());
+        rig.steam.mark(5, INSTALLED);
+        assert!(rig.after(2900).is_empty());
+        assert_eq!(rig.after(100), ["state 5 gone"]);
         assert_eq!(rig.steam.asked(), ["-5"]);
+    }
+
+    #[test]
+    fn a_steam_that_is_ending_says_nothing_about_an_item() {
+        let mut rig = Rig::new();
+        rig.steam.mark(5, SUBSCRIBED | INSTALLED);
+        rig.take(&["unsubscribe 5"]);
+        rig.after(0);
+        // It has forgotten all marks, but still runs for a moment.
+        rig.steam.mark(5, 0);
+        assert!(rig.after(250).is_empty());
+        rig.steam.has_ended.set(true);
+        assert_eq!(rig.after(2500), ["failed closed"]);
     }
 
     #[test]
     fn one_without_a_mark_is_only_gone_after_a_while() {
         let mut rig = Rig::new();
-        rig.take(&["unsubscribe 5"]);
-        rig.after(0);
-        assert!(rig.after(1000).is_empty());
-        // Now Steam knows it.
-        rig.steam.mark(5, SUBSCRIBED);
-        assert!(rig.after(5000).is_empty());
-        rig.steam.mark(5, 0);
-        assert_eq!(rig.after(250), ["state 5 gone"]);
-
         rig.take(&["unsubscribe 6"]);
         rig.after(0);
         assert!(rig.after(2900).is_empty());

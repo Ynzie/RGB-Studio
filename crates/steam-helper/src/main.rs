@@ -76,7 +76,9 @@ mod program {
         let steam = unsafe { Api::start(&library)? };
 
         let (tell, orders) = channel();
-        // It ends with the program, or with the input: then `orders` ends too.
+        // Not before Steam's libraries are loaded, as one that looks at the input
+        // while it is read would wait for the next line. It ends with the program, or
+        // with the input: then `orders` ends too.
         thread::spawn(move || {
             let _ = read_lines(io::stdin(), |line| {
                 Order::read(line).is_none_or(|order| tell.send(order).is_ok())

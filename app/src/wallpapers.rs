@@ -509,8 +509,9 @@ impl Wallpapers {
     }
 
     /// Takes this item off all monitors, also as what another one is based on. It
-    /// isn't shown any more when this returns, unless its player doesn't end.
-    pub async fn stop_showing(&self, id: &str) -> Result<(), String> {
+    /// isn't shown any more when this returns, unless its player doesn't end. Whether
+    /// it was on one.
+    pub async fn stop_showing(&self, id: &str) -> Result<bool, String> {
         let (all, item) = (self.clone(), workshop::place_of(id));
         let stopped = blocking(move || {
             let Inner { shared, pc, .. } = &*all.0;
@@ -531,7 +532,7 @@ impl Wallpapers {
         });
         let paths: Vec<_> = stopped.await??.iter().map(|path| text_of(path)).collect();
         if paths.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.0.players.apply().await;
         let is_shown = || {
@@ -545,7 +546,7 @@ impl Wallpapers {
             }
         };
         let _ = timeout(STOP_WITHIN, ended).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Reads the library anew, for the page to ask for it.
@@ -847,6 +848,8 @@ fn for_people(said: &str) -> String {
     format!("Microsoft's WebView2 can't show it: {error}")
 }
 
+#[cfg(windows)]
+pub(crate) use this_pc::runs;
 #[cfg(windows)]
 pub use this_pc::{steam_folders, ThisPc};
 
@@ -1199,7 +1202,7 @@ mod this_pc {
     }
 
     /// Whether any program with one of these names runs.
-    fn runs(names: &[&str]) -> bool {
+    pub fn runs(names: &[&str]) -> bool {
         let mut found = false;
         // SAFETY: the structure has its size in it, and the handle is closed.
         unsafe {

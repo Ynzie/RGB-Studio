@@ -25,6 +25,8 @@ const SILENCE: Duration = Duration::from_secs(60);
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
 /// Steam deletes the files of an item once the helper has ended.
 const DELETED_WITHIN: Duration = Duration::from_secs(30);
+/// After that they aren't looked for any more.
+const LOOK_FOR: Duration = Duration::from_secs(15 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How often an item is asked for if a helper ends before it has begun with it.
 const TRIES: u8 = 2;
@@ -33,7 +35,11 @@ const NO_ENGINE: &str = "This needs Wallpaper Engine installed through Steam.";
 const TOO_SLOW: &str = "Windows took too long to start the part that talks to Steam.";
 const ADMIN: &str = "The part that talks to Steam was started as administrator, so it did nothing.";
 const UNFIT: &str = "RGB Studio can't talk to this version of Wallpaper Engine or Steam.";
+const NO_LIBRARY: &str =
+    "Wallpaper Engine's folder lacks the file that RGB Studio needs to talk to Steam.";
 const CLOSED: &str = "Steam isn't running.";
+const UNHEARD: &str = "Steam is running, but RGB Studio can't reach it. Was Steam started as \
+                       administrator?";
 const UNWILLING: &str = "Steam doesn't allow it. Is someone signed in to Steam, and is Wallpaper \
                          Engine in that account's library?";
 const SILENT: &str = "Nothing came from Steam for a minute.";
@@ -41,6 +47,7 @@ const BROKEN: &str = "The connection to Steam broke off.";
 const NOT_SUBSCRIBED: &str = "Steam didn't subscribe to it.";
 const NOT_UNSUBSCRIBED: &str = "Steam didn't unsubscribe from it.";
 const BUSY: &str = "Steam is still busy with this one. Try again in a moment.";
+const TAKEN_OFF: &str = "It isn't shown on a monitor any more.";
 const LATER: &str = "Steam deletes its files a little later.";
 
 /// The running helper. It ends when this is dropped.
@@ -50,6 +57,8 @@ pub trait Helper: Send {
     /// Its next line, or None once it has ended. Nothing is lost if this is given
     /// up before.
     async fn hear(&mut self) -> Option<String>;
+    /// Whether there is a Steam, also one that the helper can't see.
+    fn steam_runs(&self) -> bool;
 }
 
 /// Starts a helper for the Wallpaper Engine in this folder. May take a moment. The
@@ -86,9 +95,23 @@ struct Item {
     told: bool,
     begun: bool,
     tries: u8,
+    /// Whether it was on a monitor until it was to be unsubscribed from.
+    taken_off: bool,
 }
 
 impl Item {
+    fn new(id: u64, wish: Wish) -> Item {
+        Item {
+            id,
+            wish,
+            state: State::Asking,
+            told: false,
+            begun: false,
+            tries: 0,
+            taken_off: false,
+        }
+    }
+
     /// As the page gets it.
     fn for_page(&self) -> Value {
         for_page(self.id, self.wish, self.state, None)
@@ -137,6 +160,13 @@ impl Steam {
         Some((item.id, item.wish))
     }
 
+    fn note_taken_off(&self, id: u64, taken_off: bool) {
+        let mut work = self.work();
+        if let Some(item) = work.items.iter_mut().find(|item| item.id == id) {
+            item.taken_off |= taken_off;
+        }
+    }
+
     /// Whether the helper has something to do that it knows of.
     fn is_at_work(&self) -> bool {
         self.work().items.iter().any(|i| i.is_open() && i.told)
@@ -173,21 +203,19 @@ impl Workshop {
     fn order(&self, id: &str, wish: Wish) -> Result<(), String> {
         let id = lines::id(id).filter(|_| is_id(id)).ok_or(NO_ITEM)?;
         let mut work = self.0.steam.work();
-        if let Some(item) = work.items.iter().find(|item| item.id == id) {
-            return if item.wish == wish {
-                Ok(())
-            } else {
-                Err(BUSY.into())
-            };
+        if let Some(item) = work.items.iter_mut().find(|item| item.id == id) {
+            if item.wish != wish {
+                // Only a download may take long, and Steam gives it up.
+                if !matches!(item.state, State::Downloading { .. }) {
+                    return Err(BUSY.into());
+                }
+                *item = Item::new(id, wish);
+                self.tell_page(item.for_page());
+                self.0.steam.more.notify_one();
+            }
+            return Ok(());
         }
-        let item = Item {
-            id,
-            wish,
-            state: State::Asking,
-            told: false,
-            begun: false,
-            tries: 0,
-        };
+        let item = Item::new(id, wish);
         self.tell_page(item.for_page());
         work.items.push(item);
         self.0.steam.more.notify_one();
@@ -207,10 +235,14 @@ impl Workshop {
             // A task of its own, so that no fault in it leaves an item waiting.
             let all = self.clone();
             let talk = tokio::spawn(async move { all.talk().await });
-            if let Err(why) = talk
-                .await
-                .unwrap_or_else(|e| Err(format!("{BROKEN} ({e})")))
-            {
+            let ended = match talk.await {
+                Ok(ended) => ended,
+                Err(fault) => {
+                    self.log(format!("steam helper: {fault}")).await;
+                    Err(BROKEN.into())
+                }
+            };
+            if let Err(why) = ended {
                 self.log(format!("steam helper: {why}")).await;
                 self.give_up(&why);
             }
@@ -229,9 +261,8 @@ impl Workshop {
         let engine = self.0.wallpapers.engine_folder().await.ok_or(NO_ENGINE)?;
         let all = self.clone();
         let start = blocking(move || (all.0.steam.start)(&engine));
-        let mut helper = timeout(START_WITHIN, start)
-            .await
-            .map_err(|_| TOO_SLOW)???;
+        let started = timeout(START_WITHIN, start).await.map_err(|_| TOO_SLOW)?;
+        let mut helper = started.expect("starting the helper")?;
 
         let (mut ready, mut quits, mut takes_away) = (false, false, false);
         let mut news = Instant::now();
@@ -240,9 +271,12 @@ impl Workshop {
                 while let Some((id, wish)) = steam.next() {
                     if wish == Wish::Unsubscribe {
                         takes_away = true;
-                        if let Err(why) = self.0.wallpapers.stop_showing(&id.to_string()).await {
-                            self.end(id, State::Refused, Some(&why));
-                            continue;
+                        match self.0.wallpapers.stop_showing(&id.to_string()).await {
+                            Ok(taken_off) => steam.note_taken_off(id, taken_off),
+                            Err(why) => {
+                                self.end(id, State::Refused, Some(&why));
+                                continue;
+                            }
                         }
                     }
                     helper.tell(match wish {
@@ -269,6 +303,9 @@ impl Workshop {
                         Some(Said::Ready) if !ready => {
                             ready = true;
                             news = Instant::now();
+                        }
+                        Some(Said::Failed(Trouble::Closed)) if !ready && helper.steam_runs() => {
+                            return Err(UNHEARD.into());
                         }
                         Some(Said::Failed(trouble)) => return Err(sentence(trouble)),
                         Some(Said::State(id, state)) => {
@@ -336,6 +373,7 @@ impl Workshop {
         let downloads = matches!(item.state, State::Downloading { .. });
         let why = why.map(|why| match downloads {
             true => format!("Steam has subscribed to it, but it isn't all here yet. {why}"),
+            false if item.taken_off && state == State::Refused => format!("{why} {TAKEN_OFF}"),
             false => why.into(),
         });
         self.tell_page(for_page(id, item.wish, state, why.as_deref()));
@@ -375,35 +413,39 @@ impl Workshop {
         }
     }
 
-    /// Steam has done it. Its files go a moment later.
+    /// Steam has done it. Its files go a moment later, or once Steam is no longer busy
+    /// with Wallpaper Engine: then the page hears of it twice.
     async fn after_unsubscribing(self, id: u64) {
         let (name, begin) = (id.to_string(), Instant::now());
-        let why = loop {
-            if self
-                .0
-                .wallpapers
-                .downloaded(vec![name.clone()])
-                .await
-                .is_empty()
-            {
-                break None;
-            }
-            if begin.elapsed() >= DELETED_WITHIN {
-                break Some(LATER);
+        let mut told = false;
+        loop {
+            let here = self.0.wallpapers.downloaded(vec![name.clone()]).await;
+            let deleted = here.is_empty();
+            if deleted || (!told && begin.elapsed() >= DELETED_WITHIN) {
+                if let Err(e) = self.0.wallpapers.read_again().await {
+                    self.log(format!("no new list of wallpapers: {e}")).await;
+                }
+                if told {
+                    self.tell_page(for_page(id, Wish::Unsubscribe, State::Gone, None));
+                } else {
+                    self.end(id, State::Gone, (!deleted).then_some(LATER));
+                }
+                told = true;
             }
             sleep(LOOK_EVERY).await;
-        };
-        if let Err(e) = self.0.wallpapers.read_again().await {
-            self.log(format!("no new list of wallpapers: {e}")).await;
+            // It may be subscribed to again.
+            let over = begin.elapsed() >= LOOK_FOR || self.progress(&name).is_some();
+            if deleted || (told && over) {
+                return;
+            }
         }
-        self.end(id, State::Gone, why);
     }
 }
 
 fn sentence(trouble: Trouble) -> String {
     let sentence = match trouble {
         Trouble::Admin => ADMIN,
-        Trouble::Missing => NO_ENGINE,
+        Trouble::Missing => NO_LIBRARY,
         Trouble::Unfit => UNFIT,
         Trouble::Closed => CLOSED,
         Trouble::Refused => UNWILLING,
@@ -424,6 +466,7 @@ mod program {
     use crate::desktop_user::{self, StartError, Started, Talk};
     use crate::job::Job;
     use crate::paths::Paths;
+    use crate::wallpapers::runs;
     use std::ffi::OsString;
     use std::io::Write;
     use std::sync::mpsc as std_mpsc;
@@ -501,6 +544,10 @@ mod program {
             // Another program may keep what it printed to open.
             timeout(LAST_WORDS, self.said.recv()).await.ok().flatten()
         }
+
+        fn steam_runs(&self) -> bool {
+            runs(&["steam.exe"])
+        }
     }
 }
 
@@ -516,6 +563,7 @@ mod tests {
     use rgb_core::wallpapers::players::{Host, HostError, Monitor, Orders, Place, Player};
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Arc;
     use tokio::sync::{broadcast, mpsc, watch};
     use url::Url;
@@ -537,6 +585,7 @@ mod tests {
     }
 
     struct FakeHelper {
+        steam_runs: bool,
         told: Arc<Mutex<Vec<String>>>,
         said: mpsc::UnboundedReceiver<String>,
         _alive: watch::Sender<()>,
@@ -549,13 +598,20 @@ mod tests {
         }
 
         async fn hear(&mut self) -> Option<String> {
-            self.said.recv().await
+            let line = self.said.recv().await;
+            assert_ne!(line.as_deref(), Some("panic"));
+            line
+        }
+
+        fn steam_runs(&self) -> bool {
+            self.steam_runs
         }
     }
 
     #[derive(Default)]
     struct Helpers {
         talks: Mutex<Vec<Talk>>,
+        steam_runs: AtomicBool,
         /// Why none can be started.
         broken: Mutex<Option<String>>,
     }
@@ -576,6 +632,7 @@ mod tests {
                 killed,
             });
             Ok(Box::new(FakeHelper {
+                steam_runs: self.steam_runs.load(Relaxed),
                 told,
                 said,
                 _alive: alive,
@@ -1061,7 +1118,7 @@ mod tests {
         for (word, why) in [
             ("closed", CLOSED),
             ("refused", UNWILLING),
-            ("missing", NO_ENGINE),
+            ("missing", NO_LIBRARY),
             ("unfit", UNFIT),
             ("admin", ADMIN),
         ] {
@@ -1075,8 +1132,17 @@ mod tests {
             assert_eq!(rig.news(), failed);
             assert_eq!((rig.starts(), rig.helper_runs()), (1, false));
         }
-        // Steam is closed in the middle.
+        // The helper doesn't see one with more rights than its own.
         let mut rig = Rig::new();
+        rig.helpers.steam_runs.store(true, Relaxed);
+        rig.subscribe("1").await.unwrap();
+        settle().await;
+        rig.says("failed closed").await;
+        assert_eq!(
+            rig.news(),
+            ["1 asking".into(), format!("1 failed: {UNHEARD}")]
+        );
+        // Steam is closed in the middle, which takes it a moment.
         rig.begun(&["1"]).await;
         rig.news();
         rig.says("failed closed").await;
@@ -1093,11 +1159,13 @@ mod tests {
         *lock(&rig.helpers.broken) = Some("panic".into());
         rig.subscribe("1").await.unwrap();
         settle().await;
-        let news = rig.news();
-        assert!(
-            news.len() == 2 && news[1].starts_with("1 failed: "),
-            "{news:?}"
+        // What went wrong is for the log.
+        assert_eq!(
+            rig.news(),
+            ["1 asking".into(), format!("1 failed: {BROKEN}")]
         );
+        let log = || fs::read_to_string(rig.dir.0.join("data").join("app.log")).unwrap();
+        assert!(log().contains("steam helper: "), "{}", log());
         *lock(&rig.helpers.broken) = None;
         let engine = lock(&rig.pc.engine).take();
         rig.subscribe("1").await.unwrap();
@@ -1109,6 +1177,46 @@ mod tests {
         rig.subscribe("1").await.unwrap();
         settle().await;
         assert_eq!(rig.starts(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fault_of_our_own_leaves_nothing_waiting() {
+        let mut rig = Rig::new();
+        rig.begun(&["1", "2"]).await;
+        rig.news();
+        rig.says("panic").await;
+        let failed = ["1", "2"].map(|id| format!("{id} failed: {BROKEN}"));
+        assert_eq!(rig.news(), failed);
+        assert!(!rig.helper_runs());
+        rig.subscribe("1").await.unwrap();
+        settle().await;
+        assert_eq!(rig.starts(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_can_be_given_up() {
+        let mut rig = Rig::new();
+        rig.begun(&["1", "2"]).await;
+        rig.says("state 1 downloading 1 9").await;
+        rig.news();
+        // Not while Steam hasn't answered yet.
+        assert_eq!(rig.unsubscribe("2").await, Err(BUSY.into()));
+        rig.unsubscribe("1").await.unwrap();
+        rig.says("state 1 downloading 2 9").await; // was on its way
+        let orders = ["subscribe 1", "subscribe 2", "unsubscribe 1"];
+        assert_eq!(rig.told(), [orders]);
+        assert_eq!(rig.news(), ["1 asking"]);
+        assert_eq!(rig.subscribe("1").await, Err(BUSY.into()));
+        rig.says("state 1 asking").await;
+        rig.says("state 1 gone").await;
+        seconds(1).await;
+        assert_eq!(rig.news(), ["1 gone"]);
+        // Nobody waits for it any more, but for the other.
+        rig.says("state 2 downloading 1 9").await;
+        rig.ends().await;
+        let news = rig.news();
+        assert!(news[1].starts_with("2 failed: "), "{news:?}");
+        assert_eq!((news.len(), rig.starts()), (2, 1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1231,6 +1339,21 @@ mod tests {
         rig.says("ready").await;
         assert_eq!(rig.told()[1], ["unsubscribe 6"]);
         assert_eq!(rig.monitors().await, (vec!["a".into()], vec!["a".into()]));
+
+        // What was taken off for nothing is said.
+        rig.unsubscribe("7").await.unwrap();
+        seconds(1).await;
+        assert_eq!(rig.monitors().await, (vec![], vec![]));
+        rig.news();
+        rig.says("state 6 refused").await;
+        rig.says("failed closed").await;
+        assert_eq!(
+            rig.news(),
+            [
+                format!("6 failed: {NOT_UNSUBSCRIBED}"),
+                format!("7 failed: {CLOSED} {TAKEN_OFF}"),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1261,6 +1384,52 @@ mod tests {
         assert_eq!(rig.news(), ["5 asking", "6 asking"]);
         seconds(20).await;
         assert_eq!(rig.news(), [format!("5 gone: {LATER}")]);
+        // The page hears of it again once they are.
+        seconds(5 * 60).await;
+        fs::remove_dir_all(rig.place("5")).unwrap();
+        rig.finished(&[]);
+        seconds(5).await;
+        let news = rig.news();
+        assert_eq!(news.last().unwrap(), "5 gone");
+        let answer = rig.wallpapers.get().await;
+        assert_eq!(answer["items"], json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn files_that_stay_are_forgotten_when_it_is_subscribed_to_again() {
+        let mut rig = Rig::new();
+        rig.put("5", RAIN);
+        rig.finished(&["5"]);
+        rig.unsubscribe("5").await.unwrap();
+        settle().await;
+        rig.says("ready").await;
+        rig.says("state 5 gone").await;
+        rig.ends().await;
+        seconds(31).await;
+        assert_eq!(rig.news(), ["5 asking".into(), format!("5 gone: {LATER}")]);
+        rig.begun(&["5"]).await;
+        seconds(5).await;
+        rig.finished(&[]); // Steam brings it up to date
+        rig.says("state 5 downloading 1 9").await;
+        seconds(5).await;
+        assert_eq!(rig.news(), ["5 asking", "5 downloading 1/9"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn files_that_stay_are_not_looked_for_for_ever() {
+        let mut rig = Rig::new();
+        rig.put("5", RAIN);
+        rig.finished(&["5"]);
+        rig.unsubscribe("5").await.unwrap();
+        settle().await;
+        rig.says("ready").await;
+        rig.says("state 5 gone").await;
+        rig.ends().await;
+        seconds(16 * 60).await;
+        rig.news();
+        rig.finished(&[]);
+        seconds(60).await;
+        assert_eq!(rig.news(), [""; 0]);
     }
 
     #[tokio::test(start_paused = true)]
