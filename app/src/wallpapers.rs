@@ -626,6 +626,13 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The name of a player's log and of its folder. The first place has the one that
+/// a monitor's only player had up to 1.4: there is what web pages have stored.
+fn files_name(monitor: &str, place: usize) -> String {
+    let second = if place == 0 { "" } else { "-2" };
+    format!("wallpaper-{}{second}", short_name(monitor))
+}
+
 /// Puts them where the player looks for them. Anew before each start, so that
 /// nothing older is left in it. Nobody here ever reads that file.
 #[cfg(any(windows, test))]
@@ -675,7 +682,7 @@ fn has_no_video(log: &Path) -> bool {
 /// How often to look for a player's first picture.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// A scene that is loaded is drawn at once, but the graphics driver may have
-/// much to prepare for that.
+/// much to prepare for that. A page is shown after three seconds at the latest.
 const DRAWN_WITHIN: Duration = Duration::from_secs(30);
 /// Large scenes on a slow disk take their time.
 const LOADED_WITHIN: Duration = Duration::from_secs(180);
@@ -719,10 +726,13 @@ impl FirstPicture {
     }
 }
 
-/// Whether the player has said the last thing before it draws a scene.
+/// Whether the player has said the last thing before it draws a scene, or before
+/// it waits for a page. Both may be heard from then on.
 fn has_loaded(log: &Path) -> bool {
+    let last = ["Target FPS ", "frame-rust Phase 3 web wallpaper running "];
     let said = end_of(log).unwrap_or_default();
-    said.lines().any(|line| line.starts_with("Target FPS "))
+    said.lines()
+        .any(|line| last.iter().any(|last| line.starts_with(last)))
 }
 
 /// The last thing that went wrong with drawing. It says so for each picture.
@@ -761,7 +771,7 @@ mod this_pc {
     use crate::job::Job;
     use crate::paths::Paths;
     use async_trait::async_trait;
-    use rgb_core::wallpapers::players::{HostError, Orders, Player, READY_EVENT};
+    use rgb_core::wallpapers::players::{HostError, Orders, Player, Stage, READY_EVENT};
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use tokio::sync::watch;
@@ -814,9 +824,14 @@ mod this_pc {
             library::engine(&self.steam())
         }
 
-        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+        async fn start(
+            &self,
+            monitor: &str,
+            place: usize,
+            orders: Orders,
+        ) -> Result<Box<dyn Player>, HostError> {
             let (shared, paths, job) = (self.shared.clone(), self.paths.clone(), self.job.clone());
-            let name = short_name(monitor);
+            let name = files_name(monitor, place);
             let start = blocking(move || start(&name, &orders, &shared, &paths, &job));
             match timeout(START_WITHIN, start).await {
                 Ok(started) => Ok(Box::new(started.map_err(HostError::Failed)??)),
@@ -879,7 +894,7 @@ mod this_pc {
         look: Option<Instant>,
         /// None once there is one, and for those that show their window at once.
         first: Option<FirstPicture>,
-        shown: watch::Sender<bool>,
+        stage: watch::Sender<Stage>,
         given_up: bool,
         why: Option<String>,
     }
@@ -894,10 +909,11 @@ mod this_pc {
         let player = paths.bundled(PLAYER);
         let player = player.ok_or(HostError::Failed(MISSING.into()))?;
         // Players with the same folder would share one browser, which ends with
-        // the player that has started it. The settings of a frame-rust of the user's
-        // own are where all programs keep theirs, so ours gets another such place.
+        // the player that has started it, also if one replaces the other. The
+        // settings of a frame-rust of the user's own are where all programs keep
+        // theirs, so ours gets another such place.
         let files = desktop_user::local_app_data()?.join("rgb-studio");
-        let files = files.join(format!("wallpaper-{name}"));
+        let files = files.join(name);
         let own = files.join("player");
         // Made as the user, so that it belongs to them.
         if let Err(e) = desktop_user::as_user(|| write_settings(&own, settings))? {
@@ -908,7 +924,7 @@ mod this_pc {
             ("WEBVIEW2_USER_DATA_FOLDER".into(), files.into()),
             ("APPDATA".into(), own.into()),
         ];
-        let log = shared.store.dir.join(format!("wallpaper-{name}.log"));
+        let log = shared.store.dir.join(format!("{name}.log"));
         let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
         if let Some(e) = &started.log_error {
             shared
@@ -917,7 +933,7 @@ mod this_pc {
         } else if let Some(at) = args.iter().position(|arg| arg == "--monitor") {
             // Its name doesn't tell which monitor it is of.
             let device = args[at + 1].to_string_lossy();
-            let line = format!("log of the wallpaper player on {device}: wallpaper-{name}");
+            let line = format!("log of the wallpaper player on {device}: {name}");
             shared.store.log(&line);
         }
         let hidden = args.iter().any(|arg| arg == READY_EVENT);
@@ -926,7 +942,7 @@ mod this_pc {
             started,
             look: Some(Instant::now() + VIDEO_WITHIN),
             first: hidden.then(FirstPicture::default),
-            shown: watch::Sender::new(!hidden),
+            stage: watch::Sender::new(Stage::Loading),
             given_up: false,
             why: None,
         })
@@ -948,7 +964,7 @@ mod this_pc {
         /// has ended.
         async fn first_picture(&mut self) {
             while let Some(first) = &self.first {
-                let loaded = first.loaded.is_some();
+                let before = first.loaded.is_some();
                 tokio::select! {
                     biased;
                     _ = self.started.wait() => break,
@@ -956,11 +972,14 @@ mod this_pc {
                 }
                 let id = self.started.id();
                 let visible = blocking(move || shows_wallpaper(id)).await == Ok(true);
-                let loaded = loaded || self.read_log(has_loaded).await == Some(true);
+                let loaded = before || self.read_log(has_loaded).await == Some(true);
+                if loaded && !before {
+                    self.stage.send_replace(Stage::Loaded);
+                }
                 let Some(first) = &mut self.first else { break };
                 match first.look(visible, loaded) {
                     Seen::Nothing => continue,
-                    Seen::Picture => drop(self.shown.send_replace(true)),
+                    Seen::Picture => drop(self.stage.send_replace(Stage::Shown)),
                     Seen::GivenUp(why) => {
                         let trouble = self.read_log(drawing_trouble).await.flatten();
                         let trouble = trouble.map(|said| format!("{why} It says: {said}"));
@@ -1015,8 +1034,8 @@ mod this_pc {
             self.why.clone()
         }
 
-        fn shown(&self) -> Option<watch::Receiver<bool>> {
-            self.first.is_some().then(|| self.shown.subscribe())
+        fn stage(&self) -> Option<watch::Receiver<Stage>> {
+            self.first.is_some().then(|| self.stage.subscribe())
         }
 
         fn hopeless(&self) -> bool {
@@ -1219,14 +1238,14 @@ mod this_pc {
             let dir = TestDir::new();
             let pc = pc(&dir);
             assert!(!pc.installed());
-            match pc.start("a", Orders::default()).await {
+            match pc.start("a", 0, Orders::default()).await {
                 Err(HostError::Failed(why)) => assert_eq!(why, MISSING),
                 _ => panic!("it did start"),
             }
         }
 
-        fn files_of(monitor: &str) -> PathBuf {
-            let name = format!("wallpaper-{}", short_name(monitor));
+        fn files_of(monitor: &str, place: usize) -> PathBuf {
+            let name = files_name(monitor, place);
             crate::paths::local().join("rgb-studio").join(name)
         }
 
@@ -1254,18 +1273,18 @@ mod this_pc {
                 args: ["/d", "/c", say, READY_EVENT].map(OsString::from).into(),
                 ..Orders::default()
             };
-            let mut player = pc.start("c", orders).await.unwrap();
-            let _files = Files(files_of("c"));
-            let name = format!("wallpaper-{}.log", short_name("c"));
+            let mut player = pc.start("c", 0, orders).await.unwrap();
+            let _files = Files(files_of("c", 0));
+            let name = format!("{}.log", files_name("c", 0));
             let log = pc.shared.store.dir.join(name);
             let begin = std::time::Instant::now();
             while drawing_trouble(&log).is_none() {
                 assert!(begin.elapsed() < Duration::from_secs(20), "it says nothing");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let shown = player.shown().unwrap();
+            let stage = player.stage().unwrap();
             assert!(player.wait().await.is_some());
-            assert!(!*shown.borrow() && player.hopeless());
+            assert!(*stage.borrow() == Stage::Loaded && player.hopeless());
             assert!(begin.elapsed() < Duration::from_secs(60));
             let why = player.why().unwrap();
             // Explorer has admin rights on GitHub's machines.
@@ -1283,20 +1302,26 @@ mod this_pc {
             assert!(pc.installed());
             let say = "cd /d %APPDATA%& type frame-rust\\settings.json& echo.& \
                        echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
-            let _files = ["a", "b"].map(|monitor| Files(files_of(monitor)));
-            for (monitor, settings) in [("a", r#"{"longer": 1}"#), ("a", "{}"), ("b", "{}")] {
+            let places = [("a", 0), ("a", 1), ("b", 0)];
+            let _files = places.map(|(monitor, place)| Files(files_of(monitor, place)));
+            for (monitor, place, settings) in [
+                ("a", 0, r#"{"longer": 1}"#),
+                ("a", 0, "{}"),
+                ("a", 1, "{}"),
+                ("b", 0, "{}"),
+            ] {
                 let orders = Orders {
                     args: ["/d", "/c", say].map(OsString::from).into(),
                     settings: settings.into(),
                 };
-                let mut player = pc.start(monitor, orders).await.unwrap();
+                let mut player = pc.start(monitor, place, orders).await.unwrap();
                 let ended = timeout(Duration::from_secs(30), player.wait()).await;
                 assert_eq!(ended.unwrap(), Some(3));
-                let name = format!("wallpaper-{}", short_name(monitor));
+                let name = files_name(monitor, place);
                 let log = pc.shared.store.dir.join(format!("{name}.log"));
                 // Only of the last start.
                 let said = std::fs::read_to_string(&log).unwrap();
-                let line = files_of(monitor).display().to_string();
+                let line = files_of(monitor, place).display().to_string();
                 let said: Vec<_> = said.lines().collect();
                 assert_eq!(said, [settings, &format!("Error: {line}")]);
                 assert_eq!(reason(&log), Some(line.clone()));
@@ -1361,7 +1386,12 @@ mod tests {
             None
         }
 
-        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+        async fn start(
+            &self,
+            monitor: &str,
+            _place: usize,
+            orders: Orders,
+        ) -> Result<Box<dyn Player>, HostError> {
             *lock(&self.settings) = orders.settings;
             let args = orders.args.iter().map(|a| a.to_string_lossy().into_owned());
             lock(&self.starts).push((monitor.into(), args.collect()));
@@ -2227,7 +2257,7 @@ mod tests {
     }
 
     #[test]
-    fn a_players_log_tells_how_far_a_scene_is() {
+    fn a_players_log_tells_how_far_it_is() {
         let dir = TestDir::new();
         let log = dir.file("player.log");
         assert!(!has_loaded(&log) && drawing_trouble(&log).is_none());
@@ -2241,6 +2271,20 @@ mod tests {
         let trouble = |what| format!("Monitor \\\\.\\DISPLAY1 render warning: {what}\n");
         fs::write(&log, begin + &trouble("first") + &trouble("last") + "bye").unwrap();
         assert_eq!(drawing_trouble(&log).as_deref(), Some("last"));
+        // A page may be heard from here on, long before its window is shown.
+        let page = "frame-rust Phase 3 web wallpaper running (1 monitor(s), title=\"x\")";
+        fs::write(&log, page).unwrap();
+        assert!(has_loaded(&log));
+        fs::write(&log, format!("Scene        : {page}")).unwrap();
+        assert!(!has_loaded(&log));
+    }
+
+    #[test]
+    fn two_players_of_a_monitor_share_no_files() {
+        // What pages have stored up to 1.4 is at the first place.
+        assert_eq!(files_name("a", 0), format!("wallpaper-{}", short_name("a")));
+        assert_eq!(files_name("a", 1), files_name("a", 0) + "-2");
+        assert_ne!(files_name("a", 1), files_name("b", 1));
     }
 
     #[test]

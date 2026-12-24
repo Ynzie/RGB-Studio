@@ -699,7 +699,7 @@ mod tests {
             None
         }
 
-        async fn start(&self, _: &str, _: Orders) -> Result<Box<dyn Player>, HostError> {
+        async fn start(&self, _: &str, _: usize, _: Orders) -> Result<Box<dyn Player>, HostError> {
             Err(HostError::NotYet)
         }
     }

@@ -2,8 +2,9 @@
 //! is picked for.
 //!
 //! Every such monitor has a task of its own, its `Keeper`. `apply` only tells
-//! the keepers what is wanted; each starts and ends its player by itself, one
-//! at a time, so that none is ever forgotten or doubled.
+//! the keepers what is wanted; each starts and ends its player by itself, so that
+//! none is ever forgotten or doubled. There are two on a monitor only while one
+//! replaces another: the old one goes on until the next one's first picture.
 
 use super::choice::{self, Choice};
 use super::library::{is_gif, look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
@@ -15,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::future::{pending, poll_fn, Future};
+use std::future::{pending, poll_fn, ready, Future};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -47,8 +48,8 @@ const AGAIN: [Duration; 3] = [
 ];
 /// Between two looks whether the desktop is there.
 const DESKTOP: Duration = Duration::from_secs(2);
-/// From the end of a player to the next one on the same monitor: its browser
-/// helpers go a moment later.
+/// From the end of a player to the next one on the same monitor or at the same
+/// place: its browser helpers go a moment later.
 const GAP: Duration = Duration::from_millis(500);
 
 /// Among a player's arguments if its window stays hidden until its first picture.
@@ -78,9 +79,15 @@ pub trait Host: Send + Sync {
     fn monitors(&self) -> Vec<Monitor>;
     /// Wallpaper Engine's `assets`, asked before each start.
     fn engine(&self) -> Option<PathBuf>;
-    /// `monitor`: its lasting id. The host keeps a log and a folder for each. Never
-    /// dropped halfway, so it has to return at some time.
-    async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError>;
+    /// `monitor`: its lasting id. `place`: 0 or 1. While one player replaces another,
+    /// both run, each at a place of its own. The host keeps a log and a folder for each
+    /// place. Never dropped halfway, so it has to return at some time.
+    async fn start(
+        &self,
+        monitor: &str,
+        place: usize,
+        orders: Orders,
+    ) -> Result<Box<dyn Player>, HostError>;
 }
 
 /// What a player is told.
@@ -99,6 +106,16 @@ pub enum HostError {
     Failed(String),
 }
 
+/// How far a player is that hides its window until its first picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Loading,
+    /// From now on it may be heard.
+    Loaded,
+    /// Its first picture is on the desktop.
+    Shown,
+}
+
 /// A running player. It must end when this is dropped.
 #[async_trait]
 pub trait Player: Send {
@@ -111,9 +128,8 @@ pub trait Player: Send {
     fn why(&self) -> Option<String> {
         None
     }
-    /// Becomes true with its first picture on the desktop. None if there is
-    /// nothing to wait for.
-    fn shown(&self) -> Option<watch::Receiver<bool>> {
+    /// None if there is no first picture to wait for.
+    fn stage(&self) -> Option<watch::Receiver<Stage>> {
         None
     }
     /// After its end: it had all the time it could need and showed nothing, so
@@ -198,6 +214,8 @@ struct Wish {
     choice: Arc<Choice>,
     /// Another monitor has the sound of this wallpaper.
     silent: bool,
+    /// Those that other monitors have with their sound, unless all are muted.
+    elsewhere: Vec<PathBuf>,
     retries: u64,
     changes: u64,
 }
@@ -205,6 +223,16 @@ struct Wish {
 impl Wish {
     fn orders(&self, seen: &Seen, device: &str) -> Option<Orders> {
         orders(seen, device, self.other_card, &self.choice, self.silent)
+    }
+
+    /// Whether the player may be heard.
+    fn is_heard(&self, item: &Wallpaper) -> bool {
+        let has_sound = match item.kind {
+            Kind::Scene | Kind::Web => true,
+            Kind::Video => !item.play.as_deref().is_some_and(is_gif),
+            _ => false,
+        };
+        has_sound && !self.silent && !self.choice.muted && self.choice.volume > 0
     }
 }
 
@@ -239,14 +267,25 @@ async fn caught<F: Future>(work: F) -> Result<F::Output, Box<dyn Any + Send>> {
     .await
 }
 
-/// Returns when it is there. Never if there is nothing to wait for.
-async fn first_picture(shown: &mut Option<watch::Receiver<bool>>) {
-    if let Some(shown) = shown {
-        if shown.wait_for(|shown| *shown).await.is_ok() {
+/// Returns when it is there, or further. Never if there is nothing to wait for.
+async fn reaches(wanted: Stage, stage: &mut Option<watch::Receiver<Stage>>) {
+    if let Some(stage) = stage {
+        if stage.wait_for(|now| *now >= wanted).await.is_ok() {
             return;
         }
     }
     pending().await
+}
+
+/// Ends it, and waits for that. Its exit code, and what the log says of the end.
+async fn end(player: &mut dyn Player) -> (Option<i32>, &'static str) {
+    tokio::select! {
+        biased;
+        code = player.wait() => return (code, "ended by itself"),
+        () = ready(()) => {}
+    }
+    player.kill();
+    (player.wait().await, "ended")
 }
 
 impl Players {
@@ -313,6 +352,12 @@ impl Players {
             }
         }
         let silent = self.silent_ones(&choice, &monitors, retry);
+        let elsewhere = |id: &str| {
+            let heard = |m: &&Monitor| m.id != id && !silent.contains(&m.id.as_str());
+            let heard = monitors.iter().filter(|m| !choice.muted && heard(m));
+            let paths = heard.filter_map(|m| choice.monitors.get(&m.id).cloned());
+            paths.collect()
+        };
         let changes = wishes.changes;
         for (id, keeper) in &mut wishes.keepers {
             if retry == Some(id) {
@@ -329,6 +374,7 @@ impl Players {
                     other_card: monitor.and_then(|m| m.other_card),
                     choice: choice.clone(),
                     silent: silent.contains(&id.as_str()),
+                    elsewhere: elsewhere(id),
                     retries: keeper.retries,
                     changes,
                 }));
@@ -390,7 +436,9 @@ impl Players {
             changes: 0,
             changed: false,
             attempt: Attempt::nothing(),
-            next: Instant::now(),
+            old: None,
+            taken: None,
+            free: [Instant::now(); 2],
         };
         tokio::spawn(async move {
             // Goes last, after the player.
@@ -432,7 +480,7 @@ impl Players {
 
     /// Takes the device for a player. If that can't be yet: from when on, or
     /// None while there is still one on it.
-    fn take<'a>(&self, device: &'a str) -> Result<Taken<'a>, Option<Instant>> {
+    fn take(&self, device: &str) -> Result<Taken, Option<Instant>> {
         let mut busy = None;
         self.0.devices.send_if_modified(|devices| {
             busy = devices
@@ -448,7 +496,7 @@ impl Players {
             Some(busy) => Err(busy),
             None => Ok(Taken {
                 players: self.clone(),
-                device,
+                device: device.into(),
             }),
         }
     }
@@ -470,23 +518,36 @@ struct Keeper {
     /// They have changed since it failed.
     changed: bool,
     attempt: Attempt,
-    /// Nothing is started before this, whatever it is and whatever device the
-    /// monitor has by then: the last player's helpers may still be there.
-    next: Instant,
+    /// What can still be seen while the next one loads.
+    old: Option<Old>,
+    /// The device, as long as there is a player on it: `old`, the next one or both.
+    taken: Option<Taken>,
+    /// By the place: nothing is started there before this, whatever it is and
+    /// whatever device the monitor has by then: the last player's helpers may still
+    /// be there. Without an old one that goes on, it is the same for both places.
+    free: [Instant; 2],
 }
 
-/// While a monitor's device is taken. When this is dropped, also by a panic, it
-/// is given back for a player after the `GAP`.
-struct Taken<'a> {
+/// A player that isn't what is wanted any more.
+struct Old {
+    player: Box<dyn Player>,
+    place: usize,
+    path: PathBuf,
+    heard: bool,
+}
+
+/// While a monitor's device is taken. When this is dropped, it is given back for a
+/// player after the `GAP`.
+struct Taken {
     players: Players,
-    device: &'a str,
+    device: String,
 }
 
-impl Drop for Taken<'_> {
+impl Drop for Taken {
     fn drop(&mut self) {
         let free = Instant::now() + GAP;
         self.players.0.devices.send_modify(|devices| {
-            devices.insert(self.device.into(), Some(free));
+            devices.insert(self.device.clone(), Some(free));
         });
     }
 }
@@ -511,12 +572,14 @@ struct Attempt {
 }
 
 impl Keeper {
-    /// A fault somewhere must not leave the monitor without a keeper. Whatever
-    /// ran is dropped by now. The next wish is a new try.
+    /// A fault somewhere must not leave the monitor without a keeper. The player
+    /// that was started last is dropped by now. The next wish is a new try.
     fn recover(&mut self, panic: &(dyn Any + Send)) {
         let text = panic.downcast_ref::<String>().map(String::as_str);
         let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
-        self.next = Instant::now() + GAP;
+        self.old = None;
+        self.taken = None;
+        self.free = [Instant::now() + GAP; 2];
         self.attempt = Attempt::nothing();
         let wish = self.wish.borrow().clone();
         let device = wish.as_ref().and_then(|wish| wish.device.as_deref());
@@ -538,18 +601,55 @@ impl Keeper {
             match wish {
                 Some(wish) => self.follow(wish).await,
                 None => {
+                    self.clear().await;
                     self.attempt = Attempt::nothing();
                     self.players.show(&self.id, None);
                     let _ = self.wish.changed().await;
                 }
             }
         }
+        self.clear().await;
         self.players.show(&self.id, None);
     }
 
+    /// Ends the old one, if there is one.
+    async fn end_old(&mut self) {
+        let Some(mut old) = self.old.take() else {
+            return;
+        };
+        let (code, how) = end(&mut *old.player).await;
+        self.has_ended(old.place, code, how);
+    }
+
+    /// The same if nothing takes its place. The device is free then.
+    async fn clear(&mut self) {
+        self.end_old().await;
+        if self.taken.take().is_some() {
+            self.free = [Instant::now() + GAP; 2];
+        }
+    }
+
+    fn has_ended(&mut self, place: usize, code: Option<i32>, how: &str) {
+        self.free[place] = Instant::now() + GAP;
+        let device = self.taken.as_ref().map_or("", |taken| &taken.device);
+        let code = code_text(code);
+        let line = format!("wallpaper player on {device} {how} ({code})");
+        self.players.log(&line);
+    }
+
+    /// Another monitor has the sound of the old one now.
+    fn lost_its_sound(&self, wish: &Wish) -> bool {
+        let old = self.old.as_ref().filter(|old| old.heard);
+        old.is_some_and(|old| wish.elsewhere.iter().any(|path| same_item(path, &old.path)))
+    }
+
     /// One step towards the wish. Returns when it is time for a new look at
-    /// everything, always without a player.
+    /// everything, always without a player but an old one.
     async fn follow(&mut self, wish: Wish) {
+        let moved = |taken: &Taken| Some(&taken.device) != wish.device.as_ref();
+        if self.taken.as_ref().is_some_and(moved) || self.lost_its_sound(&wish) {
+            self.clear().await;
+        }
         if self.retries != wish.retries {
             self.retries = wish.retries;
             self.attempt = Attempt::nothing();
@@ -601,6 +701,10 @@ impl Keeper {
             seen = look => seen,
         };
         let orders = orders(&seen, "", None, &wish.choice, false);
+        let hidden = |orders: &Orders| orders.args.iter().any(|arg| arg == READY_EVENT);
+        if !orders.as_ref().is_some_and(hidden) {
+            self.clear().await; // nothing can wait behind the old one
+        }
         let playable = orders.is_some();
         let orders = orders.unwrap_or_default();
         if self.attempt.path != wish.path || self.attempt.orders != orders {
@@ -628,19 +732,26 @@ impl Keeper {
             return;
         }
         self.show(&wish, State::Waiting);
-        let next = self.attempt.next.max(self.next);
+        // They take turns.
+        let place = self.old.as_ref().map_or(0, |old| 1 - old.place);
+        let next = self.attempt.next.max(self.free[place]);
         if next > Instant::now() {
             return self.wait_until(next).await;
         }
-        let mut devices = self.players.0.devices.subscribe();
-        match self.players.take(device) {
-            Ok(taken) => self.play(&wish, taken, &seen).await,
-            Err(Some(free)) => self.wait_until(free).await,
-            Err(None) => tokio::select! {
-                _ = devices.changed() => {}
-                _ = self.wish.changed() => {}
-            },
+        if self.taken.is_none() {
+            let mut devices = self.players.0.devices.subscribe();
+            match self.players.take(device) {
+                Ok(taken) => self.taken = Some(taken),
+                Err(Some(free)) => return self.wait_until(free).await,
+                Err(None) => {
+                    return tokio::select! {
+                        _ = devices.changed() => {}
+                        _ = self.wish.changed() => {}
+                    }
+                }
+            }
         }
+        self.play(&wish, device, place, &seen).await
     }
 
     /// Has it decided anew which monitor is heard.
@@ -658,12 +769,13 @@ impl Keeper {
     }
 
     /// Starts the attempt's player on the device and stays with it until it has
-    /// ended.
-    async fn play(&mut self, wish: &Wish, taken: Taken<'_>, seen: &Seen) {
-        let (players, device, item) = (self.players.clone(), taken.device, &seen.item);
+    /// ended, or is the old one. The one before ends with its first picture, or with
+    /// itself if there won't be one.
+    async fn play(&mut self, wish: &Wish, device: &str, place: usize, seen: &Seen) {
+        let (players, item) = (self.players.clone(), &seen.item);
         let orders = wish.orders(seen, device);
         let orders = orders.unwrap_or_default(); // it was just looked at
-        let started = players.0.host.start(&self.id, orders.clone()).await;
+        let started = players.0.host.start(&self.id, place, orders.clone()).await;
         let mut player = match started {
             Ok(player) => player,
             Err(e) => {
@@ -675,7 +787,7 @@ impl Keeper {
                         self.attempt.ended(Duration::ZERO, || why);
                     }
                 }
-                return;
+                return self.clear().await;
             }
         };
         let since = Instant::now();
@@ -697,12 +809,21 @@ impl Keeper {
             let line = "can't tell the graphics card of";
             players.log(&format!("{line} {device}: the one that saves power draws"));
         }
-        let mut shown = player.shown();
-        if shown.is_none() {
+        let mut stage = player.stage();
+        if stage.is_none() {
+            self.end_old().await;
             self.show(wish, State::Playing);
         }
+        let heard = wish.is_heard(item);
 
         let by_itself = loop {
+            // Two are not to be heard at once, and it may be before its picture.
+            let old_is_heard = self.old.as_ref().is_some_and(|old| old.heard);
+            let enough = if heard && old_is_heard {
+                Stage::Loaded
+            } else {
+                Stage::Shown
+            };
             tokio::select! {
                 biased;
                 code = player.wait() => break Some(code),
@@ -710,10 +831,17 @@ impl Keeper {
                     if changed.is_err() || !self.still_right(seen, &orders) {
                         break None;
                     }
+                    let now = self.wish.borrow().clone();
+                    if now.is_some_and(|now| self.lost_its_sound(&now)) {
+                        self.end_old().await;
+                    }
                 }
-                () = first_picture(&mut shown) => {
-                    shown = None;
-                    self.show(wish, State::Playing);
+                () = reaches(enough, &mut stage) => {
+                    self.end_old().await;
+                    if enough == Stage::Shown {
+                        stage = None;
+                        self.show(wish, State::Playing);
+                    }
                 }
             }
         };
@@ -722,32 +850,40 @@ impl Keeper {
             self.attempt.quick = TRIES - 1;
         }
         // The picture may have come just as it ended.
-        let unseen = shown.is_some_and(|shown| !*shown.borrow());
+        let unseen = stage.is_some_and(|stage| *stage.borrow() != Stage::Shown);
         // Without a picture, the time it took doesn't make it one that works.
         let ran = if unseen {
             Duration::ZERO
         } else {
             since.elapsed()
         };
-        let (code, how) = match by_itself {
-            Some(code) => (code, "ended by itself"),
-            None => {
-                player.kill();
-                (player.wait().await, "ended")
-            }
-        };
-        self.next = Instant::now() + GAP;
-        let code_text = code.map_or("no code".into(), |code| format!("code {code}"));
-        players.log(&format!("wallpaper player on {device} {how} ({code_text})"));
         self.attempt.ran(ran);
-        if by_itself.is_some() {
-            self.show(wish, State::Waiting); // also if that was the last try
-            self.attempt.ended(ran, || {
-                player
-                    .why()
-                    .unwrap_or_else(|| format!("The wallpaper player stopped ({code_text})."))
+        let Some(code) = by_itself else {
+            if unseen {
+                let (code, how) = end(&mut *player).await;
+                self.has_ended(place, code, how);
+                if self.old.is_none() {
+                    self.clear().await;
+                }
+                return;
+            }
+            // `follow` ends it if nothing can take its place.
+            self.end_old().await;
+            self.old = Some(Old {
+                player,
+                place,
+                path: wish.path.clone(),
+                heard,
             });
-        }
+            return;
+        };
+        self.has_ended(place, code, "ended by itself");
+        self.show(wish, State::Waiting); // also if that was the last try
+        self.attempt.ended(ran, || {
+            let stopped = || format!("The wallpaper player stopped ({}).", code_text(code));
+            player.why().unwrap_or_else(stopped)
+        });
+        self.clear().await;
     }
 
     /// Whether the running player is what is wanted now. Doesn't look at the
@@ -826,6 +962,10 @@ impl Attempt {
             }
         }
     }
+}
+
+fn code_text(code: Option<i32>) -> String {
+    code.map_or("no code".into(), |code| format!("code {code}"))
 }
 
 /// Those that the player draws itself. Unless it is told otherwise, it does so on
@@ -965,6 +1105,7 @@ mod tests {
     /// One player, from its start to its end.
     struct Life {
         monitor: String,
+        place: usize,
         device: String,
         args: Vec<String>,
         settings: String,
@@ -972,11 +1113,12 @@ mod tests {
         /// The code, once it has ended.
         ended: watch::Sender<Option<Option<i32>>>,
         ended_at: Mutex<Option<Instant>>,
+        /// It didn't end by itself.
+        killed: Mutex<bool>,
         why: Option<String>,
         /// How long it takes to end when it is killed.
         dying: Duration,
-        /// Whether its first picture is there.
-        shown: watch::Sender<bool>,
+        stage: watch::Sender<Stage>,
         hopeless: bool,
     }
 
@@ -1017,6 +1159,7 @@ mod tests {
         fn kill(&mut self) {
             self.reach("kill");
             let life = self.life.clone();
+            *lock(&life.killed) |= life.runs();
             if life.dying.is_zero() {
                 return life.end(Some(1));
             }
@@ -1031,10 +1174,10 @@ mod tests {
             self.life.why.clone()
         }
 
-        fn shown(&self) -> Option<watch::Receiver<bool>> {
-            let shown = self.life.shown.subscribe();
-            let already = *shown.borrow();
-            (!already).then_some(shown)
+        fn stage(&self) -> Option<watch::Receiver<Stage>> {
+            let stage = self.life.stage.subscribe();
+            let already = *stage.borrow() == Stage::Shown;
+            (!already).then_some(stage)
         }
 
         fn hopeless(&self) -> bool {
@@ -1044,6 +1187,7 @@ mod tests {
 
     impl Drop for FakePlayer {
         fn drop(&mut self) {
+            *lock(&self.life.killed) |= self.life.runs();
             self.life.end(None);
         }
     }
@@ -1097,17 +1241,38 @@ mod tests {
             lock(&self.engine).clone()
         }
 
-        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+        async fn start(
+            &self,
+            monitor: &str,
+            place: usize,
+            orders: Orders,
+        ) -> Result<Box<dyn Player>, HostError> {
             let Orders { args, settings } = orders;
             let args: Vec<String> = args.iter().map(|a| a.to_str().unwrap().into()).collect();
             let at = args.iter().position(|a| a == "--monitor").unwrap();
             let device = args[at + 1].clone();
             self.reach("start");
             let lives = lock(&self.lives).clone();
-            let before = |l: &&Arc<Life>| l.device == device || l.monitor == monitor;
-            for life in lives.iter().filter(before) {
-                let gap = lock(&life.ended_at).map(|at| at.elapsed());
-                if gap.is_none_or(|gap| gap < ms(500)) {
+            let near = |l: &&Arc<Life>| l.device == device || l.monitor == monitor;
+            let (running, over): (Vec<_>, Vec<_>) =
+                lives.iter().filter(near).partition(|l| l.runs());
+            // Only one that hides its window may start beside another: the one it is to
+            // replace, which must be seen and have another folder.
+            let hidden = args.iter().any(|arg| arg == READY_EVENT);
+            let replaced = |l: &Life| {
+                let seen = *l.stage.borrow() == Stage::Shown;
+                hidden && seen && l.device == device && l.monitor == monitor && l.place != place
+            };
+            if running.len() > 1 || running.iter().any(|l| !replaced(l)) {
+                let wrong = format!("{monitor} on {device} beside {}", running.len());
+                lock(&self.wrong).push(wrong);
+            }
+            let same_place = |l: &Life| l.monitor == monitor && l.place == place;
+            for life in over {
+                let gap = lock(&life.ended_at).unwrap().elapsed();
+                // An old one may end by itself just as the next one starts.
+                let known = running.is_empty() && *lock(&life.killed);
+                if gap < ms(500) && (known || same_place(life)) {
                     let wrong = format!("{monitor} on {device} {gap:?} after the last one");
                     lock(&self.wrong).push(wrong);
                 }
@@ -1120,15 +1285,21 @@ mod tests {
             }
             let life = Arc::new(Life {
                 monitor: monitor.into(),
+                place,
                 device,
                 args,
                 settings,
                 started: Instant::now(),
                 ended: watch::Sender::new(None),
                 ended_at: Mutex::default(),
+                killed: Mutex::default(),
                 why: lock(&self.why).clone(),
                 dying: *lock(&self.dying),
-                shown: watch::Sender::new(!*lock(&self.slow)),
+                stage: watch::Sender::new(if hidden && *lock(&self.slow) {
+                    Stage::Loading
+                } else {
+                    Stage::Shown
+                }),
                 hopeless: *lock(&self.hopeless),
             });
             lock(&self.lives).push(life.clone());
@@ -1222,6 +1393,20 @@ mod tests {
         async fn apply(&self) {
             self.players.apply().await;
             sleep(secs(1)).await;
+        }
+
+        /// Has the monitor play the first one and then load the other, which shows
+        /// nothing yet. Gives the players of both.
+        async fn replace(&self, monitor: &str, first: &Path, next: &Path) -> [Arc<Life>; 2] {
+            *lock(&self.host.slow) = false;
+            self.pick(monitor, Some(first));
+            self.players.begin().await;
+            sleep(secs(1)).await;
+            let old = self.last(monitor);
+            *lock(&self.host.slow) = true;
+            self.pick(monitor, Some(next));
+            self.apply().await;
+            [old, self.last(monitor)]
         }
 
         async fn begin(&self) {
@@ -1831,7 +2016,7 @@ mod tests {
         sleep(secs(60)).await;
         assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("waiting", 1));
         assert!(rig.events.try_recv().is_err());
-        rig.last("a").shown.send_replace(true);
+        rig.last("a").stage.send_replace(Stage::Shown);
         sleep(ms(10)).await;
         assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("playing", 1));
         rig.apply().await;
@@ -1863,7 +2048,7 @@ mod tests {
         // Its picture may come just as it ends.
         rig.players.retry("a").await;
         sleep(secs(40)).await;
-        rig.last("a").shown.send_replace(true);
+        rig.last("a").stage.send_replace(Stage::Shown);
         assert_eq!(rig.comes_back("a", 7).await, Some(2));
     }
 
@@ -1885,7 +2070,7 @@ mod tests {
         rig.players.retry("a").await;
         sleep(secs(1)).await;
         assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("waiting", 2));
-        rig.last("a").shown.send_replace(true);
+        rig.last("a").stage.send_replace(Stage::Shown);
         sleep(secs(1)).await;
         assert_eq!(rig.state("a"), "playing");
     }
@@ -2480,7 +2665,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn nothing_plays_while_a_drive_does_not_answer() {
+    async fn nothing_new_plays_while_a_drive_does_not_answer() {
         for how in ["changed", "ended", "ended for the third time"] {
             let rig = Rig::new(&["a"]);
             rig.pick("a", Some(&rig.file("rain.mp4")));
@@ -2499,8 +2684,12 @@ mod tests {
                 rig.last("a").end(Some(7));
             }
             until("the look", || lock(&rig.host.looking).is_none()).await;
-            assert_eq!(rig.running(), 0);
-            assert_eq!(rig.state("a"), "waiting", "{how}");
+            // What played before a change goes on.
+            assert_eq!(rig.running(), usize::from(how == "changed"));
+            assert_eq!(
+                (rig.state("a").as_str(), rig.starts("a") % 2),
+                ("waiting", 1)
+            );
             drop(answer);
         }
     }
@@ -2836,6 +3025,591 @@ mod tests {
             }
             tokio::task::yield_now().await;
             assert_eq!(rig.running(), 0);
+        }
+    }
+
+    // ---------- one replaces another ----------
+
+    #[tokio::test(start_paused = true)]
+    async fn the_old_one_stays_until_the_next_one_shows_its_first_picture() {
+        let rig = Rig::new(&["a"]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let own = json!({"rain": {"type": "bool", "value": true}});
+        let project = json!({"type": "scene", "file": "scene.pkg", "general": {"properties": own}});
+        rig.project("1", project);
+        rig.pick("a", Some(&scene));
+        rig.begin().await;
+        *lock(&rig.host.slow) = true;
+        let (page, sea) = (rig.item("2", "web", "index.html"), rig.file("sea.png"));
+        let waves = rig.file("waves.gif");
+        let cat = rig.item("3", "live2d", "cat.model3.json");
+        let look = Look::from_json(&json!({"own": {"rain": false}}));
+        type Change<'a> = Box<dyn FnOnce(&mut Choice) + 'a>;
+        let show = |path: &PathBuf| -> Change {
+            let path = path.clone();
+            Box::new(move |c| drop(c.monitors.insert("a".into(), path)))
+        };
+        let changes: [(&str, Change); 10] = [
+            ("fps", Box::new(|c| c.fps = 15)),
+            ("mute", Box::new(|c| c.muted = false)),
+            ("volume", Box::new(|c| c.volume = 80)),
+            ("pause", Box::new(|c| c.pause = false)),
+            ("look", Box::new(|c| c.change_look(&scene, |l| *l = look))),
+            ("page", show(&page)),
+            ("picture", show(&sea)),
+            ("GIF", show(&waves)),
+            ("Live2D", show(&cat)),
+            ("scene", show(&scene)),
+        ];
+        let replaced = async |what: &str, old: Arc<Life>| {
+            for _ in 0..2 {
+                let new = rig.last("a");
+                assert!(old.runs() && new.runs(), "{what}");
+                assert_eq!(
+                    (rig.running(), rig.state("a").as_str()),
+                    (2, "waiting"),
+                    "{what}"
+                );
+                assert_eq!(old.place + new.place, 1);
+                sleep(secs(60)).await;
+            }
+            let new = rig.last("a");
+            let shown = Instant::now();
+            new.stage.send_replace(Stage::Shown);
+            sleep(ms(10)).await;
+            assert_eq!(
+                (rig.running(), rig.state("a").as_str()),
+                (1, "playing"),
+                "{what}"
+            );
+            assert!(new.runs());
+            assert!(lock(&old.ended_at).unwrap() - shown < ms(5), "{what}");
+        };
+        let mut starts = 1;
+        for (what, change) in changes {
+            let old = rig.last("a");
+            rig.change(change).await;
+            starts += 1;
+            assert_eq!(rig.starts("a"), starts, "{what}");
+            replaced(what, old).await;
+        }
+        let old = rig.last("a");
+        *lock(&rig.host.monitors) = vec![on_card("a", 1, Some(true))];
+        rig.apply().await;
+        replaced("graphics card", old).await;
+        assert_eq!(rig.starts("a"), starts + 1);
+        let log = rig.log();
+        let last: Vec<_> = log.lines().rev().take(2).collect();
+        assert!(last[1].contains("started on") && last[0].ends_with("DISPLAY1 ended (code 1)"));
+    }
+
+    /// mpv can stop for good in a window that is hidden at first.
+    #[tokio::test(start_paused = true)]
+    async fn before_a_video_the_old_one_ends() {
+        let rig = Rig::new(&["a"]);
+        *lock(&rig.host.dying) = ms(300);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let [old, video] = rig.replace("a", &scene, &rig.file("rain.mp4")).await;
+        let ended = lock(&old.ended_at).unwrap();
+        assert_eq!((video.started - ended).as_millis() / 10, 50);
+        assert_eq!((video.place, rig.running()), (0, 1));
+
+        // A video itself can wait for the next one.
+        video.stage.send_replace(Stage::Shown);
+        rig.pick("a", Some(&scene));
+        rig.apply().await;
+        assert!(video.runs() && rig.last("a").runs() && rig.running() == 2);
+        rig.last("a").stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        assert_eq!((video.runs(), rig.state("a").as_str()), (false, "playing"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_the_next_one_comes_to_nothing_the_old_one_ends_too() {
+        let failed = |why: &str| HostError::Failed(why.into());
+        for how in [
+            "refused",
+            "no desktop",
+            "ended",
+            "given up",
+            "gone",
+            "no program",
+        ] {
+            let rig = Rig::new(&["a"]);
+            let (scene, next) = (
+                rig.item("1", "scene", "scene.pkg"),
+                rig.item("2", "web", "a.html"),
+            );
+            let game = rig.item("3", "application", "game.exe");
+            rig.pick("a", Some(&scene));
+            rig.begin().await;
+            let old = rig.last("a");
+            (*lock(&rig.host.slow), *lock(&rig.host.hopeless)) = (true, how == "given up");
+            *lock(&rig.host.why) = Some("Can't draw it.".into());
+            match how {
+                "refused" => lock(&rig.host.refusals).push_back(failed("No.")),
+                "no desktop" => lock(&rig.host.refusals).push_back(HostError::NotYet),
+                "gone" => fs::remove_dir_all(&next).unwrap(),
+                _ => {}
+            }
+            rig.pick("a", Some(if how == "no program" { &game } else { &next }));
+            rig.apply().await;
+            if matches!(how, "ended" | "given up") {
+                // However long it took.
+                sleep(secs(100)).await;
+                assert!(old.runs() && rig.running() == 2, "{how}");
+                rig.last("a").end(Some(7));
+                sleep(ms(10)).await;
+            }
+            assert_eq!(rig.running(), 0, "{how}");
+            match how {
+                "given up" => assert_eq!(rig.error("a"), "Can't draw it."),
+                "gone" => assert!(rig.error("a").contains("is gone")),
+                "no program" => assert!(rig.error("a").contains("is a program")),
+                _ => {
+                    assert_eq!(rig.state("a"), "waiting", "{how}");
+                    sleep(secs(3)).await;
+                    let next = rig.last("a");
+                    assert_eq!((rig.running(), next.place), (1, 0), "{how}");
+                    assert!(next.runs() && !old.runs(), "{how}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_many_changes_the_last_replaces_the_oldest() {
+        let rig = Rig::new(&["a"]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let files: Vec<PathBuf> = (0..30).map(|n| rig.file(&format!("{n}.png"))).collect();
+        (*lock(&rig.host.dying), *lock(&rig.host.starting)) = (ms(200), ms(300));
+        let [old, mut last] = rig.replace("a", &scene, &files[0]).await;
+        // Slowly, so that each one starts, and then fast.
+        for (n, file) in files.iter().enumerate().skip(1) {
+            rig.pick("a", Some(file));
+            rig.players.apply().await;
+            sleep(ms(if n < 5 { 1500 } else { 70 })).await;
+            assert!(old.runs() && rig.running() <= 2, "{n}");
+            assert_eq!(rig.state("a"), "waiting");
+            if n < 5 {
+                assert!(!last.runs());
+                last = rig.last("a");
+                assert!(last.runs() && last.args[1] == file.to_str().unwrap());
+            }
+        }
+        sleep(secs(2)).await;
+        let last = rig.last("a");
+        assert_eq!(last.args[1], files[29].to_str().unwrap());
+        assert!(old.runs() && last.runs() && rig.running() == 2);
+        assert!(rig.starts("a") < 15, "{}", rig.starts("a"));
+        last.stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        assert_eq!((rig.running(), last.runs()), (1, true));
+        assert_eq!(rig.state("a"), "playing");
+    }
+
+    /// Its folder must be free again, and what plays goes on until then.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_is_used_again_half_a_second_after_its_player_ended() {
+        let rig = Rig::new(&["a"]);
+        let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+        let [first, second] = rig.replace("a", &sea, &sky).await;
+        second.stage.send_replace(Stage::Shown);
+        sleep(ms(100)).await;
+        assert!(!first.runs());
+        rig.pick("a", Some(&sea));
+        rig.apply().await;
+        let third = rig.last("a");
+        let gap = third.started - lock(&first.ended_at).unwrap();
+        assert_eq!((gap.as_millis() / 10, third.place), (50, first.place));
+        assert!(second.runs() && third.runs());
+
+        // With nothing left it begins at the first place, where the most is stored.
+        rig.pick("a", None);
+        rig.apply().await;
+        assert_eq!((rig.running(), rig.state("a").as_str()), (0, "none"));
+        rig.pick("a", Some(&sea));
+        rig.apply().await;
+        assert_eq!((rig.running(), rig.last("a").place), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_end_with_what_they_are_for() {
+        for when in ["looking", "starting", "loading"] {
+            for how in ["stop", "unpicked", "unplugged", "another device"] {
+                let rig = Rig::new(&["a"]);
+                rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+                rig.begin().await;
+                let old = rig.last("a");
+                *lock(&rig.host.slow) = true;
+                let (answer, looking) = mpsc::channel();
+                match when {
+                    "looking" => *lock(&rig.host.looking) = Some(looking),
+                    "starting" => *lock(&rig.host.starting) = secs(3),
+                    _ => {}
+                }
+                rig.pick("a", Some(&rig.file("sea.png")));
+                rig.players.apply().await;
+                if when == "looking" {
+                    until("the look", || lock(&rig.host.looking).is_none()).await;
+                } else {
+                    sleep(secs(1)).await;
+                }
+                assert!(old.runs(), "{when}, {how}");
+                assert_eq!(rig.running(), if when == "loading" { 2 } else { 1 });
+                match how {
+                    "stop" => {
+                        rig.players.stop().await;
+                        assert_eq!(rig.running(), 0, "{when}");
+                    }
+                    "unpicked" => rig.pick("a", None),
+                    "unplugged" => lock(&rig.host.monitors).clear(),
+                    _ => *lock(&rig.host.monitors) = vec![monitor("a", 3)],
+                }
+                rig.players.apply().await;
+                // The clock stands still until that is answered.
+                drop(answer);
+                sleep(secs(10)).await;
+                assert!(!old.runs(), "{when}, {how}");
+                let last = rig.last("a");
+                match how {
+                    "another device" => {
+                        assert!(last.runs() && last.device.ends_with('3'), "{when}");
+                        assert_eq!((rig.running(), last.place), (1, 0), "{when}");
+                    }
+                    "unplugged" => {
+                        assert_eq!((rig.running(), rig.state("a").as_str()), (0, "waiting"))
+                    }
+                    _ => assert_eq!((rig.running(), rig.state("a").as_str()), (0, "none")),
+                }
+            }
+        }
+    }
+
+    /// All orders of these.
+    fn orders_of(events: &[&'static str]) -> Vec<Vec<&'static str>> {
+        if events.is_empty() {
+            return vec![Vec::new()];
+        }
+        let with_first = |n: usize| {
+            let (first, mut rest) = (events[n], events.to_vec());
+            rest.remove(n);
+            let all = orders_of(&rest).into_iter();
+            all.map(move |order| [vec![first], order].concat())
+        };
+        (0..events.len()).flat_map(with_first).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_an_end_a_change_and_a_stop_can_come_in_any_order() {
+        let with_stop = orders_of(&["picture", "end", "change", "stop"]);
+        let without = orders_of(&["picture", "end", "change"]);
+        assert_eq!((with_stop.len(), without.len()), (24, 6));
+        for order in with_stop.iter().chain(&without) {
+            // At once, so that the keeper finds several together, or one by one: while
+            // it still ends a player, and after that.
+            for pause in [None, Some(ms(10)), Some(ms(300)), Some(ms(1500))] {
+                let rig = Rig::new(&["a"]);
+                let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+                *lock(&rig.host.dying) = ms(100);
+                let [old, new] = rig
+                    .replace("a", &sea, &rig.item("1", "web", "a.html"))
+                    .await;
+                assert!(old.runs() && new.runs());
+                let mut stop = None;
+                for event in order {
+                    match *event {
+                        "picture" => drop(new.stage.send_replace(Stage::Shown)),
+                        "end" => new.end(Some(7)),
+                        "change" => {
+                            rig.pick("a", Some(&sky));
+                            rig.players.apply().await;
+                        }
+                        _ => {
+                            let players = rig.players.clone();
+                            stop = Some(tokio::spawn(async move { players.stop().await }));
+                        }
+                    }
+                    if let Some(pause) = pause {
+                        sleep(pause).await;
+                    }
+                }
+                let case = format!("{order:?} {pause:?}");
+                if let Some(stop) = stop {
+                    stop.await.unwrap();
+                    assert_eq!(rig.running(), 0, "{case}");
+                    let starts = rig.starts("a");
+                    sleep(HOUR).await;
+                    assert_eq!((rig.running(), rig.starts("a")), (0, starts), "{case}");
+                    assert_eq!(rig.state("a"), "none", "{case}");
+                    continue;
+                }
+                sleep(secs(5)).await;
+                let last = rig.last("a");
+                assert!(
+                    last.runs() && last.args[1] == sky.to_str().unwrap(),
+                    "{case}"
+                );
+                assert_eq!(rig.state("a"), "waiting", "{case}");
+                assert!(!new.runs(), "{case}");
+                if pause.is_some() {
+                    // Nothing of the one in between came before the change.
+                    assert_eq!(old.runs(), order[0] == "change", "{case}");
+                }
+                last.stage.send_replace(Stage::Shown);
+                sleep(secs(1)).await;
+                assert_eq!((rig.running(), last.runs()), (1, true), "{case}");
+                assert_eq!(rig.state("a"), "playing", "{case}");
+            }
+        }
+    }
+
+    /// The fake host tells of three on a monitor, of two that share a folder, and of
+    /// one that comes too soon after another.
+    #[tokio::test(start_paused = true)]
+    async fn whatever_happens_the_last_wish_plays_alone() {
+        for seed in 0..40_u64 {
+            let rig = Rig::new(&["a", "b"]);
+            let items = [
+                rig.item("1", "scene", "scene.pkg"),
+                rig.item("2", "web", "a.html"),
+                rig.file("rain.mp4"),
+                rig.file("sea.png"),
+            ];
+            let mut state = seed;
+            let mut dice = |sides: u64| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) % sides
+            };
+            *lock(&rig.host.dying) = ms(dice(3) * 150);
+            *lock(&rig.host.starting) = ms(dice(3) * 200);
+            rig.set(|c| c.muted = seed % 2 == 0);
+            rig.players.begin().await;
+            let mut last = [0, 0];
+            for _ in 0..25 {
+                *lock(&rig.host.slow) = dice(4) > 0;
+                let n = dice(2) as usize;
+                let id = ["a", "b"][n];
+                let lives = lock(&rig.host.lives).clone();
+                let player = lives.iter().rfind(|l| l.monitor == id);
+                match (dice(7), player) {
+                    (0..=2, _) => {
+                        last[n] = dice(4) as usize;
+                        rig.pick(id, Some(&items[last[n]]));
+                    }
+                    (3, _) => rig.set(|c| c.fps = [15, 30, 60][dice(3) as usize]),
+                    (4, Some(player)) => player
+                        .stage
+                        .send_modify(|now| *now = (*now).max(Stage::Loaded)),
+                    (5, Some(player)) => drop(player.stage.send_replace(Stage::Shown)),
+                    (6, Some(player)) => player.end(Some(7)),
+                    _ => {}
+                }
+                rig.players.apply().await;
+                sleep(ms([0, 0, 40, 300, 900][dice(5) as usize])).await;
+            }
+            rig.pick("a", Some(&items[last[0]]));
+            rig.pick("b", Some(&items[last[1]]));
+            *lock(&rig.host.slow) = false;
+            for id in ["a", "b"] {
+                rig.players.retry(id).await;
+            }
+            // Those that wait for their first picture get it.
+            for _ in 0..2 {
+                sleep(secs(70)).await;
+                for life in lock(&rig.host.lives).iter().filter(|l| l.runs()) {
+                    life.stage.send_replace(Stage::Shown);
+                }
+            }
+            sleep(secs(1)).await;
+            assert_eq!(*lock(&rig.host.wrong), Vec::<String>::new(), "{seed}");
+            assert_eq!(rig.running(), 2, "{seed}");
+            for (id, n) in [("a", last[0]), ("b", last[1])] {
+                assert!(rig.last(id).runs(), "{seed}");
+                assert_eq!(rig.last(id).args[1], items[n].to_str().unwrap(), "{seed}");
+                assert_eq!(rig.state(id), "playing", "{seed}");
+            }
+            rig.players.stop().await;
+            assert_eq!(rig.running(), 0, "{seed}");
+        }
+    }
+
+    /// A scene or a page is heard before it shows a picture.
+    #[tokio::test(start_paused = true)]
+    async fn the_old_ones_sound_ends_where_that_of_the_next_begins() {
+        let quiet = |c: &mut Choice| c.muted = true;
+        let loud = |c: &mut Choice| (c.muted, c.volume) = (false, 40);
+        let at_zero = |c: &mut Choice| (c.muted, c.volume) = (false, 0);
+        type Set<'a> = &'a dyn Fn(&mut Choice);
+        // What there is first and next, and whether the old one stays once the next is
+        // loaded.
+        let cases: [(&str, Set, &str, Set, bool); 10] = [
+            ("scene", &loud, "web", &loud, false),
+            ("web", &loud, "scene", &loud, false),
+            ("video", &loud, "scene", &loud, false),
+            (
+                "scene",
+                &loud,
+                "scene",
+                &|c: &mut Choice| c.volume = 41,
+                false,
+            ),
+            ("scene", &loud, "scene", &quiet, true),
+            ("scene", &quiet, "scene", &loud, true),
+            ("scene", &at_zero, "web", &at_zero, true),
+            ("scene", &loud, "image", &loud, true),
+            ("image", &loud, "scene", &loud, true),
+            (
+                "live2d",
+                &loud,
+                "live2d",
+                &|c: &mut Choice| c.fps = 15,
+                true,
+            ),
+        ];
+        for (n, (first, set_first, next, set_next, stays)) in cases.into_iter().enumerate() {
+            let rig = Rig::new(&["a"]);
+            let one = |kind: &str| match kind {
+                "image" => rig.file("sea.png"),
+                "video" => rig.file("rain.mp4"),
+                "live2d" => rig.item(kind, kind, "cat.model3.json"),
+                kind => rig.item(kind, kind, "a.html"),
+            };
+            rig.pick("a", Some(&one(first)));
+            rig.set(set_first);
+            rig.begin().await;
+            let old = rig.last("a");
+            *lock(&rig.host.slow) = true;
+            rig.pick("a", Some(&one(next)));
+            rig.change(set_next).await;
+            let new = rig.last("a");
+            assert!(old.runs() && new.runs() && rig.running() == 2, "{n}");
+            new.stage.send_replace(Stage::Loaded);
+            sleep(secs(1)).await;
+            assert_eq!((old.runs(), new.runs()), (stays, true), "{n}");
+            assert_eq!(rig.state("a"), "waiting", "{n}");
+            new.stage.send_replace(Stage::Shown);
+            sleep(secs(1)).await;
+            assert_eq!((old.runs(), new.runs()), (false, true), "{n}");
+            assert_eq!(
+                (rig.state("a").as_str(), rig.starts("a")),
+                ("playing", 2),
+                "{n}"
+            );
+        }
+    }
+
+    /// Two monitors with the same wallpaper have its sound once, also while one of
+    /// them gets another.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_one_does_not_keep_a_sound_that_another_monitor_has_now() {
+        let rig = Rig::new(&["a", "b"]);
+        let (scene, page) = (
+            rig.item("1", "scene", "scene.pkg"),
+            rig.item("2", "web", "a.html"),
+        );
+        rig.pick("a", Some(&scene));
+        rig.pick("b", Some(&scene));
+        rig.set(|c| c.muted = false);
+        rig.begin().await;
+        let silent = |life: &Life| life.args.iter().any(|arg| arg == "--mute");
+        let (a, b) = (rig.last("a"), rig.last("b"));
+        assert_eq!((silent(&a), silent(&b)), (false, true));
+        // Nobody else has it: it stays.
+        *lock(&rig.host.slow) = true;
+        rig.change(|c| c.fps = 15).await;
+        assert!(a.runs() && b.runs() && rig.running() == 4);
+        for id in ["a", "b"] {
+            rig.last(id).stage.send_replace(Stage::Shown);
+        }
+        sleep(secs(1)).await;
+        let (a, b) = (rig.last("a"), rig.last("b"));
+        assert_eq!((rig.running(), silent(&a), silent(&b)), (2, false, true));
+
+        // The other one has it from now on. Its own old one had none.
+        rig.pick("a", Some(&page));
+        rig.apply().await;
+        assert!(!a.runs() && b.runs() && rig.last("a").runs() && !silent(&rig.last("b")));
+        assert_eq!(rig.running(), 3);
+        for id in ["a", "b"] {
+            rig.last(id).stage.send_replace(Stage::Shown);
+        }
+        sleep(secs(1)).await;
+
+        // While the next one is loading already, which goes on.
+        rig.pick("b", Some(&page));
+        rig.apply().await;
+        rig.last("b").stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        rig.pick("a", Some(&rig.file("sea.png")));
+        rig.pick("b", Some(&rig.file("sky.png")));
+        rig.apply().await;
+        let old = lock(&rig.host.lives).clone();
+        let next = rig.last("a");
+        let old = old
+            .iter()
+            .rfind(|l| l.monitor == "a" && l.args[0] == "run-web");
+        assert!(old.unwrap().runs() && next.runs());
+        rig.pick("b", Some(&page));
+        rig.apply().await;
+        assert!(!old.unwrap().runs() && next.runs());
+        assert_eq!(rig.state("a"), "waiting");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_one_may_end_by_itself_while_the_next_one_loads() {
+        let rig = Rig::new(&["a"]);
+        let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+        let [old, new] = rig.replace("a", &sea, &sky).await;
+        old.end(Some(9));
+        rig.apply().await;
+        assert!(new.runs() && rig.running() == 1);
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("waiting", 2));
+        new.stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("playing", 2));
+        let log = rig.log();
+        assert!(log.contains("DISPLAY1 ended by itself (code 9)"), "{log}");
+        // It is no failure of the one that plays.
+        assert_eq!(rig.comes_back("a", 7).await, Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_panic_neither_of_the_two_is_left() {
+        for place in ["engine", "start", "wait", "kill", "kill of the old one"] {
+            let rig = Rig::new(&["a"]);
+            if place == "kill of the old one" {
+                *lock(&rig.host.panics) = Some("kill");
+            }
+            rig.pick("a", Some(&rig.file("sea.png")));
+            rig.begin().await;
+            assert_eq!(rig.state("a"), "playing");
+            *lock(&rig.host.slow) = true;
+            if place != "kill of the old one" {
+                *lock(&rig.host.panics) = Some(place);
+            }
+            rig.pick("a", Some(&rig.file("sky.png")));
+            rig.apply().await;
+            match place {
+                "kill" => rig.change(|c| c.pause = false).await,
+                "kill of the old one" => {
+                    assert_eq!(rig.running(), 2);
+                    rig.last("a").stage.send_replace(Stage::Shown);
+                    sleep(secs(1)).await;
+                }
+                _ => {}
+            }
+            assert!(rig.error("a").contains("RGB Studio"), "{place}");
+            assert_eq!(rig.running(), 0, "{place}");
+            *lock(&rig.host.slow) = false;
+            rig.apply().await;
+            assert_eq!(
+                (rig.state("a").as_str(), rig.running()),
+                ("playing", 1),
+                "{place}"
+            );
         }
     }
 }
