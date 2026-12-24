@@ -37,8 +37,10 @@ const TOO_SLOW: &str = "Steam took too long to answer.";
 const TOO_MANY: &str = "Steam says there were too many requests. Try again in a minute.";
 const DIFFERENT: &str =
     "Steam's Workshop page isn't what RGB Studio expects, so it can't be shown here.";
-const NOT_CHOSEN: &str =
-    "The age rating of this one isn't among those you have chosen, so it isn't shown.";
+/// The page of 1.4.0 has no other choice of ratings.
+const NOT_FOR_ALL: &str =
+    "This one isn't rated for everyone. Switch on \"Show adult content\" to see it.";
+const NOT_RATED: &str = "This one has no age rating. Choose all under \"Age rating\" to see it.";
 const REPLACED: &str = "Something else was searched for since.";
 const NO_ITEM: &str = "This isn't the number of a Workshop item.";
 const NOT_OPENED: &str = "Windows took too long to open Steam.";
@@ -145,8 +147,9 @@ impl Workshop {
 
     /// A page of what the page searches for.
     pub async fn browse(&self, query: &Value) -> Value {
+        let has_switch = query["adult"].is_boolean() && !query["ratings"].is_array();
         let query = query_of(query);
-        let page = match self.page(&query).await {
+        let page = match self.page(&query, has_switch).await {
             Ok(page) => page,
             Err(trouble) => {
                 let Trouble {
@@ -184,15 +187,19 @@ impl Workshop {
         })
     }
 
-    async fn page(&self, query: &Query) -> Result<Arc<Page>, Trouble> {
+    /// `has_switch`: whoever asks has "Show adult content", and no ratings.
+    async fn page(&self, query: &Query, has_switch: bool) -> Result<Arc<Page>, Trouble> {
         let ask = query.ask();
         let page = self.answer(query, &ask).await?;
         // In a list they are left out already.
-        let one = matches!(ask, Ask::Item(..));
-        if one && !page.items.iter().all(|item| item.is_rated(&query.ratings)) {
-            return Err(Trouble::new(NOT_CHOSEN, None));
+        let hidden = |item: &&Found| !item.is_rated(&query.ratings);
+        match page.items.iter().find(hidden) {
+            Some(item) if matches!(ask, Ask::Item(..)) => {
+                let text = not_shown(&item.ratings, has_switch);
+                Err(Trouble::new(&text, None))
+            }
+            _ => Ok(page),
         }
-        Ok(page)
     }
 
     /// A kept one, or Steam's. Steam is asked one thing at a time, and what nobody
@@ -223,8 +230,14 @@ impl Workshop {
         *last = Some(Instant::now());
         let answer = answer.map_err(|_| Trouble::new(TOO_SLOW, None))??;
         let mut page = read(ask, query.page, answer).await?;
+        let before = page.items.len();
         if matches!(ask, Ask::List(_)) {
-            page = as_rated(page, &query.ratings)?;
+            let others = keep_rated(&mut page, &query.ratings);
+            if page.items.is_empty() && others {
+                let ratings = query.ratings.join(" or ");
+                let line = format!("workshop: none of Steam's {before} items is rated {ratings}");
+                self.log(line).await;
+            }
         }
         let page = Arc::new(page);
         self.keep(ask, &page);
@@ -483,17 +496,29 @@ async fn read(ask: &Ask, asked: u32, answer: Vec<u8>) -> Result<Page, Trouble> {
     read.await.map_err(|e| Trouble::new(DIFFERENT, e))?
 }
 
-/// Leaves out of a list what isn't rated as it was asked for. Steam was asked for
-/// no others, but one day it may not take notice of that any more.
-fn as_rated(mut page: Page, ratings: &[&str]) -> Result<Page, Trouble> {
-    let before = page.items.len();
-    page.items.retain(|item| item.is_rated(ratings));
-    if page.items.is_empty() && before > 0 {
-        let ratings = ratings.join(" or ");
-        let details = format!("none of Steam's {before} items is rated {ratings}");
-        return Err(Trouble::unreadable(details));
+/// Leaves out of a list what isn't rated as it was asked for, and tells whether
+/// any of that has another rating. Steam was asked for no others, but one day it
+/// may not take notice of that any more. What has no rating comes with two of them.
+fn keep_rated(page: &mut Page, ratings: &[&str]) -> bool {
+    let mut others = false;
+    page.items.retain(|item| {
+        let stays = item.is_rated(ratings);
+        others |= !stays && !item.ratings.is_empty();
+        stays
+    });
+    others
+}
+
+/// Why one item isn't shown, and how to see it.
+fn not_shown(ratings: &[&str], has_switch: bool) -> String {
+    if has_switch {
+        return NOT_FOR_ALL.into();
     }
-    Ok(page)
+    if ratings.is_empty() {
+        return NOT_RATED.into();
+    }
+    let ratings = ratings.join(" and ");
+    format!("This one is rated {ratings}. Choose that under \"Age rating\" to see it.")
 }
 
 /// Opens an address in Steam. As a program of the user at the desktop, never with
@@ -992,6 +1017,24 @@ mod tests {
         );
         let query = query_of(&json!({"kind": null, "adult": false}));
         assert_eq!(query, Query::default());
+        // Nothing else is left out for it.
+        let address = |query: Value| match query_of(&query).ask() {
+            Ask::List(url) => url.query().unwrap().replace("tags%5B%5D", ""),
+            ask => panic!("{ask:?}"),
+        };
+        let all = "appid=431960&section=readytouseitems&browsesort=toprated&actualsort=toprated\
+            &p=1&numperpage=30";
+        assert_eq!(
+            address(json!({"search": "", "sort": "topRated", "kind": null, "adult": true})),
+            format!("{all}&excluded=Application&excluded=Asset")
+        );
+        assert_eq!(
+            address(json!({"search": "", "sort": "topRated", "kind": "video", "adult": false})),
+            format!(
+                "{all}&required=Video&required=Everyone&excluded=Application&excluded=Asset\
+                 &excluded=Scene&excluded=Web&excluded=Questionable&excluded=Mature"
+            )
+        );
         // The new form counts if both are there.
         let both =
             json!({"kind": "web", "adult": true, "types": ["Scene"], "ratings": ["Everyone"]});
@@ -1036,12 +1079,12 @@ mod tests {
                 rig.all.browse(query).await;
             }
         }
-        // The one without any of its ratings isn't kept.
-        assert_eq!(rig.questions(), queries.len() + 1);
+        // The ones with nothing left are kept too.
+        assert_eq!(rig.questions(), queries.len());
         // In another order it is the same question.
         let turned = json!({"ratings": ["Questionable", "Everyone"]});
         assert_eq!(titles(&rig.all.browse(&turned).await).unwrap(), ["1"]);
-        assert_eq!(rig.questions(), queries.len() + 1);
+        assert_eq!(rig.questions(), queries.len());
     }
 
     #[test]
@@ -1221,15 +1264,28 @@ mod tests {
         assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
         assert_eq!(rig.questions(), 2);
 
-        assert_eq!(rig.titles("b").await, Err((DIFFERENT.into(), true)));
-        assert_eq!(rig.titles("b").await.unwrap(), ["Rain"]);
+        // Nothing is left of the third answer. The next page may have some.
+        let empty = rig.search("b", 1).await;
+        let nothing = json!({"ok": true, "items": [], "page": 1, "pages": 9, "count": 250});
+        assert_eq!(empty, nothing);
+        assert_eq!(titles(&rig.search("b", 2).await).unwrap(), ["Rain"]);
+        assert_eq!(rig.titles("b").await.unwrap().len(), 0);
         assert_eq!(rig.questions(), 4);
+        let log = || std::fs::read_to_string(rig.dir.0.join("data/app.log")).unwrap_or_default();
+        let line = "workshop: none of Steam's 2 items is rated Everyone";
+        assert!(log().contains(line), "{}", log());
 
         rig.next([Does::Says(all.clone()), Does::Says(all)]);
         let mature = rig.all.browse(&json!({"ratings": ["Mature"]})).await;
         assert_eq!(titles(&mature).unwrap(), ["Adult"]);
         let rated = json!({"ratings": ["Questionable", "Mature"]});
         assert_eq!(titles(&rig.all.browse(&rated).await).unwrap(), ["Adult"]);
+
+        // Of two ratings Steam can't be asked for, so what has none comes too.
+        rig.next([Does::Says(page_with(&json!([unrated])))]);
+        let rated = json!({"ratings": ["Questionable", "Mature"], "search": "c"});
+        assert_eq!(rig.all.browse(&rated).await, nothing);
+        assert_eq!(log().matches("none of").count(), 1, "{}", log());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1299,14 +1355,41 @@ mod tests {
             item["tags"] = json!([{"tag": tag}]);
             Does::Says(json!({"response": {"publishedfiledetails": [item]}}).to_string())
         };
-        rig.next([answer("Everyone"), answer("Mature")]);
+        rig.next([answer("Everyone"), answer("Mature"), answer("Scene")]);
         assert_eq!(rig.titles("1234567").await.unwrap(), ["Rain"]);
         let link = "https://steamcommunity.com/sharedfiles/filedetails/?id=2345678";
-        assert_eq!(rig.titles(link).await, Err((NOT_CHOSEN.into(), false)));
+        let why = |answer: Value| titles(&answer).unwrap_err().0;
+        let ask = |search: &str, more: Value| {
+            let mut query = json!({"search": search});
+            query
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let all = rig.all.clone();
+            async move { all.browse(&query).await }
+        };
+        let mature = "This one is rated Mature. Choose that under \"Age rating\" to see it.";
+        for new in [json!({}), json!({"ratings": ["Everyone", "Questionable"]})] {
+            assert_eq!(why(ask(link, new).await), mature);
+        }
+        // The page of 1.4.0 has only a switch.
+        let switch =
+            "This one isn't rated for everyone. Switch on \"Show adult content\" to see it.";
+        assert_eq!(why(ask(link, json!({"adult": false})).await), switch);
+        let both = json!({"adult": false, "ratings": ["Everyone"]});
+        assert_eq!(why(ask(link, both).await), mature);
+        let unrated = "This one has no age rating. Choose all under \"Age rating\" to see it.";
+        assert_eq!(
+            why(ask("3456789", json!({"ratings": ["Mature"]})).await),
+            unrated
+        );
+        assert_eq!(why(ask("3456789", json!({"adult": false})).await), switch);
+        let shown = ask("3456789", json!({"adult": true})).await;
+        assert_eq!(titles(&shown).unwrap(), ["Rain"]);
         // It is known by now.
         let adult = json!({"search": link, "ratings": ["Mature"]});
         assert_eq!(titles(&rig.all.browse(&adult).await).unwrap(), ["Rain"]);
-        assert_eq!(rig.questions(), 2);
+        assert_eq!(rig.questions(), 3);
         let asked = lock(&rig.steam.asked);
         let (_, url, form) = &asked[0];
         assert_eq!(url.host_str(), Some("api.steampowered.com"));
@@ -1674,17 +1757,21 @@ mod tests {
         assert_eq!(page.unwrap().unwrap().items.len(), 1);
     }
 
-    /// Compares the filters with those in Steam's page.
-    #[cfg(windows)]
-    async fn compare_filters(web: &dyn Web) {
-        let warn = |what: &str| println!("\n::warning title=Steam::{what}");
-        let page = steams_text(web, "the filters", &Query::default().ask()).await;
-        let steams = page.and_then(|page| steams_filters(&String::from_utf8_lossy(&page)));
+    /// Compares the filters with those in Steam's page. An error if ours don't fit
+    /// any more, or if nobody can tell although Steam has answered. Else what is
+    /// worth a warning.
+    async fn compare_filters(web: &dyn Web) -> Result<Vec<String>, String> {
+        let Some(page) = steams_text(web, "the filters", &Query::default().ask()).await else {
+            let why = "Steam didn't answer, so nobody knows whether the filters still fit";
+            return Ok(vec![why.into()]);
+        };
+        let steams = steams_filters(&String::from_utf8_lossy(&page));
         let Some(steams) = steams else {
-            return warn("Steam's list of filters wasn't found, so nobody knows whether ours fit");
+            return Err("Steam's page has no list of filters any more".into());
         };
         let known = known_tags();
         let mut missing = known.clone();
+        let mut warnings = Vec::new();
         for (group, tags) in &steams {
             println!("  {group}: {tags:?}");
             // Of assets, which aren't listed.
@@ -1695,11 +1782,48 @@ mod tests {
             for tag in tags.iter().map(String::as_str) {
                 let unused = ["Application", "Asset", "Asset Pack"].contains(&tag);
                 if !unused && !known.contains(&tag) {
-                    warn(&format!("Steam has a new filter in {group}: {tag}"));
+                    warnings.push(format!("Steam has a new filter in {group}: {tag}"));
                 }
             }
         }
-        assert!(missing.is_empty(), "Steam doesn't have {missing:?}");
+        if !missing.is_empty() {
+            return Err(format!("Steam doesn't have {missing:?}"));
+        }
+        Ok(warnings)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn filters_that_cant_be_compared_are_only_fine_without_an_answer() {
+        let steam = FakeSteam::default();
+        let page = |tags: Vec<&str>| {
+            let tags: Vec<_> = tags.iter().map(|tag| json!({"name": tag})).collect();
+            let data = json!({"readytouse_tags": [{"name": "All", "tags": tags}]});
+            Does::Says(format!("<script id=\"valve-ssr-data\">{data}</script>"))
+        };
+        let silent = "Steam didn't answer, so nobody knows whether the filters still fit";
+        let silent = Ok(vec![silent.to_string()]);
+        let gone = Err("Steam's page has no list of filters any more".to_string());
+        let (all, mut fewer) = (known_tags(), known_tags());
+        let newer = [&all[..], &["New"]].concat();
+        fewer.retain(|tag| *tag != "Anime");
+        for (does, expected) in [
+            (Does::IsAway, silent.clone()),
+            (Does::Status(429), silent),
+            (
+                Does::Says(page_with(&json!([item("11", "Rain")]))),
+                gone.clone(),
+            ),
+            (Does::Says("<form>Sign in</form>".into()), gone),
+            (page(all), Ok(vec![])),
+            (
+                page(newer),
+                Ok(vec!["Steam has a new filter in All: New".into()]),
+            ),
+            (page(fewer), Err("Steam doesn't have [\"Anime\"]".into())),
+        ] {
+            lock(&steam.next).push_back(does);
+            assert_eq!(compare_filters(&steam).await, expected);
+        }
     }
 
     /// Only this one asks Steam. The list isn't there for programs, so one day it
@@ -1710,7 +1834,11 @@ mod tests {
     #[ignore = "asks Steam over the internet"]
     async fn steam_still_answers() {
         let web = crate::net::Steam::new().unwrap();
-        compare_filters(&web).await;
+        // Said last, so that the rest is looked at all the same.
+        let filters = compare_filters(&web).await;
+        for warning in filters.iter().flatten() {
+            println!("\n::warning title=Steam::{warning}");
+        }
         let mut all = Vec::new();
         for (name, query) in [
             ("the first page", json!({})),
@@ -1739,6 +1867,11 @@ mod tests {
             (
                 "the year's best for some",
                 json!({"days": 365, "ratings": ["Questionable", "Mature"]}),
+            ),
+            // No item was both when this was written.
+            (
+                "anime or nature",
+                json!({"genres": {"wanted": ["Anime", "Nature"]}}),
             ),
             (
                 "one size without games",
@@ -1836,5 +1969,6 @@ mod tests {
                 );
             }
         }
+        filters.unwrap();
     }
 }
