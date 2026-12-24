@@ -65,7 +65,7 @@ pub struct Wallpaper {
     pub finished: bool,
     /// Those that Steam has too, in its spelling.
     pub tags: Tags,
-    /// One of `RATINGS`.
+    /// One of `RATINGS`. Of a preset: the stricter one of its own and its base's.
     pub rating: Option<&'static str>,
     /// Whether it has settings of its own.
     pub customizable: Option<bool>,
@@ -261,7 +261,7 @@ fn look_at_folder(
             found.title = title.chars().take(MAX_TITLE).collect();
         }
         found.tags = tags(project);
-        found.rating = tag_of(RATINGS, &text(project, "contentrating"));
+        found.rating = rating(project);
         found.preview = file_in(&found.path, &text(project, "preview"))
             .ok()
             .filter(|p| is_picture(p) && fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
@@ -274,7 +274,11 @@ fn look_at_folder(
                 None => (Kind::Unknown, Err(BASE_MISSING)),
                 Some(base) => {
                     folder = base;
-                    match read_project(&folder) {
+                    let base = read_project(&folder);
+                    if let Ok(base) = &base {
+                        found.rating = stricter(found.rating, rating(base));
+                    }
+                    match base {
                         // One level only, so that no chain leads in a circle.
                         Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
                         Ok(project) => {
@@ -297,6 +301,17 @@ fn look_at_folder(
         INCOMPLETE if in_workshop(&folder) => DOWNLOADING,
         _ => trouble,
     })
+}
+
+fn rating(project: &Map<String, Value>) -> Option<&'static str> {
+    tag_of(RATINGS, &text(project, "contentrating"))
+}
+
+/// `RATINGS` begins with what is for everyone. One that isn't known doesn't count.
+fn stricter(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    [a, b]
+        .into_iter()
+        .max_by_key(|rating| RATINGS.iter().position(|r| Some(*r) == *rating))?
 }
 
 /// What it is tagged with, as far as one can filter by that.
@@ -1541,17 +1556,39 @@ mod tests {
             assert_eq!((item.tags.len(), item.rating), (0, None), "{odd}");
         }
         // A preset speaks for itself.
-        d.item(
-            "Steam",
-            "2",
-            r#"{"type": "web", "tags": ["Anime"], "contentrating": "Mature"}"#,
-            &[],
-        );
-        let preset = look(r#"{"dependency": "2", "tags": ["Music"], "contentrating": "Everyone"}"#);
+        d.item("Steam", "2", r#"{"type": "web", "tags": ["Anime"]}"#, &[]);
+        let preset = look(r#"{"dependency": "2", "tags": ["Music"]}"#);
         assert_eq!(preset.tags, ["Music"]);
-        assert_eq!(preset.rating, Some("Everyone"));
         let file = look_at(&d.put("Rain.mp4", "x"), None);
         assert_eq!((file.tags.len(), file.rating), (0, None));
+    }
+
+    #[test]
+    fn a_preset_has_the_stricter_rating_of_its_own_and_its_bases() {
+        let d = Disk::new();
+        let rated = |own: &str, base: &str| {
+            let base = format!(r#"{{"type": "web", "contentrating": "{base}"}}"#);
+            d.item("Steam", "2", &base, &[]);
+            let own = format!(r#"{{"dependency": "2", "contentrating": "{own}"}}"#);
+            look_at(&d.item("Steam", "1", &own, &[]), None).rating
+        };
+        for (own, base, stricter) in [
+            ("Everyone", "Mature", Some("Mature")),
+            ("Mature", "Everyone", Some("Mature")),
+            ("Questionable", "Everyone", Some("Questionable")),
+            ("Questionable", "Mature", Some("Mature")),
+            ("Everyone", "Everyone", Some("Everyone")),
+            // One of them that says nothing changes nothing.
+            ("", "Questionable", Some("Questionable")),
+            ("Everyone", "", Some("Everyone")),
+            ("", "", None),
+        ] {
+            assert_eq!(rated(own, base), stricter, "{own} on {base}");
+        }
+        // Without its base there is only its own.
+        let alone = r#"{"dependency": "3", "contentrating": "Everyone"}"#;
+        let alone = look_at(&d.item("Steam", "1", alone, &[]), None);
+        assert_eq!(alone.rating, Some("Everyone"));
     }
 
     #[test]
