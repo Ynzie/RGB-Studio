@@ -282,8 +282,9 @@ fn look_at_folder(
                         // One level only, so that no chain leads in a circle.
                         Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
                         Ok(project) => {
-                            found.customizable = Some(has_settings(&project));
-                            judge(&folder, &project, engine, video)
+                            let judged = judge(&folder, &project, engine, video);
+                            found.customizable = Some(has_settings(&project, judged.0));
+                            judged
                         }
                         Err(trouble) => (Kind::Unknown, Err(trouble)),
                     }
@@ -291,8 +292,9 @@ fn look_at_folder(
             }
         }
         Ok(project) => {
-            found.customizable = Some(has_settings(project));
-            judge(&folder, project, engine, video)
+            let judged = judge(&folder, project, engine, video);
+            found.customizable = Some(has_settings(project, judged.0));
+            judged
         }
         Err(trouble) => (Kind::Unknown, Err(*trouble)),
     };
@@ -328,14 +330,22 @@ fn tags(project: &Map<String, Value>) -> Tags {
 
 /// Whether there is anything the user can set. The color that every item has for
 /// Windows doesn't count, nor do texts and headings.
-fn has_settings(project: &Map<String, Value>) -> bool {
-    let general = project.get("general").and_then(|g| g.get("properties"));
-    let all = general.and_then(Value::as_object).into_iter().flatten();
+fn has_settings(project: &Map<String, Value>, kind: Kind) -> bool {
+    let all = properties(project, kind).into_iter().flatten();
     let mut all = all.filter(|(name, _)| *name != "schemecolor");
     all.any(|(_, setting)| {
         let setting = setting.as_object();
         setting.is_some_and(|s| !matches!(&*text(s, "type").to_lowercase(), "text" | "group"))
     })
+}
+
+/// The settings that a project has. Some scenes have them at its top; the player
+/// takes them from there if there are no others, but not for a page.
+pub(super) fn properties(project: &Map<String, Value>, kind: Kind) -> Option<&Map<String, Value>> {
+    let general = project.get("general").and_then(|g| g.get("properties"));
+    let top = project.get("properties").filter(|_| kind == Kind::Scene);
+    let mut places = [general, top].into_iter().flatten();
+    places.find_map(|place| place.as_object().filter(|all| !all.is_empty()))
 }
 
 /// What the item in `folder` is, and what of it to play. Not for presets.
@@ -414,7 +424,7 @@ fn kind_of_file(name: &str) -> Kind {
 }
 
 /// Whether the page can show it as a preview.
-fn is_picture(path: &Path) -> bool {
+pub(super) fn is_picture(path: &Path) -> bool {
     kind_of_file(&path.to_string_lossy()) == Kind::Image || is_gif(path)
 }
 

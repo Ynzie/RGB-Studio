@@ -5,8 +5,9 @@
 //! Makers write anything. What isn't understood is left out or shown as well as it
 //! can be, and never keeps a wallpaper from playing.
 
-use super::library::{is_gif, preset_of, read_project, text, Kind, Wallpaper};
+use super::library::{is_picture, preset_of, properties, read_project, text, Kind, Wallpaper};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -15,11 +16,18 @@ const MAX_OPTIONS: usize = 200;
 /// In characters: a label or the name of a setting, and a text.
 const MAX_LABEL: usize = 200;
 const MAX_TEXT: usize = 1000;
+/// So much of what a maker has written for a label is looked at.
+const MAX_WRITTEN: usize = 4000;
+/// In bytes: what HTML writes between `&` and `;`, with it.
+const MAX_NAME: usize = 12;
 /// A longer condition, or one with more brackets in each other, isn't looked at.
 const MAX_CONDITION: usize = 1000;
 const MAX_DEPTH: usize = 50;
 
 const NO_SETTINGS: &str = "These aren't settings.";
+
+/// Its maker's words, by their names.
+type Words<'a> = HashMap<&'a str, String>;
 
 /// All there is of the picture, in the page's order.
 const PICTURE: [&str; 9] = [
@@ -100,6 +108,9 @@ struct Setting {
     what: What,
     /// As the page has it. Null for a heading.
     default: Value,
+    /// Whether that is what the player begins with. Not if its maker has written
+    /// something else, or nothing.
+    known: bool,
     /// It is only there if this is true.
     condition: String,
 }
@@ -138,7 +149,7 @@ pub fn read(item: &Wallpaper) -> Adjustable {
         _ => play,
     };
     let can = |field: &&str| match (item.kind, *field) {
-        (Kind::Video, "speed") => !is_gif(play),
+        (Kind::Video, "speed") => !is_picture(play),
         (Kind::Video | Kind::Image | Kind::Scene, field) => field != "speed",
         (Kind::Web, field) => !matches!(field, "speed" | "fit"),
         (Kind::Live2d, field) => field == "fit",
@@ -156,7 +167,7 @@ pub fn read(item: &Wallpaper) -> Adjustable {
     }
     if let Ok(project) = read_project(play) {
         let preset = (play != item.path).then(|| preset_of(&item.path));
-        (found.settings, found.files) = settings(&project, &preset.unwrap_or_default());
+        (found.settings, found.files) = settings(&project, item.kind, &preset.unwrap_or_default());
     }
     found
 }
@@ -172,15 +183,13 @@ impl Adjustable {
     /// `{own, fileSettings, picture, can}`, with what is in `look`.
     pub fn for_page(&self, look: &Look) -> Value {
         let value = |setting: &Setting| self.value(setting, look);
-        let shown = |setting: &Setting| {
-            let now = |key: &str| {
-                let setting = self.settings.iter().find(|s| s.key == key)?;
-                setting.for_player(&value(setting))
-            };
-            applies(&setting.condition, &now)
-        };
+        let all = self.settings.iter();
+        let now = all.map(|s| (s.key.as_str(), s.for_player(&value(s))));
+        let now: HashMap<_, _> = now.collect();
+        let now = |key: &str| now.get(key).cloned().flatten();
         let settings = self.settings.iter();
-        let settings: Vec<_> = settings.map(|s| s.for_page(value(s), shown(s))).collect();
+        let settings = settings.map(|s| s.for_page(value(s), applies(&s.condition, &now)));
+        let settings: Vec<_> = settings.collect();
         let changed = self.picture(look);
         let picture = self.can.iter().map(|&field| {
             let value = changed.get(field).cloned();
@@ -205,7 +214,7 @@ impl Adjustable {
                     "own" => {
                         let setting = self.settings.iter().find(|s| s.key == *key);
                         let taken = setting.and_then(|s| s.take(value));
-                        let start = setting.map(|s| s.default.clone());
+                        let start = setting.filter(|s| s.known).map(|s| s.default.clone());
                         (&mut look.own, taken, start)
                     }
                     "picture" => (
@@ -290,7 +299,20 @@ impl Adjustable {
     /// None if it is as at the start.
     fn changed(&self, setting: &Setting, look: &Look) -> Option<Value> {
         let value = setting.take(look.own.get(&setting.key)?)?;
-        (!same(&value, &setting.default)).then_some(value)
+        let is_new = !setting.known || !same(&value, &setting.default);
+        is_new.then_some(value)
+    }
+
+    /// What of it this wallpaper can't have.
+    pub(super) fn left_out(&self, look: &Look) -> Look {
+        let mut left = look.clone();
+        left.own.retain(|key, value| {
+            let setting = self.settings.iter().find(|s| s.key == *key);
+            setting.and_then(|s| s.take(value)).is_none()
+        });
+        left.picture
+            .retain(|field, value| self.take(field, value).is_none());
+        left
     }
 
     /// What of the picture isn't as at the start.
@@ -383,7 +405,8 @@ impl Setting {
     fn for_player(&self, value: &Value) -> Option<Value> {
         match &self.what {
             What::Color => {
-                let part = |n: f64| ((n * 1e5).round() / 1e5).to_string();
+                // More than enough to tell 255 steps apart.
+                let part = |n: f64| ((n * 1e4).round() / 1e4).to_string();
                 Some(json!(hex(value.as_str()?)?.map(part).join(" ")))
             }
             What::List(options) => {
@@ -431,35 +454,41 @@ fn number(n: f64) -> Value {
 
 /// Its settings, and how many more there are that want a file. `preset`: values
 /// that take the place of the maker's.
-fn settings(project: &Map<String, Value>, preset: &Map<String, Value>) -> (Vec<Setting>, usize) {
-    let general = project.get("general");
-    let part = |key: &str| general?.get(key)?.as_object();
-    let words = part("localization").and_then(|all| all.get("en-us")?.as_object());
-    let all = part("properties").into_iter().flatten();
-    let mut all: Vec<_> = all.filter_map(|(k, v)| Some((k, v.as_object()?))).collect();
-    let place = |setting: &Map<String, Value>| setting.get("order").and_then(as_number);
-    // Those in one place stay as they were written.
-    all.sort_by(|(_, a), (_, b)| {
-        let (a, b) = (place(a).unwrap_or(0.0), place(b).unwrap_or(0.0));
-        a.total_cmp(&b)
+fn settings(
+    project: &Map<String, Value>,
+    kind: Kind,
+    preset: &Map<String, Value>,
+) -> (Vec<Setting>, usize) {
+    let words = words_of(project);
+    let all = properties(project, kind).into_iter().flatten();
+    let all = all.filter_map(|(key, setting)| {
+        let setting = setting.as_object()?;
+        let place = setting.get("order").and_then(as_number);
+        Some((place.unwrap_or(0.0), key, setting))
     });
+    let mut all: Vec<_> = all.collect();
+    // Those in one place stay as they were written.
+    all.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
     let mut files = 0;
     let mut found = vec![];
-    for (key, written) in all {
+    for (_, key, written) in all {
         let kind = written.get("type").and_then(Value::as_str);
         let kind = kind.unwrap_or_default().trim().to_lowercase();
         if matches!(&*kind, "file" | "directory" | "scenetexture") {
             files += 1;
             continue;
         }
+        let named = !key.trim().is_empty() && key.chars().count() <= MAX_LABEL;
+        if !named || found.len() == MAX_SETTINGS {
+            continue;
+        }
         let value = preset.get(key).filter(|value| !value.is_null());
         let value = value.or_else(|| written.get("value"));
         let value = value.unwrap_or(&Value::Null);
-        let named = !key.trim().is_empty() && key.chars().count() <= MAX_LABEL;
-        let Some((what, default)) = what(&kind, written, value, words).filter(|_| named) else {
+        let Some((what, default, known)) = what(&kind, written, value, &words) else {
             continue;
         };
-        let mut label = label(&text(written, "text"), words);
+        let mut label = label(&text(written, "text"), &words);
         if label.is_empty() {
             if what == What::Heading {
                 continue;
@@ -471,41 +500,62 @@ fn settings(project: &Map<String, Value>, preset: &Map<String, Value>) -> (Vec<S
             label,
             what,
             default,
+            known,
             condition: text(written, "condition"),
         });
     }
-    found.truncate(MAX_SETTINGS);
     (found, files)
 }
 
-/// What it is, and its value at first. None if it is nothing that can be set.
+/// Its maker's words in English, ready for the page. Each is only looked at once,
+/// however many settings have it.
+fn words_of(project: &Map<String, Value>) -> Words<'_> {
+    let all = project.get("general").and_then(|g| g.get("localization"));
+    let all = all.and_then(|all| all.get("en-us")?.as_object());
+    let all = all.into_iter().flatten();
+    let all = all.filter_map(|(name, word)| {
+        let (word, whole) = beginning(word.as_str()?);
+        Some((name.as_str(), cleaned(&without_html(word, whole))))
+    });
+    all.collect()
+}
+
+/// What it is, its value at first, and whether that is `known`. None if it is
+/// nothing that can be set.
 fn what(
     kind: &str,
     written: &Map<String, Value>,
     value: &Value,
-    words: Option<&Map<String, Value>>,
-) -> Option<(What, Value)> {
+    words: &Words,
+) -> Option<(What, Value, bool)> {
     let kind = match kind {
         "" => guessed(written, value),
         kind => kind,
     };
     Some(match kind {
-        "bool" => (What::Switch, json!(as_switch(value))),
+        "bool" => {
+            let on = as_switch(value);
+            (What::Switch, json!(on.unwrap_or(false)), on.is_some())
+        }
         "slider" => slider(written, value),
         "color" => {
-            let color = as_color(value).unwrap_or_default();
-            (What::Color, json!(as_hex(color)))
+            // As makers should write it, so that the player surely reads the same.
+            let part = |n: &str| n.parse().is_ok_and(|n: f64| (0.0..=1.0).contains(&n));
+            let usual = |text: &str| text.split_whitespace().all(part);
+            let color = as_color(value);
+            let known = color.is_some() && value.as_str().is_some_and(usual);
+            (What::Color, json!(as_hex(color.unwrap_or_default())), known)
         }
         "combo" => list(written, value, words)?,
         "textinput" => {
-            let text = plain(value);
-            let text = text.as_str().unwrap_or_default();
-            (
-                What::Text,
-                json!(text.chars().take(MAX_TEXT).collect::<String>()),
-            )
+            let all = plain(value);
+            let all = all.as_str();
+            let mut rest = all.unwrap_or_default().chars();
+            let text: String = rest.by_ref().take(MAX_TEXT).collect();
+            let known = all.is_some() && rest.next().is_none();
+            (What::Text, json!(text), known)
         }
-        "text" | "group" => (What::Heading, Value::Null),
+        "text" | "group" => (What::Heading, Value::Null, true),
         _ => return None,
     })
 }
@@ -523,16 +573,18 @@ fn guessed(written: &Map<String, Value>, value: &Value) -> &'static str {
     }
 }
 
-fn slider(written: &Map<String, Value>, value: &Value) -> (What, Value) {
+fn slider(written: &Map<String, Value>, value: &Value) -> (What, Value, bool) {
     let given = |key: &str| written.get(key).and_then(as_number);
     let (min, max) = (given("min").unwrap_or(0.0), given("max").unwrap_or(100.0));
     let (min, max) = (min.min(max), min.max(max));
-    let default = as_number(value).unwrap_or(min);
+    let first = as_number(value);
+    let default = first.unwrap_or(min);
     // What it is at first must be possible.
     let (min, max) = (min.min(default), max.max(default));
-    let fine = written.get("fraction").is_some_and(as_switch)
+    let fine = written.get("fraction").and_then(as_switch) == Some(true)
         || [min, max, default].iter().any(|n| n.fract() != 0.0);
-    let step = match given("step").filter(|&step| step > 0.0) {
+    let usable = |step: &f64| *step > 0.0 && *step <= max - min;
+    let step = match given("step").filter(usable) {
         Some(step) => step,
         None if fine => {
             let digits = given("precision").unwrap_or(2.0).clamp(1.0, 6.0);
@@ -540,49 +592,52 @@ fn slider(written: &Map<String, Value>, value: &Value) -> (What, Value) {
         }
         None => 1.0,
     };
-    let step = (step * 1e6).round().max(1.0) / 1e6;
-    (What::Slider { min, max, step }, number(default))
+    let short = (step * 1e6).round().max(1.0) / 1e6;
+    let step = if short.is_finite() { short } else { step };
+    let what = What::Slider { min, max, step };
+    (what, number(default), first.is_some())
 }
 
-fn list(
-    written: &Map<String, Value>,
-    value: &Value,
-    words: Option<&Map<String, Value>>,
-) -> Option<(What, Value)> {
+fn list(written: &Map<String, Value>, value: &Value, words: &Words) -> Option<(What, Value, bool)> {
     let usable = |value: &Value| plain(value).as_str().is_some_and(is_text);
     let all = written.get("options").and_then(Value::as_array);
-    let all = all.into_iter().flatten().filter_map(|option| {
+    let mut all = all.into_iter().flatten().filter_map(|option| {
         let (value, name) = match option {
             Value::Object(option) => (option.get("value")?, text(option, "label")),
             option => (option, String::new()),
         };
+        usable(value).then_some((value, name))
+    });
+    let choosable = |(value, name): (&Value, String)| {
         let mut label = label(&name, words);
         if label.is_empty() {
-            label = cleaned(plain(value).as_str()?);
+            label = cleaned(plain(value).as_str().unwrap_or_default());
         }
         let value = value.clone();
-        usable(&value).then_some(Choosable { label, value })
-    });
-    let mut all: Vec<Choosable> = all.take(MAX_OPTIONS).collect();
-    let first = plain(&all.first()?.value);
-    let default = plain(value);
-    let Some(wanted) = default.as_str().filter(|_| usable(value)) else {
-        return Some((What::List(all), first));
+        Choosable { label, value }
+    };
+    let mut options: Vec<_> = all.by_ref().take(MAX_OPTIONS).map(choosable).collect();
+    let first = plain(&options.first()?.value);
+    let wanted = plain(value);
+    let Some(own) = wanted.as_str().filter(|_| usable(value)) else {
+        return Some((What::List(options), first, false));
     };
     // The player doesn't tell upper case from lower case here.
-    let mut texts = all.iter().map(|option| plain(&option.value));
-    let is_it = |text: &Value| {
-        let text = text.as_str();
-        text.is_some_and(|text| text.eq_ignore_ascii_case(wanted))
+    let is_it = |value: &Value| {
+        let value = plain(value);
+        value.as_str().is_some_and(|v| v.eq_ignore_ascii_case(own))
     };
-    if let Some(default) = texts.find(is_it) {
-        return Some((What::List(all), default));
+    if let Some(option) = options.iter().find(|option| is_it(&option.value)) {
+        let default = plain(&option.value);
+        return Some((What::List(options), default, true));
     }
-    all.push(Choosable {
-        label: cleaned(wanted),
-        value: value.clone(),
-    });
-    Some((What::List(all), default))
+    // It lies behind those, or isn't an option at all. It must be among them.
+    let behind = all.find(|(value, _)| is_it(value));
+    let last = choosable(behind.unwrap_or((value, String::new())));
+    let default = plain(&last.value);
+    options.truncate(MAX_OPTIONS - 1);
+    options.push(last);
+    Some((What::List(options), default, true))
 }
 
 /// One value as a text. Null if it isn't one.
@@ -602,33 +657,45 @@ fn as_number(value: &Value) -> Option<f64> {
     number.filter(|n: &f64| n.is_finite())
 }
 
-fn as_switch(value: &Value) -> bool {
-    match value {
-        Value::Bool(on) => *on,
-        Value::String(text) => {
-            let text = text.trim().to_lowercase();
-            matches!(&*text, "true" | "1" | "yes" | "on")
-        }
-        value => value.as_f64().is_some_and(|n| n != 0.0),
+/// None if it is neither yes nor no.
+fn as_switch(value: &Value) -> Option<bool> {
+    let word = value.as_str().map(|text| text.trim().to_lowercase());
+    match word.as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => value.as_bool().or(as_number(value).map(|n| n != 0.0)),
     }
 }
 
-/// Red, green and blue up to 1, as numbers or as a text of those or `#rrggbb`.
+/// Red, green and blue up to 1, or whole ones up to 255. They are numbers, or a
+/// text of those, or `#rrggbb` or `#rgb`.
 fn as_color(value: &Value) -> Option<[f64; 3]> {
-    let parts: Vec<f64> = match value {
-        Value::Array(parts) => parts.iter().map_while(as_number).collect(),
-        Value::String(text) if text.trim().starts_with('#') => return hex(text.trim()),
-        Value::String(text) => {
-            let parts = text.split(|c: char| c.is_whitespace() || c == ',');
-            let parts = parts.filter(|part| !part.is_empty());
-            let parts: Result<Vec<f64>, _> = parts.map(str::parse).collect();
-            parts.ok()?
-        }
-        _ => return None,
+    let parts: Option<Vec<f64>> = match value {
+        Value::Array(parts) => parts.iter().map(as_number).collect(),
+        Value::String(text) => match text.trim().as_bytes() {
+            [b'#', r, g, b] => {
+                let double = |&c: &u8| [char::from(c); 2];
+                let digits = [r, g, b].into_iter().flat_map(double);
+                return hex(&format!("#{}", digits.collect::<String>()));
+            }
+            [b'#', ..] => return hex(text.trim()),
+            _ => {
+                let finite = |n: &f64| n.is_finite();
+                let text = text.replace(',', " ");
+                let parts = text.split_whitespace();
+                parts.map(|n| n.parse().ok().filter(finite)).collect()
+            }
+        },
+        _ => None,
     };
     // Some have a fourth one, for what shines through.
-    let color = matches!(parts.len(), 3 | 4) && parts.iter().all(|n| n.is_finite());
-    color.then(|| [0, 1, 2].map(|n| parts[n].clamp(0.0, 1.0)))
+    let color = match parts?[..] {
+        [r, g, b] | [r, g, b, _] => [r, g, b],
+        _ => return None,
+    };
+    let up_to_255 = color.iter().all(|n| n.fract() == 0.0) && color.iter().any(|n| *n > 1.0);
+    let most = if up_to_255 { 255.0 } else { 1.0 };
+    Some(color.map(|n| (n / most).clamp(0.0, 1.0)))
 }
 
 fn hex(text: &str) -> Option<[f64; 3]> {
@@ -647,18 +714,37 @@ fn as_hex(color: [f64; 3]) -> String {
 
 /// A text for the page, in English if there are translations. Some makers write
 /// HTML: only the words of it stay.
-fn label(written: &str, words: Option<&Map<String, Value>>) -> String {
-    let word = words.and_then(|words| words.get(written)?.as_str());
-    if let (None, Some(name)) = (word, written.strip_prefix("ui_")) {
-        // One of Wallpaper Engine's own, such as ui_browse_properties_scheme_color.
-        let name = name.strip_prefix("browse_properties_").unwrap_or(name);
-        let mut name = name.replace('_', " ");
-        if let Some(first) = name.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        return cleaned(&name);
+fn label(written: &str, words: &Words) -> String {
+    if let Some(word) = words.get(written) {
+        return word.clone();
     }
-    cleaned(&without_html(word.unwrap_or(written)))
+    let (text, whole) = beginning(written);
+    cleaned(&engines_own(text).unwrap_or_else(|| without_html(text, whole)))
+}
+
+/// Wallpaper Engine has names for its own texts, such as `ui_rain_color`, which
+/// only it can look up. The name says what it is about.
+fn engines_own(name: &str) -> Option<String> {
+    let parts: Vec<_> = name.split('_').collect();
+    let about = match &parts[..] {
+        // Where in Wallpaper Engine it stands.
+        ["ui", "browse", "properties", about @ ..] if !about.is_empty() => about,
+        ["ui", about @ ..] if !about.is_empty() => about,
+        _ => return None,
+    };
+    let about = about.join(" ");
+    let mut letters = about.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    Some(first.chain(letters).collect())
+}
+
+/// As much of a text as is looked at, and whether that is all of it. More than a
+/// label can have, as there may be HTML in it.
+fn beginning(text: &str) -> (&str, bool) {
+    match text.char_indices().nth(MAX_WRITTEN) {
+        Some((end, _)) => (&text[..end], false),
+        None => (text, true),
+    }
 }
 
 /// In one line, and not too long.
@@ -669,29 +755,42 @@ fn cleaned(text: &str) -> String {
     line.chars().take(MAX_LABEL).collect()
 }
 
-fn without_html(text: &str) -> String {
+/// `whole`: false if the text goes on. Then what is last may have lost its end.
+fn without_html(text: &str, whole: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    // Nothing is searched twice: once there is no `>`, there is none later either.
+    let mut tags_end = true;
     while let Some(at) = rest.find(['<', '&']) {
         out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let inner = &rest[1..];
-        if rest.starts_with('<') {
-            let tag = inner.starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c));
-            if let Some(end) = inner.find('>').filter(|_| tag) {
+        let (sign, inner) = rest[at..].split_at(1);
+        rest = inner;
+        if sign == "&" {
+            let name = inner.bytes().take(MAX_NAME).position(|b| b == b';');
+            if let Some((c, end)) = name.and_then(|end| Some((character(&inner[..end])?, end))) {
+                out.push(c);
+                rest = &inner[end + 1..];
+                continue;
+            }
+            if !whole && inner.len() < MAX_NAME {
+                return out;
+            }
+        } else if tags_end
+            && inner.starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c))
+        {
+            if let Some(end) = inner.find('>') {
                 out.push(' ');
                 rest = &inner[end + 1..];
                 continue;
             }
-        } else if let Some((name, after)) = inner.split_once(';') {
-            if let Some(c) = character(name) {
-                out.push(c);
-                rest = after;
-                continue;
+            if !whole {
+                return out;
             }
+            tags_end = false;
+        } else if !whole && inner.is_empty() {
+            return out;
         }
-        out.push_str(&rest[..1]);
-        rest = inner;
+        out.push_str(sign);
     }
     out + rest
 }
@@ -876,6 +975,7 @@ mod tests {
     use crate::store::test_dir::TestDir;
     use std::fs;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     struct Disk(TestDir);
 
@@ -943,7 +1043,7 @@ mod tests {
             "style": {"order": 6, "text": "Style", "type": "combo", "value": "2",
                 "options": [{"label": "Plain", "value": "1"}, {"label": "Round", "value": "2"}]},
             "head": {"order": 1, "text": "Colors", "type": "group"},
-            "schemecolor": {"order": 2, "text": "ui_browse_properties_scheme_color",
+            "schemecolor": {"order": 2, "text": "Scheme color",
                 "type": "color", "value": "1 0.5 0"},
             "size": {"order": 4, "text": "Size", "type": "slider", "value": 10, "min": 5, "max": 50},
             "speed": {"order": 5, "text": "Speed", "type": "slider", "value": 1.5, "min": 0,
@@ -1037,8 +1137,20 @@ mod tests {
                 json!(["color", "#808080"]),
             ),
             (
-                json!({"type": "color", "value": "-1 9 0"}),
+                json!({"type": "color", "value": "-1 1.5 0"}),
                 json!(["color", "#00ff00"]),
+            ),
+            (
+                json!({"type": "color", "value": "1 1 1 inf"}),
+                json!(["color", "#000000"]),
+            ),
+            (
+                json!({"type": "slider", "value": "NaN", "max": "inf"}),
+                json!(["slider", 0]),
+            ),
+            (
+                json!({"type": "slider", "value": "-inf"}),
+                json!(["slider", 0]),
             ),
             (
                 json!({"type": "color", "value": "red"}),
@@ -1099,6 +1211,15 @@ mod tests {
                 json!([0, 1, 0.1]),
             ),
             (json!({"type": "slider", "step": -1}), json!([0, 100, 1])),
+            (json!({"type": "slider", "step": 1e305}), json!([0, 100, 1])),
+            (
+                json!({"type": "slider", "step": 1e305, "max": 1e306}),
+                json!([0, 1e306, 1e305]),
+            ),
+            (
+                json!({"type": "slider", "step": 1e-9}),
+                json!([0, 100, 0.000001]),
+            ),
         ] {
             assert_eq!(json!(range(written.clone())), wanted, "{written}");
         }
@@ -1118,6 +1239,174 @@ mod tests {
         for properties in [json!([1]), json!("x"), json!(null)] {
             assert_eq!(Disk::new().page(&properties).settings, []);
         }
+    }
+
+    /// Texts of megabytes, as a project may have them. The time is for a slow PC
+    /// without optimization; what looks through the rest again for each character
+    /// would take minutes.
+    #[test]
+    fn long_texts_do_not_take_long() {
+        let limit = Duration::from_secs(10);
+        let own_of = |properties: &Value, word: &str| {
+            let general = json!({"properties": properties,
+                "localization": {"en-us": {"word": word}}});
+            let begin = Instant::now();
+            let all = Disk::new().item("1", "scene", "scene.pkg", &general);
+            let own = own(&all, &Look::default());
+            assert!(begin.elapsed() < limit, "{:?}", begin.elapsed());
+            own
+        };
+        for part in ["&", "<", "<a", "&#1", "a_", " "] {
+            let long = part.repeat((3 << 20) / part.len());
+            let own = own_of(&json!({"a": {"type": "bool", "text": long}}), "");
+            assert!(own[0]["label"].as_str().unwrap().chars().count() <= 200);
+
+            // Wherever a text can be.
+            let long = &long[..300_000];
+            let own = own_of(
+                &json!({
+                    "a": {"type": "bool", "text": "word", "condition": long},
+                    "b": {"type": "bool", "text": format!("ui_{long}"), "order": long},
+                    "c": {"type": "combo", "value": long, "options": [
+                        {"label": long, "value": 1}, {"label": "x", "value": long}]},
+                    "d": {"type": "color", "value": long, "order": long},
+                    "e": {"type": "textinput", "value": long},
+                    long: {"type": "bool"},
+                }),
+                long,
+            );
+            assert_eq!(own.len(), 5, "{part}");
+        }
+
+        // One long text that many use: as a translation, and in conditions.
+        let word = "<b>&amp;".repeat(1 << 17);
+        let mut many = Map::new();
+        for n in 0..50_000 {
+            let heading = json!({"type": "text", "text": "word"});
+            many.insert(format!("a{n}"), heading);
+        }
+        let empty = "<b>".repeat(1 << 18);
+        let options: Vec<_> = (0..200)
+            .map(|n| json!(format!("{}{n}", "x".repeat(990))))
+            .collect();
+        let mut conditions = Map::new();
+        let list = json!({"type": "combo", "options": options, "value": options[199]});
+        conditions.insert("a".into(), list);
+        for n in 0..199 {
+            let condition = "a.value==1||".repeat(80) + "a.value==2";
+            let setting = json!({"type": "bool", "condition": condition});
+            conditions.insert(format!("b{n}"), setting);
+        }
+        for (properties, word, count) in [
+            (Value::Object(many.clone()), &empty, 0),
+            (many.into(), &word, 200),
+            (conditions.into(), &word, 200),
+        ] {
+            assert_eq!(own_of(&properties, word).len(), count);
+        }
+    }
+
+    #[test]
+    fn a_first_value_that_can_not_be_read_is_no_choice() {
+        for (written, value, for_player) in [
+            (
+                json!({"type": "color", "value": "red"}),
+                "#000000",
+                json!("0 0 0"),
+            ),
+            (json!({"type": "color"}), "#000000", json!("0 0 0")),
+            (
+                json!({"type": "color", "value": "#f80"}),
+                "#ff8800",
+                json!("1 0.5333 0"),
+            ),
+            (
+                json!({"type": "color", "value": "128 128 128"}),
+                "#808080",
+                json!("0.502 0.502 0.502"),
+            ),
+            (
+                json!({"type": "color", "value": "2 0.5 0"}),
+                "#ff8000",
+                json!("1 0.502 0"),
+            ),
+            (
+                json!({"type": "color", "value": [1, 0, 0]}),
+                "#ff0000",
+                json!("1 0 0"),
+            ),
+            (
+                json!({"type": "combo", "options": [{"value": 1}, {"value": 2}]}),
+                "1",
+                json!(1),
+            ),
+        ] {
+            let all = Disk::new().page(&json!({ "a": written }));
+            let first = own(&all, &Look::default());
+            assert_eq!(first[0]["value"], value, "{written}");
+            // Chosen, it is passed on, though it looks like the first one.
+            let look = changed(&all, &json!({"own": {"a": value}})).unwrap();
+            let file = file(&all, &look);
+            let own = file["wallpaper_properties"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next();
+            assert_eq!(own, Some(&json!({ "a": for_player })), "{written}");
+            assert_eq!(all.file(&Look::default(), false), "{}");
+        }
+        for (written, value) in [
+            (json!({"type": "bool"}), json!(false)),
+            (json!({"type": "bool", "value": "maybe"}), json!(false)),
+            (json!({"type": "slider", "value": "much"}), json!(0)),
+            (
+                json!({"type": "textinput", "value": "x".repeat(1001)}),
+                json!("x".repeat(1000)),
+            ),
+        ] {
+            let all = Disk::new().page(&json!({ "a": written }));
+            let look = changed(&all, &json!({"own": {"a": value}})).unwrap();
+            assert!(!look.is_empty(), "{written}");
+            assert!(all.file(&look, false).contains(r#"{"a":"#), "{written}");
+        }
+        for written in [
+            json!({"type": "color", "value": "1 0.5 0"}),
+            json!({"type": "bool", "value": "true"}),
+            json!({"type": "slider", "value": 5}),
+            json!({"type": "combo", "value": "a", "options": ["b", "A"]}),
+            json!({"type": "textinput", "value": ""}),
+        ] {
+            let all = Disk::new().page(&json!({ "a": written }));
+            let value = own(&all, &Look::default())[0]["value"].clone();
+            let look = changed(&all, &json!({"own": {"a": value}})).unwrap();
+            assert!(look.is_empty(), "{written}");
+        }
+    }
+
+    /// Where old scenes have them.
+    #[test]
+    fn a_scenes_settings_may_be_at_the_top_of_its_project() {
+        let disk = Disk::new();
+        let own_of = |kind: &str, file: &str, general: Value| {
+            disk.put(&format!("{kind}/{file}"), "x");
+            let old = json!({"old": {"type": "bool"}});
+            let project =
+                json!({"type": kind, "file": file, "properties": old, "general": general});
+            let project = disk.put(&format!("{kind}/project.json"), &project.to_string());
+            let item = disk.look_at(project.parent().unwrap());
+            let own = own(&read(&item), &Look::default());
+            assert_eq!(item.customizable, Some(!own.is_empty()));
+            own.iter()
+                .map(|s| s["key"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        for none in [json!(null), json!({}), json!({"properties": {}})] {
+            assert_eq!(own_of("scene", "scene.pkg", none.clone()), ["old"]);
+            // The player gives a page no others.
+            assert_eq!(own_of("web", "index.html", none), [""; 0]);
+        }
+        let new = json!({"properties": {"new": {"type": "bool"}}});
+        assert_eq!(own_of("scene", "scene.pkg", new), ["new"]);
     }
 
     #[test]
@@ -1143,6 +1432,26 @@ mod tests {
             list["options"][199],
             json!({"label": "ä".repeat(200), "value": "199"})
         );
+        // The one it has at first is among them, wherever it is.
+        let mut options: Vec<_> = (0..=250)
+            .map(|n| json!({"label": format!("No. {n}"), "value": n}))
+            .collect();
+        for (value, label) in [(250, "No. 250"), (999, "999"), (199, "No. 199")] {
+            let list = one(&json!({"type": "combo", "options": options, "value": value}));
+            let all = list["options"].as_array().unwrap();
+            assert_eq!(
+                (all.len(), &list["value"]),
+                (200, &json!(value.to_string()))
+            );
+            assert_eq!(
+                all[199],
+                json!({"label": label, "value": value.to_string()})
+            );
+        }
+        options.insert(0, json!({"label": "Long", "value": long}));
+        let list = one(&json!({"type": "combo", "options": options, "value": long}));
+        assert_eq!(list["options"][0]["value"], "0");
+        assert_eq!(list["value"], "0");
         let text = one(&json!({"type": "textinput", "value": long}));
         assert_eq!(text["value"], "ä".repeat(1000));
         let all = Disk::new().page(&json!({ long: {"type": "bool"} }));
@@ -1169,8 +1478,10 @@ mod tests {
             ("&#0;&#x110000;", "&#x110000;"),
             ("ui_rain", "Heavy rain"),
             ("ui_odd", "Odd"),
-            ("ui_browse_properties_scheme_color", "Scheme color"),
+            ("ui_browse_properties_éclair_size", "Éclair size"),
+            ("ui_browse", "Browse"),
             ("ui_", "a"),
+            ("ui", "ui"),
             ("", "a"),
             ("<br>", "a"),
         ] {
@@ -1181,6 +1492,31 @@ mod tests {
         }
     }
 
+    /// Some have pictures and links in there.
+    #[test]
+    fn a_label_is_cut_before_its_html_is_read() {
+        let long = "x".repeat(9000);
+        for (written, wanted) in [
+            (
+                format!("Rain<img src='{long}'> and snow"),
+                "Rain".to_string(),
+            ),
+            (
+                format!("<a href='{}'>Rain</a>", &long[..3000]),
+                "Rain".into(),
+            ),
+            (format!("Rain{}&amp;", "<b>".repeat(1332)), "Rain".into()),
+            (format!("Rain{}&amp;", "<b>".repeat(1331)), "Rain".into()),
+            (format!("Rain{}&", "<br>".repeat(998)), "Rain &".into()),
+            (
+                format!("Rain <b{}", &long[..300]),
+                format!("Rain <b{}", &long[..193]),
+            ),
+        ] {
+            assert_eq!(label(&written, &Words::new()), wanted);
+        }
+    }
+
     #[test]
     fn a_setting_is_only_there_when_it_applies() {
         let now = |key: &str| match key {
@@ -1188,6 +1524,7 @@ mod tests {
             "off" => Some(json!(false)),
             "size" => Some(json!(10)),
             "style" => Some(json!("2")),
+            "ten" => Some(json!("10")),
             "名字" => Some(json!("x")),
             _ => None,
         };
@@ -1229,6 +1566,12 @@ mod tests {
             ("['a'].includes(style.value)", true),
             ("off.value == '\\'", true),
             ("off.value == 'a", true),
+            // As JavaScript has it: texts go by letters, and an empty one is 0.
+            ("ten.value < '9'", true),
+            ("ten.value < 9", false),
+            ("'' == 0", true),
+            ("'' == 1", false),
+            ("'x' < 1", false),
             ("é", true),
         ] {
             assert_eq!(applies(condition, &now), wanted, "{condition}");
@@ -1236,6 +1579,10 @@ mod tests {
         for deep in ["(", "!", "-"] {
             assert!(applies(&(deep.repeat(900) + "off.value"), &now));
         }
+        // Nor one that is too long.
+        let long = |spaces: usize| " ".repeat(spaces) + "off.value";
+        assert!(!applies(&long(MAX_CONDITION - 9), &now));
+        assert!(applies(&long(MAX_CONDITION - 8), &now));
         assert!(!applies(
             &("(".repeat(20) + "off.value" + &")".repeat(20)),
             &now
@@ -1256,6 +1603,18 @@ mod tests {
         assert_eq!(shown(&Look::default()), [true, false, false]);
         let look = changed(&all, &json!({"own": {"style": "2"}})).unwrap();
         assert_eq!(shown(&look), [true; 3]);
+        // As its maker writes the values, not as the page has them.
+        let all = Disk::new().page(&json!({
+            "style": {"type": "combo", "value": 1, "options": [1]},
+            "color": {"type": "color", "value": "1 0 0"},
+            "a": {"type": "bool", "condition": "style.value === 1 && color.value == '1 0 0'"},
+            "b": {"type": "bool", "condition": "style.value === '1' || color.value == '#ff0000'"},
+        }));
+        let own = own(&all, &Look::default());
+        assert_eq!(
+            (&own[2]["shown"], &own[3]["shown"]),
+            (&json!(true), &json!(false))
+        );
     }
 
     #[test]
@@ -1405,7 +1764,7 @@ mod tests {
         })).unwrap();
         let key = known_as(&disk.0 .0.dir.join("page"));
         let wanted = json!({
-            "wallpaper_properties": {&key: {"rain": true, "size": 7, "color": "1 0.50196 0", "style": 2, "name": ""}},
+            "wallpaper_properties": {&key: {"rain": true, "size": 7, "color": "1 0.502 0", "style": 2, "name": ""}},
             "wallpaper_display": {&key: {"brightness": 0.5, "flip_x": true}},
         });
         assert_eq!(file(&all, &look), wanted);
@@ -1489,6 +1848,14 @@ mod tests {
                 "/rain.gif",
             ),
             (
+                // Steam has pictures that call themselves videos.
+                disk.item("5", "video", "a.png", &general),
+                still.clone(),
+                flips.clone(),
+                "--scale center",
+                "/5/a.png",
+            ),
+            (
                 file_of("sea.png"),
                 still,
                 flips,
@@ -1543,6 +1910,22 @@ mod tests {
             let back = changed(&one, &json!({"picture": start["picture"]})).unwrap();
             assert!(back.is_empty(), "{key}: {back:?}");
         }
+        // Each way to fit it has the player's own word, and Live2D begins with another.
+        let scene = disk.item("1", "scene", "scene.pkg", &general);
+        let live2d = disk.item("4", "live2d", "a.model3.json", &general);
+        for (one, fit, word) in [
+            (&scene, "fit", Some("contain")),
+            (&scene, "stretch", Some("stretch")),
+            (&scene, "fill", None),
+            (&live2d, "fill", Some("cover")),
+            (&live2d, "fit", None),
+        ] {
+            let look = changed(one, &json!({"picture": {"fit": fit}})).unwrap();
+            let file = file(one, &look);
+            let there = file["wallpaper_display"].as_object();
+            let there = there.and_then(|all| all.values().next()?["alignment"].as_str());
+            assert_eq!(there, word, "{fit}");
+        }
         let video = file_of("snow.mp4");
         assert_eq!(
             video.for_page(&Look::default())["picture"],
@@ -1573,6 +1956,7 @@ mod tests {
             (r"C:\Steam\Items\12", "c:/steam/items/12"),
             (r"D:/My Films\Ä B.MP4", "d:/my films/Ä b.mp4"),
             (r"C:\Items\", "c:/items"),
+            (r" C:\Items/ ", "c:/items"),
         ] {
             assert_eq!(known_as(Path::new(path)), key);
         }

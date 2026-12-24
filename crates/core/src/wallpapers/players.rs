@@ -7,7 +7,7 @@
 
 use super::choice::{self, Choice};
 use super::library::{is_gif, look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
-use super::look::{self, Adjustable};
+use super::look::{self, Adjustable, Look};
 use crate::settings::Shared;
 use crate::store::blocking;
 use async_trait::async_trait;
@@ -213,6 +213,8 @@ struct Seen {
     item: Wallpaper,
     /// What can be changed of it.
     can: Adjustable,
+    /// What the user has chosen for it that it can't have.
+    left_out: Look,
     engine: Option<PathBuf>,
 }
 
@@ -579,11 +581,18 @@ impl Keeper {
         }
 
         let (host, path) = (self.players.0.host.clone(), wish.path.clone());
+        let choice = wish.choice.clone();
         let look = blocking(move || {
             let engine = host.engine();
             let item = look_at(&path, engine.as_deref());
             let can = look::read(&item);
-            Seen { item, can, engine }
+            let left_out = can.left_out(&choice.look(&item.path));
+            Seen {
+                item,
+                can,
+                left_out,
+                engine,
+            }
         });
         let seen = tokio::select! {
             biased;
@@ -751,7 +760,11 @@ impl Keeper {
         let Some(device) = &wish.device else {
             return false;
         };
-        wish.path == self.attempt.path && wish.orders(seen, device).as_ref() == Some(orders)
+        // Only what an item can have is saved. If more of it is nothing for this one,
+        // there is a newer one now.
+        wish.path == self.attempt.path
+            && seen.can.left_out(&wish.choice.look(&seen.item.path)) == seen.left_out
+            && wish.orders(seen, device).as_ref() == Some(orders)
     }
 
     fn show(&self, wish: &Wish, state: State) -> bool {
@@ -833,7 +846,9 @@ fn orders(
     choice: &Choice,
     silent: bool,
 ) -> Option<Orders> {
-    let Seen { item, can, engine } = seen;
+    let Seen {
+        item, can, engine, ..
+    } = seen;
     let look = choice.look(&item.path);
     let play = item.play.as_ref()?;
     let muted = choice.muted || silent;
@@ -909,7 +924,6 @@ fn orders(
 
 #[cfg(test)]
 mod tests {
-    use super::super::look::Look;
     use super::*;
     use crate::settings::UiEvent;
     use crate::store::test_dir::TestDir;
@@ -1539,6 +1553,46 @@ mod tests {
         rig.apply().await;
         sleep(secs(20)).await;
         assert_eq!((rig.starts("a"), rig.running()), (2, 2));
+    }
+
+    /// Steam updates a wallpaper while it plays.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_came_with_an_update_starts_the_player_again() {
+        let rig = Rig::new(&["a"]);
+        let page = rig.item("1", "web", "index.html");
+        let project = |own: Value| {
+            let general = json!({ "properties": own });
+            rig.project(
+                "1",
+                json!({"type": "web", "file": "index.html", "general": general}),
+            );
+        };
+        project(json!({"rain": {"type": "slider", "value": 1, "max": 5}}));
+        let own = |own: &Value| Look::from_json(&json!({ "own": own }));
+        // What it can't have any more is no reason.
+        rig.set(|c| c.change_look(&page, |l| *l = own(&json!({"gone": 1}))));
+        rig.pick("a", Some(&page));
+        rig.begin().await;
+        rig.apply().await;
+        assert_eq!(
+            (rig.starts("a"), rig.last("a").settings.as_str()),
+            (1, "{}")
+        );
+
+        project(json!({"rain": {"type": "slider", "value": 1, "max": 9},
+            "snow": {"type": "bool", "value": false}}));
+        rig.apply().await;
+        assert_eq!(rig.starts("a"), 1);
+        for (starts, look, there) in [
+            (2, json!({"gone": 1, "snow": true}), r#"{"snow":true}"#),
+            (3, json!({"gone": 1, "rain": 8}), r#"{"rain":8}"#),
+        ] {
+            rig.change(|c| c.change_look(&page, |l| *l = own(&look)))
+                .await;
+            assert_eq!(rig.starts("a"), starts);
+            let last = rig.last("a");
+            assert!(last.settings.contains(there), "{}", last.settings);
+        }
     }
 
     #[tokio::test(start_paused = true)]
