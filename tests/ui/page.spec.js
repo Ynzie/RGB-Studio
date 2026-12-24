@@ -1485,6 +1485,14 @@ describe('wallpapers', () => {
     assert.equal(await count(page, 'wallpapers_scan'), 0);
   });
 
+  test('a type that is not known is not held against an item', async (t) => {
+    // Of a preset without its base not even the type is known.
+    const page = await tab(t, (w) => { tagged(w); w.items.find((x) => x.title === 'Star Clock').kind = 'unknown'; });
+    await box(page, '#wpSide', 'types', 'Other').click();
+    await box(page, '#wpSide', 'types', 'Web').click();
+    assert.deepEqual(await titles(page), ['Forest Rain', 'Holiday & sea', 'Neon Street', 'Star Clock']);
+  });
+
   test('My wallpapers is sorted, with what is not known at the end', async (t) => {
     const page = await tab(t, (w) => { tagged(w); w.items[0].trouble = 'It is gone.'; });
     assert.deepEqual(await page.locator('#wpSort option').allTextContents(), ['Name', 'Recently added', 'Recently updated', 'Largest']);
@@ -2576,6 +2584,27 @@ describe('wallpapers', () => {
       assert.deepEqual(await found(page), ['Forest Rain']);
     });
 
+    test('a year or another short number is no item, so the filters go for it', async (t) => {
+      const page = await browse(t, (steam, w, d) => {
+        steam.items[4].title = 'Night City 2077';
+        steam.items[5].title = 'City of 2077';
+        w.items.push(workshop(steam.items[4].id, 'Night City 2077', 'video'));
+        d.settings.wallpaperFilters = { browse: { only: ['Not installed yet'] } };
+      });
+      await page.fill('#wbSearch', '2077');
+      await footIs(page, "That's all");
+      assert.deepEqual(await found(page), ['City of 2077']);
+    });
+
+    test('an item that is not there is not blamed on the filters', async (t) => {
+      const page = await browse(t, (steam, w, d) => { d.settings.wallpaperFilters = { browse: { types: ['Scene'], ratings: [] } }; });
+      for (const text of ['123456789', 'https://steamcommunity.com/sharedfiles/filedetails/?id=123456789']) {
+        await page.fill('#wbSearch', text);
+        await footIs(page, `Nothing in the Workshop matches \u201c${text}\u201d.`);
+        assert.equal(await page.locator('#wbFoot button').count(), 0);
+      }
+    });
+
     test('a filter that leaves a few on each page does not make the page ask for minutes', async (t) => {
       const page = await browse(t, (steam, w, d) => {
         steam.items = manyFound(1200);
@@ -2598,6 +2627,27 @@ describe('wallpapers', () => {
       await settled(page);
       assert.equal(await count(page, 'workshop_browse'), 2 * first + 2);
       assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Look further', 'Reset filters']);
+    });
+
+    test('ten pages are asked for by themselves, and more when the user goes on', async (t) => {
+      // Just enough new ones on each page, in a window that takes many.
+      const page = await browse(t, (steam) => {
+        steam.items = manyFound(1500);
+        for (let n = 1; n <= 50; n++) steam.sends[n] = 5;
+      }, { viewport: { width: 3840, height: 2160 } });
+      await page.waitForSelector('#wbFoot button');
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 10);
+      assert.equal(await foot(page), 'Look further');
+      await page.click('#wbFoot button');
+      await until(page, () => app.count('workshop_browse') === 20);
+      await page.waitForSelector('#wbFoot button');
+      // Whoever scrolls is there, and needs no button.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 20);
+      await scroll(page, END);
+      await until(page, () => app.count('workshop_browse') > 20);
     });
 
     test('nothing found with filters offers to reset them', async (t) => {
@@ -2762,6 +2812,99 @@ describe('wallpapers', () => {
         await settled(page);
         assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#page-wallpapers, #page-wallpapers .card, .wf-side:not([hidden])')].filter((x) => x.scrollWidth > x.clientWidth).map((x) => x.className)), [], String(width));
       }
+    });
+
+    for (const [which, id] of [['mine', '#wp'], ['browse', '#wb']]) {
+      test(`what lies under the filters is out of reach until they are closed: ${which}`, async (t) => {
+        const page = await browse(t, null, { viewport: { width: 760, height: 800 } });
+        await view(page, which);
+        const card = `${id}Grid .wp-play`;
+        // The titles that Chromium tells a screen reader.
+        const reader = await page.context().newCDPSession(page);
+        const seen = async () => {
+          const { nodes } = await reader.send('Accessibility.getFullAXTree');
+          const told = new Set(nodes.filter((x) => !x.ignored && x.name).map((x) => x.name.value));
+          return (await page.locator(`${id}Grid .wp-title`).allTextContents()).filter((title) => [...told].some((name) => name.includes(title)));
+        };
+        const inCards = () => page.evaluate((g) => document.querySelector(g).contains(document.activeElement), `${id}Grid`);
+        const open = async () => { await page.click(`${id}Fold`); assert.ok(await page.isVisible(`${id}Side`)); };
+        const closed = async (how) => {
+          assert.ok(!await page.isVisible(`${id}Side`), how);
+          assert.equal(await page.evaluate(() => document.activeElement.id), `${id.slice(1)}Fold`, how);
+        };
+        const before = await seen();
+        assert.ok(before.length > 3, `${before}`);
+        await open();
+        // With the keyboard, from the last of the filters.
+        await page.focus(`${id}Side .wf-genre:last-of-type`);
+        for (let i = 0; i < 3; i++) { await page.keyboard.press('Tab'); assert.ok(!await inCards(), `${i + 1} times Tab`); }
+        await page.locator(card).first().evaluate((b) => b.focus());
+        assert.ok(!await inCards());
+        // And for a screen reader.
+        assert.deepEqual(await seen(), []);
+        // Escape closes them wherever the focus is: on nothing, after a click on text,
+        await page.click(`${id}Side .wf-head b`);
+        assert.equal(await page.evaluate(() => document.activeElement.tagName), 'BODY');
+        await page.keyboard.press('Escape');
+        await closed('on nothing');
+        // in the filters, in the tools, and on the rest of the page.
+        for (const place of [`${id}Side input`, `${id}Search`, '#wpVolume', '#wpStop']) {
+          await open();
+          await page.locator(place).first().focus();
+          await page.keyboard.press('Escape');
+          await closed(place);
+        }
+        assert.deepEqual(await seen(), before);
+        await page.locator(card).first().focus();
+        assert.ok(await inCards());
+        // Also by another click on the button, or by going to the other list and back.
+        await open();
+        await page.click(`${id}Fold`);
+        await closed('the button');
+        await open();
+        await view(page, which === 'mine' ? 'browse' : 'mine');
+        await view(page, which);
+        assert.ok(!await page.isVisible(`${id}Side`));
+        assert.deepEqual(await seen(), before);
+        // In a wide window they stand beside the cards, and Escape is not for them.
+        await open();
+        await page.locator(`${id}Side input`).first().focus();
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await until(page, (g) => !document.querySelector(g).closest('[inert]'), `${id}Grid`);
+        await page.keyboard.press('Escape');
+        assert.ok(await page.isVisible(`${id}Side`));
+        assert.ok((await seen()).length > 3);
+        // Made narrow again they go, and the keyboard goes on with their button.
+        assert.ok(await page.evaluate((side) => document.querySelector(side).contains(document.activeElement), `${id}Side`));
+        await page.setViewportSize({ width: 760, height: 800 });
+        await until(page, (side) => document.querySelector(side).hidden, `${id}Side`);
+        await closed('narrow again');
+        assert.equal(await count(page, 'workshop_open'), 0);
+      });
+    }
+
+    test('another panel can lie over the cards in the same way, one at a time', async (t) => {
+      const page = await browse(t, null, { viewport: { width: 760, height: 800 } });
+      await page.evaluate(() => {
+        const panel = document.createElement('aside');
+        panel.id = 'other';
+        document.querySelector('#wbSide').parentNode.append(panel);
+        window.lay = (open) => { panel.hidden = !open; wpLayOver(panel, open, () => { window.lay(false); document.querySelector('#wbSearch').focus(); }); };
+        window.lay(true);
+      });
+      const state = () => page.evaluate(() => [['#other', '#wbSide', '.wb-foot'].map((x) => !document.querySelector(x).closest('[inert], [hidden]')), document.activeElement.id]);
+      assert.deepEqual((await state())[0], [true, false, false]);
+      await page.click('#wbFold');
+      assert.deepEqual(await state(), [[false, true, false], 'wbFold']);
+      await page.evaluate(() => window.lay(true));
+      assert.deepEqual((await state())[0], [true, false, false]);
+      // Escape is for this page only as long as it is shown.
+      await page.click('nav button[data-page="devices"]');
+      await page.keyboard.press('Escape');
+      await page.click('nav button[data-page="wallpapers"]');
+      assert.deepEqual((await state())[0], [true, false, false]);
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await state(), [[false, false, true], 'wbSearch']);
     });
 
     test('a click opens Steam, and what has arrived plays with the next one', async (t) => {

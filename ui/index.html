@@ -778,7 +778,7 @@
         </div>
         <div class="wf-split">
           <aside class="wf-side" id="wpSide" aria-label="Filters">Loading&hellip;</aside>
-          <div class="wf-cover" id="wpCover" hidden></div>
+          <div class="wf-cover" hidden></div>
           <div class="wp-empty" id="wpEmpty">Looking for your wallpapers&hellip;</div>
           <div class="wp-grid" id="wpGrid" hidden></div>
         </div>
@@ -805,7 +805,7 @@
         </div>
         <div class="wf-split">
           <aside class="wf-side" id="wbSide" aria-label="Filters">Loading&hellip;</aside>
-          <div class="wf-cover" id="wbCover" hidden></div>
+          <div class="wf-cover" hidden></div>
           <div class="wp-grid" id="wbGrid"><div class="wp-empty wb-foot" id="wbFoot" role="status" tabindex="-1"></div></div>
         </div>
       </div>
@@ -3801,6 +3801,27 @@ function wpFilter() {
   $('#wpGrid').scrollTop = 0;
 }
 
+// ---- A panel over a list ----
+// In a narrow window what stands beside a list lies over it. Nobody can see what is
+// under it then, so neither the keyboard nor a screen reader gets there. Escape
+// closes it, and so does a click beside it. `shut` also says where the keyboard goes
+// on. The panel is in a .wf-split, with the list and a .wf-cover.
+let wpOver = null; // { panel, shut } of the one that is open
+function wpLayOver(panel, open, shut) {
+  if (open && wpOver && wpOver.panel !== panel) { // only one at a time
+    const at = document.activeElement;
+    wpOver.shut();
+    at.focus({ preventScroll: true });
+  }
+  if (open) wpOver = { panel, shut }; else if (wpOver && wpOver.panel === panel) wpOver = null;
+  for (const el of panel.parentNode.children) {
+    if (el.matches('.wf-cover')) el.hidden = !open; else if (el !== panel) el.inert = open;
+  }
+}
+for (const cover of document.querySelectorAll('.wf-cover')) cover.onclick = () => wpOver && wpOver.shut();
+// On the document, as the focus is nowhere after a click on text.
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && wpOver && wpOpen()) wpOver.shut(); });
+
 // ---- The filters beside both lists ----
 // The app says what there is to choose from, and the page adds what only it can
 // tell. What is chosen has the names that browse() has for it, and only what
@@ -3818,7 +3839,7 @@ const wfViews = {
   browse: { id: '#wb', all: null, first: null, chosen: {}, folded: false, counts: [], ...WF_FIRST.browse },
 };
 const wfNarrow = matchMedia('(max-width: 1000px)'); // as in the styles: the filters lie over the cards
-let wfOver = false;                // and are opened there. That isn't remembered
+let wfOver = null;                 // the view where they were opened there. That isn't remembered
 
 const wfOn = (v, key) => v.chosen[key] || v.first[key];
 const wfFiltered = (view) => Object.keys(wfViews[view].chosen).length > 0;
@@ -3887,7 +3908,7 @@ function wfFilter() {
   const [only, types, ratings, wanted, hidden] = ['only', 'types', 'ratings', 'wanted', 'hidden'].map((key) => wfOn(v, key));
   return (x, own) => {
     const type = v.all.types.find((tag) => tag.toLowerCase() === x.kind) || WF_OTHER, has = (tag) => x.tags.includes(tag);
-    return types.includes(type) && (!x.rating || ratings.includes(x.rating))
+    return (x.kind === 'unknown' || types.includes(type)) && (!x.rating || ratings.includes(x.rating))
       && !(only.includes('Customizable') && x.customizable === false) && !(only.includes(WF_OWN) && !own)
       && (wanted.length ? wanted.some(has) : true) && (wanted.length > 1 || !hidden.some(has)); // as Browse does it
   };
@@ -3952,11 +3973,12 @@ function wfBuild(view, { resolutions }) {
     wpEl('p', 'wf-hint', "Click once for wanted, twice for hidden. With several wanted, any of them will do, and hidden ones don't count."), ...v.all.wanted.map(genre)));
 }
 
-const wfOpen = (view) => (wfNarrow.matches ? wfOver : !wfViews[view].folded);
+const wfOpen = (view) => (wfNarrow.matches ? wfOver === view : !wfViews[view].folded);
 function wfShow(view) {
   const v = wfViews[view], side = $(v.id + 'Side'), fold = $(v.id + 'Fold'), open = wfOpen(view);
+  if (!open && side.contains(document.activeElement)) fold.focus();
   side.hidden = !open;
-  $(v.id + 'Cover').hidden = !open || !wfNarrow.matches;
+  wpLayOver(side, open && wfNarrow.matches, () => { wfOver = null; wfShow(view); fold.focus(); });
   fold.setAttribute('aria-expanded', open);
   if (!v.all) return;
   side.querySelectorAll('input').forEach((i) => { i.checked = wfOn(v, i.name).includes(i.value); });
@@ -3991,21 +4013,15 @@ function wfReset(view) {
   if (view === 'browse') wbAnew(); else wpFilter();
 }
 
-function wfShut(view) {
-  wfOver = false;
-  wfShow(view);
-  $(wfViews[view].id + 'Fold').focus();
-}
 for (const [view, v] of Object.entries(wfViews)) {
   $(v.id + 'Fold').onclick = () => {
-    if (wfNarrow.matches) wfOver = !wfOver; else { v.folded = !v.folded; wfSave(); }
+    if (wfNarrow.matches) wfOver = wfOpen(view) ? null : view; else { v.folded = !v.folded; wfSave(); }
     wfShow(view);
   };
-  $(v.id + 'Cover').onclick = () => wfShut(view);
-  $(v.id + 'Side').parentNode.parentNode.addEventListener('keydown', (e) => { if (e.key === 'Escape' && wfNarrow.matches && wfOver) wfShut(view); });
   wfShow(view);
 }
-wfNarrow.addEventListener('change', () => { wfOver = false; Object.keys(wfViews).forEach(wfShow); });
+const wfClose = () => { wfOver = null; Object.keys(wfViews).forEach(wfShow); }; // where they lie over the cards
+wfNarrow.addEventListener('change', wfClose);
 
 async function wpBusy(button, text, work) {
   const name = button.textContent, focused = document.activeElement === button;
@@ -4083,6 +4099,7 @@ const WB_CLICKED = 1000;           // ms that a card stays off after Steam was o
 const WB_AHEAD = 600;              // px below the view, or as many as it is high: with fewer the next page is asked for
 const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them ...
 const WB_FEW = 5, WB_FEW_AT = 5;   // ... or so many with fewer new ones than that
+const WB_ALONE = 10;               // so many pages are asked for in all, until the user scrolls or clicks
 const WB_WHY = 300;                // letters of a reason
 const WB_PICTURES = /^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//;
 const WB_REPLACED = 'Something else was searched for since.'; // the app dropped a question for a newer one
@@ -4095,6 +4112,7 @@ let wbTyping = null;               // the timer while something is typed
 let wbBusy = false;                // a question is on its way
 let wbStop = null;                 // why no more is asked for by itself: { text, err, buttons }
 let wbPage = 0, wbEmpty = 0, wbThin = 0; // the last page that is here, and how many had nothing or little new since one had
+let wbAlone = 0;                   // how many were asked for since the user scrolled or clicked
 const wbCards = new Map();         // id -> { item, el, play, pic, since, near, img, trouble }, in Steam's order; trouble: why Steam didn't open
 const wbWaiting = new Set();       // ids that were opened in Steam and may arrive
 const wbClicked = new Set();       // ids whose click isn't over yet, so another one doesn't count
@@ -4119,8 +4137,10 @@ function wbAsks() {
   return { search: $('#wbSearch').value.trim(), sort, ...(sort === 'trend' && { days }), ratings, ...rest,
     ...(tags.length && { only: tags }), ...((wanted.length || hidden.length) && { genres: { wanted, hidden } }) };
 }
-// Who has the number of an item, or a link to it, wants that one.
-const wbLeavesOut = ({ search }) => (wfViews.browse.chosen.only || []).includes(WF_NOT_YET) && !/^\d+$|steamcommunity\.com\/.*[?&]id=\d/i.test(search);
+// Who has the number of an item, or a link to it, wants that one, whatever is chosen.
+const wbIsItem = (search) => /^\d{6,20}$|steamcommunity\.com\/.*[?&]id=\d/i.test(search);
+const wbLeavesOut = ({ search }) => (wfViews.browse.chosen.only || []).includes(WF_NOT_YET) && !wbIsItem(search);
+const wbFiltered = () => wfFiltered('browse') && !wbIsItem(wbQuery.search);
 // The saved filters are here, or what there is to choose from: that may be another list.
 function wbAgain() {
   if (wbQuery && JSON.stringify([wbAsks(), wbLeavesOut(wbAsks())]) !== JSON.stringify([wbQuery, wbNotYet])) wbAnew();
@@ -4140,7 +4160,7 @@ function wbAnew() {
   wbTurn++;
   wbBusy = false;
   wbStop = null;
-  wbPage = wbEmpty = wbThin = 0;
+  wbPage = wbEmpty = wbThin = wbAlone = 0;
   wbQuery = wbAsks();
   wbNotYet = wbLeavesOut(wbQuery);
   wbNear.disconnect();
@@ -4157,6 +4177,8 @@ async function wbMore() {
   const grid = $('#wbGrid');
   if (!wbQuery || !wbShown() || wbTyping || wbBusy || wbStop) return;
   if (grid.scrollHeight - grid.scrollTop - grid.clientHeight > Math.max(grid.clientHeight, WB_AHEAD)) return;
+  if (wbAlone >= WB_ALONE) { wbStop = { buttons: ['further'] }; return wbShowFoot(); }
+  wbAlone++;
   const turn = wbTurn;
   wbBusy = true;
   wbArrived.clear();
@@ -4172,7 +4194,7 @@ async function wbMore() {
   const added = wbAdd(r.items);
   wbEmpty = added.length ? 0 : wbEmpty + 1;
   wbThin = added.length < WB_FEW ? wbThin + 1 : 0;
-  const reset = wfFiltered('browse') ? ['reset'] : [];
+  const reset = wbFiltered() ? ['reset'] : [];
   if (!wbCards.size && wbPage >= r.pages) wbStop = { text: wbNothing(), buttons: reset };
   else if (wbCards.size >= WB_MOST) wbStop = { text: `Search to narrow it down. Only the first ${WB_MOST} are shown here.` };
   else if (wbPage >= r.pages) wbStop = { text: "That's all of them." };
@@ -4188,7 +4210,7 @@ async function wbMore() {
 }
 
 function wbNothing() {
-  const none = wfNone('browse'), filtered = wfFiltered('browse');
+  const filtered = wbFiltered(), none = filtered && wfNone('browse');
   if (none) return wfNoneText(none);
   if (wbQuery.search) return `Nothing in the Workshop matches \u201c${wbQuery.search}\u201d${filtered ? ' with these filters' : ''}.`;
   return filtered ? 'The Workshop has nothing with these filters.' : 'The Workshop has nothing to show.';
@@ -4207,7 +4229,7 @@ const WB_BUTTONS = {
 };
 function wbGoOn() {
   wbStop = null;
-  wbEmpty = wbThin = 0;
+  wbEmpty = wbThin = wbAlone = 0;
   wbMore();
 }
 function wbShowFoot() {
@@ -4387,8 +4409,7 @@ function wbVisit() {
 }
 wpSeg('#wpView', 'mine', (v) => {
   wbBrowsing = v === 'browse';
-  wfOver = false;
-  wfShow(v);
+  wfClose();
   $('#wpMine').hidden = wbBrowsing;
   $('#wpBrowse').hidden = $('#wbHow').hidden = !wbBrowsing;
   wpSay('');
@@ -4400,7 +4421,11 @@ document.addEventListener('visibilitychange', () => {
   for (const card of wbCards.values()) wbPicture(card);
   wbVisit();
 });
-$('#wbGrid').addEventListener('scroll', wbMore);
+$('#wbGrid').addEventListener('scroll', () => {
+  if (wbAlone >= WB_ALONE && wbStop && !wbStop.text) wbStop = null; // whoever scrolls needs no button
+  wbAlone = 0;
+  wbMore();
+});
 new ResizeObserver(wbMore).observe($('#wbGrid'));
 $('#wbSearch').addEventListener('input', () => {
   wbShowSort();
