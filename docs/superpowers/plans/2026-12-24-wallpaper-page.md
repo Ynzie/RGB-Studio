@@ -14,7 +14,7 @@
 
 - Everything in "Rules", "Limits" and "What there won't be" of the spec, and the Global Constraints of `2026-12-23-workshop-browser.md` (hosts, caps, one request a second).
 - No code is copied from anyone else.
-- The player is frame-rust 3.0.0; its source is read for facts only (`v3.0.0` in the clone).
+- The player is frame-rust 3.1.0; its source is read for facts only (`v3.1.0` in the clone).
 - Caps for a wallpaper's own settings: 200 of them, 200 options in a list, 200 characters a label, 1000 a text, `project.json` as large as the library reads it today.
 - What was saved by 1.4.0 is taken over; an older version finds its own settings unharmed.
 - Existing style of code, comments, log lines and page. English only. The repository is public.
@@ -61,7 +61,7 @@
 - Produces: `wallpapers.look(path)` → `{own:[{key,label,kind:'switch'|'slider'|'color'|'list'|'text'|'heading',value,default,min,max,step,options:[{label,value}],shown:bool}], fileSettings: n, picture:{brightness,contrast,saturation,hue,gamma,fit,flipX,flipY,speed}, can:[...]}`; `wallpapers.setLook(path, {own:{key:value}, picture:{...}})` → the same; `wallpapers.resetLook(path, 'own'|'picture')`.
 - Consumes: `Players`' restart after 400 ms of quiet, as for the volume.
 
-- [ ] **Step 1: Find out** in the player's 3.0.0 source, for scene, video, web, preset, picture and GIF: which settings each really applies, how a color, a list and a switch have to be written, how the key of a wallpaper is made from its path, and whether giving the player an `APPDATA` of its own keeps the user's frame-rust settings out without hurting WebView2 or mpv. Put a table in the report.
+- [ ] **Step 1: Find out** in the player's 3.1.0 source, for scene, video, web, preset, picture and GIF: which settings each really applies, how a color, a list and a switch have to be written, how the key of a wallpaper is made from its path, and whether giving the player an `APPDATA` of its own keeps the user's frame-rust settings out without hurting WebView2 or mpv. Put a table in the report.
 - [ ] **Step 2: Failing tests** for reading (all kinds, odd ones of Review Focus 3, conditions, a preset's values), for checking values, for what is written for the player, for saving and taking over, for one restart.
 - [ ] **Step 3: Build it.** The player's file is made anew before each start and holds nothing but what RGB Studio decided.
 - [ ] **Step 4: Commit** `Change a wallpaper's own settings`

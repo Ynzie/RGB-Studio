@@ -270,9 +270,9 @@ RGB Studio stands on other people's reverse-engineering work. Thank you to:
   backend that talks to most devices. Not included here: the build downloads
   the official release, and its source is at the link.
 - **frame-rust** by aliumutidiz (GPL-3.0-only) - plays the wallpapers, as a program
-  of its own. Not in this repo: the build puts its release v3.0.0 into the app,
+  of its own. Not in this repo: the build puts its release v3.1.0 into the app,
   and the source of that is at
-  https://github.com/aliumutidiz/frame-rust/tree/v3.0.0. Its license
+  https://github.com/aliumutidiz/frame-rust/tree/v3.1.0. Its license
   and those of what it contains (`THIRD_PARTY_NOTICES.txt`) are beside it in the
   installed app, in `resources\bin\frame-rust`.
 - **mpv** (https://github.com/mpv-player/mpv) and **FFmpeg**

@@ -1,4 +1,4 @@
-# Downloads frame-rust's wallpaper player (3.0.0) into bin\frame-rust.
+# Downloads frame-rust's wallpaper player (3.1.0) into bin\frame-rust.
 # "Build RGB Studio.bat" runs this with -IfNeeded, which does nothing if exactly
 # this version is there. With -Check it only looks for it, and ends with 1 if it
 # isn't. To get it again, quit RGB Studio and run:
@@ -13,11 +13,11 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'      # much faster downloads in Windows PowerShell
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$version = '3.0.0'
-$url = 'https://github.com/aliumutidiz/frame-rust/releases/download/v3.0.0/frame-rust-v3.0.0-win64-portable.zip'
-$sha256 = '33f029bc944f90fa8389544b0ff5d8042c7a39c0be4a5b363dd4e70a4ec6367a'
+$version = '3.1.0'
+$url = 'https://github.com/aliumutidiz/frame-rust/releases/download/v3.1.0/frame-rust-v3.1.0-win64-portable.zip'
+$sha256 = 'ba1378462a49449f727b52fac527d88e9f6961acb75b983399a10d569c7d6580'
 # Of frame-tools.exe itself, which doesn't say its version.
-$program = 'e3f613472eb5114b91e7cbf864287fea1eefe9e496fdf6e301ad0ae30c0ce7e3'
+$program = 'd2ee4573486f0775164345a4509f37d3f1e110528463ba245a50e957d3ac9a93'
 
 $dest = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\frame-rust'
 $exe = Join-Path $dest 'frame-tools.exe'
