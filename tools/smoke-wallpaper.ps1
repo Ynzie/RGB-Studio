@@ -249,6 +249,15 @@ function Restart-App {
   Open-App
 }
 
+# For a part that begins with an app of its own: one that didn't go through to the end
+# leaves its app open.
+function Stop-App {
+  Close-Page $page
+  $global:page = $null
+  Get-App | Stop-Process -Force -ErrorAction SilentlyContinue
+  [void](Wait-For 20 { -not (Get-App) -and -not (Get-Player) -and -not (Get-Helper) })
+}
+
 # ---- Browse Workshop ----
 # Its list is Steam's own. There is no Steam here to open an item in, though: this
 # makes one that only writes down how it was started.
@@ -323,14 +332,14 @@ function Read-Browse {
 # Waits for the answer to what was asked for after so many others. If Steam doesn't
 # answer, it is asked once more, with the page's own button. That Steam refuses or is
 # slow here says nothing about the app: then this only warns, and gives nothing. An
-# answer that can't be read is a failure.
+# answer that can't be read is a failure. Whoever came from a preset gets a way back too.
 function Wait-Answer($what, [int]$after) {
   foreach ($try in 1, 2) {
     $answer = Wait-For 90 { $all = @((Read-Browse).answers); if ($all.Count -gt $after) { $all[-1] } }
     if (-not $answer -or $answer.ok -or $answer.unreadable) { break }
     Note "${what}: no list after $($answer.ms) ms: $($answer.error)"
     $now = Read-Browse
-    Check "${what}: the page says why there is none, with two ways on" ($now.error -and $now.foot.StartsWith($answer.error) -and ($now.buttons -join ', ') -eq 'Try again, Open the Workshop in Steam') $now.foot
+    Check "${what}: the page says why there is none, with two ways on" ($now.error -and $now.foot.StartsWith($answer.error) -and ($now.buttons -join ', ') -match '^Try again, Open the Workshop in Steam(, Go back)?$') $now.foot
     if ($try -eq 1) {
       Start-Sleep 30
       $after = @((Read-Browse).answers).Count
@@ -440,12 +449,14 @@ function Push-OnCard($id, $selector) {
   Start-Sleep 1
   Push-Tab "#wbGrid .wp-card[data-id=`"$id`"] $selector"
 }
-# Has the page keep all that a card says from now on. Asked for it from here, some of
-# it would be gone again.
+# Has the page keep all that a card says from now on, without what it says already.
+# Asked for it from here, some of it would be gone again.
 function Watch-Card($id) {
   [void](Invoke-Page $page @"
 (() => { const card = document.querySelector('#wbGrid .wp-card[data-id="$id"]'), said = window.smokeCard = [];
-  new MutationObserver(() => { const badge = card.querySelector('.wp-badge'), text = badge ? badge.textContent : ''; if (text !== said[said.length - 1]) said.push(text) }).observe(card, { childList: true, subtree: true, characterData: true });
+  const now = () => (card.querySelector('.wp-badge') || {}).textContent || '';
+  let last = now();
+  new MutationObserver(() => { if (now() !== last) said.push(last = now()) }).observe(card, { childList: true, subtree: true, characterData: true });
 })()
 "@)
 }
@@ -456,7 +467,7 @@ function Open-Browse($what, [int]$count) {
   Watch-Answers
   Show-View 'browse'
   if (-not (Wait-Answer $what 0)) { Use-MadeUpList 4 }
-  $ids = @(Wait-For 10 { $free = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq 'Subscribe' } | Select-Object -First $count); if ($free.Count -eq $count) { $free } })
+  $ids = @(Wait-For 10 { $free = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq 'Subscribe' } | Select-Object -First $count); if ($free.Count -eq $count) { $free } } | Where-Object { $_ })
   if ($ids.Count -ne $count) { throw "there aren't $count wallpapers to try" }
   $ids
 }
@@ -539,14 +550,14 @@ function Test-Icon($what) {
   Check $what ($menu -and $closed) "closed again: $closed; $state"
 }
 
-# Clicks "Quit RGB Studio" in it. Gives whether there was one to click.
+# Clicks "Quit RGB Studio" in it. Gives when, or nothing if there was none to click.
 function Push-Quit {
   $menu = Open-IconMenu
   Check 'the icon''s menu is open' $menu (Get-MenuState)
   if (-not $menu) {
     Save-Screenshot (Join-Path $Out 'failed-tray.png')
     [void](Close-IconMenu)
-    return $false
+    return
   }
   $at = [Desktop]::MenuPlace($menu, 'Quit RGB Studio')
   if (-not $at) {
@@ -554,8 +565,8 @@ function Push-Quit {
     $box = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
     $at = [int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2)
   }
+  Get-Date
   [Native]::Click($at[0], $at[1])
-  $true
 }
 
 # ---- The helper that talks to Steam ----
@@ -577,9 +588,10 @@ function Test-Helper($what) {
   $one = $found[0]
   Check "${what}: one helper is at work, the bundled one" ($found.Count -eq 1 -and $one.ExecutablePath -eq $helperFile) (($found | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join ' / ')
   if (-not $one) { return }
-  $level = [Desktop]::Integrity($one.ProcessId)
-  Check "${what}: it isn't admin, and the app has started it" ($level -eq 8192 -and -not [Native]::IsElevated($one.ProcessId) -and $one.ParentProcessId -eq $app.ProcessId) `
-    "integrity level $level, started by process $($one.ParentProcessId), the app is $($app.ProcessId)"
+  # It may end while it is looked at.
+  $level, $admin = try { [Desktop]::Integrity($one.ProcessId); [Native]::IsElevated($one.ProcessId) } catch { "unknown: $_", $true }
+  Check "${what}: it isn't admin, and the app has started it" ($level -eq 8192 -and -not $admin -and $one.ParentProcessId -eq $app.ProcessId) `
+    "integrity level $level, admin $admin, started by process $($one.ParentProcessId), the app is $($app.ProcessId)"
   $one
 }
 function Test-NoHelper($what, [int]$seconds) {
@@ -1038,15 +1050,18 @@ $parts = [ordered]@{
     $after = Get-Memory (Get-Family $scene)
     Note "the player's memory: $($before.Private) MB private before, $($after.Private) MB now; in use $($before.Working) MB, then $($after.Working) MB. There is no real graphics card here"
     # What is on the screen could still be the last picture of before.
-    [void][Desktop]::Clear()
-    $back = Wait-For 20 { (Read-PlayerLog) -match 'Resuming from free-memory pause' }
-    Check 'nothing covers it any more: the same player loads it anew' ($back -and (Get-Player).Id -eq $scene) "process $scene, now $((Get-Player).Id), it says: $back"
-    Start-Sleep 1
-    Test-Seen 'the scene, once nothing covers it' $colors.scene
-    [Desktop]::Unhide($window)
-    Start-Sleep 1
-    Push-InPage $page '#winMax'
-    [void](Wait-For 10 { -not [Native]::IsZoomed($window) })
+    try {
+      [void][Desktop]::Clear()
+      $back = Wait-For 20 { (Read-PlayerLog) -match 'Resuming from free-memory pause' }
+      Check 'nothing covers it any more: the same player loads it anew' ($back -and (Get-Player).Id -eq $scene) "process $scene, now $((Get-Player).Id), it says: $back"
+      Start-Sleep 1
+      Test-Seen 'the scene, once nothing covers it' $colors.scene
+    } finally {
+      [Desktop]::Unhide($window)
+      Start-Sleep 1
+      Push-InPage $page '#winMax'
+      [void](Wait-For 10 { -not [Native]::IsZoomed($window) })
+    }
     Show-PlayerLogs
     Test-Anew 'the switch is off again' 'Smoke Scene' { Push-Tab 'label[for=wpFree]' }
     Check 'and the player hears of that too' ((Get-PlayerSettings) -and (Get-PlayerSettings) -notmatch 'pause_free_memory') (Get-PlayerSettings)
@@ -1470,7 +1485,9 @@ $parts = [ordered]@{
       Save-Screenshot (Join-Path $Out 'browse-filters.png')
       if (-not (& $ask 'the filters reset' "document.querySelector('#wbSide .wf-reset').click()")) { return }
       [void](Wait-For 10 { @(& $kinds).Count })
-      Check 'after Reset there are as many as before' ((Read-Browse).answers[-1].count -gt $now.answers[-1].count) "$((Read-Browse).answers[-1].count), without filters it was $all"
+      # Steam doesn't count quite the same each time.
+      $anew = (Read-Browse).answers[-1].count
+      Check 'after Reset there are about as many as before' ($anew -gt $now.answers[-1].count -and [math]::Abs($anew - $all) -le 0.1 * $all) "$anew, without filters it was $all"
       if (-not (& $ask 'nothing is searched for any more' (& $type ''))) { return }
       Check 'and the best match is no choice any more' (-not (Invoke-Page $page "[...document.querySelector('#wbSort').options].map((o) => o.value)" | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -eq 'match' })) (Invoke-Page $page "document.querySelector('#wbSort').value")
       $true
@@ -1562,7 +1579,7 @@ $parts = [ordered]@{
   # Steam with, though a made-up one. It says what Steam would say, and the files come
   # from here.
   'one click' = {
-    [void](Wait-For 10 { -not (Get-App) })
+    Stop-App
     New-Item -ItemType Directory -Force -Path (Join-Path $engine 'bin') | Out-Null
     Copy-Item $SteamDll (Join-Path $engine 'bin\steam_api64.dll')
     Remove-Item $steamStarts, $steamCalls, $steamDoes -ErrorAction SilentlyContinue
@@ -1585,6 +1602,10 @@ $parts = [ordered]@{
     Check 'it has said goodbye to Steam' ((Get-SteamCalls)[-1] -eq 'Shutdown') ((Get-SteamCalls) -join ' | ')
     Complete-Item $id @{ title = "From Steam $id"; type = 'web'; file = 'index.html' } "<!doctype html><title>Smoke</title><body style=`"margin:0;background:rgb($($colors.steam.R),$($colors.steam.G),$($colors.steam.B))`">"
     Check 'with them it says Play' (Wait-For 20 { (Get-Badge $id).badge -eq 'Play' }) (& $say $id)
+    $mine = { @(Get-Cards | ForEach-Object { $_.title }) }
+    Show-View 'mine'
+    Check 'and is in My wallpapers' (Wait-For 10 { (& $mine) -contains "From Steam $id" }) ((& $mine) -join ', ')
+    Show-View 'browse'
     Push-Card $id
     [void](Wait-Shown 'one click' "From Steam $id" $colors.steam)
 
@@ -1599,11 +1620,16 @@ $parts = [ordered]@{
     Check 'Keep changes nothing' (-not (& $box) -and (Get-Badge $id).badge -eq 'Playing' -and (Get-Player) -and -not ((Get-SteamCalls) -match '^Unsub')) (& $say $id)
     Push-OnCard $id '.ws-leave'
     [void](Wait-For 5 $box)
+    $plays = Get-Player
+    [void]$plays.Handle # or Windows forgets when it ended
     Push-OnCard $id '.ws-ask .btn.secondary'
-    [void](Wait-For 20 { (Get-SteamCalls)[-1] -eq "UnsubscribeItem v021 $id" })
-    Check 'the answer Unsubscribe does it' ((Get-SteamCalls)[-1] -eq "UnsubscribeItem v021 $id") (& $say $id)
-    Check 'and what plays has ended before' (-not (Get-Player)) "$(@(Get-Player).Count) players"
+    # This one only lives for some seconds.
     [void](Test-Helper 'unsubscribing')
+    $asked = Wait-For 20 { if ((Get-SteamCalls) -contains "UnsubscribeItem v021 $id") { (Get-Item $steamCalls).LastWriteTime } }
+    Check 'the answer Unsubscribe does it' $asked (& $say $id)
+    $ended = if ($plays.HasExited) { $plays.ExitTime }
+    Check 'and what plays has ended before' ($asked -and $ended -and $ended -le $asked -and -not (Get-Player)) `
+      "$(if ($ended -and $asked) { "$([math]::Round(($asked - $ended).TotalMilliseconds)) ms before" } else { 'not seen' }), $(@(Get-Player).Count) players now"
     # As Steam does it, a moment later.
     $folder = Join-Path $steam "$workshop\$id"
     Remove-Item -LiteralPath $folder -Recurse -Force
@@ -1612,7 +1638,7 @@ $parts = [ordered]@{
     $kept = (Read-Json 'settings.json').wallpapers
     Check 'it isn''t kept for the next start' (($kept.monitors | ConvertTo-Json -Compress) -notmatch $id) ($kept.monitors | ConvertTo-Json -Compress)
     Show-View 'mine'
-    Check 'and is out of My wallpapers' (Wait-For 10 { -not (Get-Cards | Where-Object { $_.title -eq "From Steam $id" }) }) ((Get-Cards | ForEach-Object title) -join ', ')
+    Check 'and is out of My wallpapers, where the others still are' (Wait-For 10 { $left = & $mine; $left -contains 'Smoke Page' -and $left -notcontains "From Steam $id" }) ((& $mine) -join ', ')
     Show-View 'browse'
 
     # One that is made of another one. Its card leads to that, by the number, which
@@ -1651,8 +1677,8 @@ $parts = [ordered]@{
   # Steam does nothing of what it is asked for, so the helper is still at work when the
   # app ends.
   'the app ends while Steam is asked' = {
+    Stop-App
     Write-Text $steamDoes 'ignores'
-    [void](Wait-For 20 { -not (Get-App) -and -not (Get-Helper) })
     Open-App
     $id = Open-Browse 'before the app is killed' 1
     Push-Card $id
@@ -1668,6 +1694,8 @@ $parts = [ordered]@{
     $id = Open-Browse 'before Quit' 1
     Push-Card $id
     $helper = Test-Helper 'before Quit'
+    $helper = if ($helper) { Get-Process -Id $helper.ProcessId -ErrorAction SilentlyContinue }
+    if ($helper) { [void]$helper.Handle }
     Close-Page $page
     $process = Get-Process -Id $app.ProcessId
     [void]$process.Handle # or Windows forgets its exit code
@@ -1677,6 +1705,9 @@ $parts = [ordered]@{
       $ended = $process.WaitForExit(15000)
       Check 'the app ends in time' ($ended -and $process.ExitCode -eq 0 -and $watch.Elapsed.TotalSeconds -lt 9) "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s, exit code $(if ($ended) { $process.ExitCode })"
       Test-NoHelper 'Quit' 5
+      # By itself it would end after half a minute.
+      $gone = if ($helper -and $helper.HasExited) { $helper.ExitTime }
+      Check 'and was still at work when Quit was clicked' ($gone -gt $quit) "clicked at $($quit.ToString('HH:mm:ss.fff')), it ended at $(if ($gone) { $gone.ToString('HH:mm:ss.fff') })"
     } else { Stop-Process -Id $app.ProcessId -Force }
     Remove-Item $steamDoes
   }

@@ -420,7 +420,7 @@ $cases = [ordered]@{
     Test-New $ownFolder 'HKCU' $true $before -more 'wallpaper player started on \S+: Video$|log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$'
     $settings = Read-Json 'settings.json'
     $now = $settings.wallpapers
-    Check 'after the update: every choice is still there' `
+    Check 'after the update: every choice is still in the settings' `
       (($now.own -join '|') -eq $video -and $now.monitors.([Desktop]::MonitorId()) -eq $video -and $now.fps -eq 60 -and $now.volume -eq 35 -and $now.muted -eq $false -and $now.pause -eq $false -and $now.atStartup -eq $true -and $settings.workshopAdult -eq $true) `
       "$($now | ConvertTo-Json -Compress -Depth 5), workshopAdult $($settings.workshopAdult)"
     Test-Uninstall $ownFolder
