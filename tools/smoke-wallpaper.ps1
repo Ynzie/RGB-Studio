@@ -386,7 +386,7 @@ function Switch-Away {
 # One that was opened in Steam from here, and one that was subscribed to in Steam
 # itself, are not finished: whatever the user does, neither says "Play".
 function Test-NotYet($what, $opened, $other) {
-  $right = { (Get-Badge $opened).badge -eq 'Waiting for Steam' -and (Get-Badge $other).badge -eq '' }
+  $right = { (Get-Badge $opened).badge -eq 'Waiting for Steam' -and (Get-Badge $other).badge -eq 'Subscribe' }
   $say = { "'$((Get-Badge $opened).badge)' and '$((Get-Badge $other).badge)'" }
   # The app looks every three seconds.
   Start-Sleep 8
@@ -1201,19 +1201,21 @@ $parts = [ordered]@{
   # As Steam would do it, one step after the other. What it "downloads" is made up.
   'a wallpaper from Steam' = {
     [void](Invoke-Page $page "document.querySelector('#wbGrid').scrollTop = 0")
-    $id, $other = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq '' } | Select-Object -First 2)
+    $id, $other = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq 'Subscribe' } | Select-Object -First 2)
     if (-not $other) { throw 'no two wallpapers to try' }
     Push-Card $id
-    [void](Wait-For 20 { (Get-Badge $id).why })
+    # Subscribing fails, as this Wallpaper Engine has nothing to talk to Steam with. Then
+    # Steam would be opened.
+    [void](Wait-For 40 { (Get-Badge $id).why -like "*Steam isn't installed on this PC." })
     $now = Get-Badge $id
-    Check 'without Steam the wallpaper says so' ($now.why -eq "Steam isn't installed on this PC." -and $now.badge -eq '') "$($now.why) $($now.badge)"
+    Check 'without Steam the wallpaper says so' ($now.why -like "*Steam isn't installed on this PC." -and $now.badge -eq 'Subscribe') "$($now.why) $($now.badge)"
 
     New-Steam
     Start-Process $steamExe '-- steam://try' -Wait
     Check 'the made-up Steam can tell admin rights' ((Get-SteamStarts) -join '|' -eq '-- steam://try, integrity level 12288, admin True') (Get-SteamStarts)
     Remove-Item $steamStarts -ErrorAction SilentlyContinue
     Push-Card $id
-    [void](Wait-For 30 { Get-SteamStarts })
+    [void](Wait-For 60 { Get-SteamStarts })
     Check 'a click opens it in Steam, with the right address and not as admin' ((Get-SteamStarts) -join '|' -eq "-- steam://url/CommunityFilePage/$id, integrity level 8192, admin False") (Get-SteamStarts)
     Check 'it says that it waits for Steam' (Wait-For 5 { (Get-Badge $id).badge -eq 'Waiting for Steam' }) (Get-Badge $id).badge
 
@@ -1246,14 +1248,14 @@ $parts = [ordered]@{
     [void](Wait-For 20 { -not (Get-Player) })
 
     # One that Steam has finished, but that is made of another one that isn't there.
-    $odd = @((Read-Browse).ids | Where-Object { $_ -notin $id, $other -and (Get-Badge $_).badge -eq '' })[0]
+    $odd = @((Read-Browse).ids | Where-Object { $_ -notin $id, $other -and (Get-Badge $_).badge -eq 'Subscribe' })[0]
     $say = { $one = Get-Badge $odd; "badge '$($one.badge)', reason '$($one.why)'" }
     Push-Card $odd
-    [void](Wait-For 5 { (Get-Badge $odd).badge -eq 'Waiting for Steam' })
+    [void](Wait-For 40 { (Get-Badge $odd).badge -eq 'Waiting for Steam' })
     [void](New-WorkshopItem $steam $odd @{ title = "From Steam $odd"; dependency = '2999999999' })
     Write-SteamItems $id, $other, $odd -Installed
     $why = 'The wallpaper this preset is based on isn''t installed.'
-    Check 'finished, but it can''t be played: its card says why' (Wait-For 20 { $one = Get-Badge $odd; $one.why -eq $why -and $one.badge -eq '' }) (& $say)
+    Check 'finished, but it can''t be played: its card says why' (Wait-For 20 { $one = Get-Badge $odd; $one.why -eq $why -and $one.badge -eq 'Open in Steam' }) (& $say)
     Check 'and can still be clicked' (Wait-For 5 { (Invoke-Page $page "document.querySelector('#wbGrid .wp-card[data-id=`"$odd`"] .wp-play').getAttribute('aria-disabled')") -eq 'null' }) (& $say)
     Save-Screenshot (Join-Path $Out 'browse-why.png')
     $again = { Show-View 'mine'; Update-Library; Show-View 'browse' }

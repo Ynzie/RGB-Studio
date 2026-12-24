@@ -126,7 +126,7 @@ function filters() {
 }
 
 const WORKSHOP = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\';
-const about = { tags: [], rating: null, customizable: false, added: null, updated: null, size: null };
+const about = { tags: [], rating: null, customizable: false, added: null, updated: null, size: null, needs: null };
 // An item of the Steam Workshop. Its folder's name is its Workshop id.
 const workshop = (id, title, kind, more = {}) => (
   { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, finished: true, trouble: null, ...about, ...more });
@@ -189,6 +189,7 @@ function steam() {
     sends: {},      // how many items a page really has, where it is fewer: { page: n }
     next: [],       // the next answers, if they are others: { ok: false, error, unreadable }
     noSteam: null,  // why Steam doesn't open
+    going: {},      // what is being subscribed to or not any more: { id: { id, wish, state, done, of, why } }
   };
 }
 
@@ -460,7 +461,7 @@ function fakeTauri(d) {
   const { steam } = d;
   const finished = (id) => {
     const item = w.items.find((x) => idOf(x.path) === id && x.finished);
-    return { path: item && !item.trouble ? item.path : null, trouble: item ? item.trouble : null };
+    return { path: item && !item.trouble ? item.path : null, trouble: item ? item.trouble : null, needs: item ? item.needs : null, progress: steam.going[id] || null };
   };
   Object.assign(answers, {
     workshop_browse: ({ query: q }) => {
@@ -483,13 +484,45 @@ function fakeTauri(d) {
         items: items.map(({ tags, ...x }) => ({ ...x, ...finished(x.id) })) };
     },
     workshop_open: () => (steam.noSteam ? no(steam.noSteam) : fine),
+    workshop_subscribe: ({ id }) => wished(id, 'subscribe'),
+    workshop_unsubscribe: ({ id }) => wished(id, 'unsubscribe'),
   });
+  // As app/src/steam.rs does it: each item once, until it is over.
+  const wished = (id, wish) => {
+    if (!/^\d{1,20}$/.test(id)) return no("This isn't the number of a Workshop item.");
+    const now = steam.going[id];
+    if (now) return now.wish === wish ? fine : no('Steam is still busy with this one. Try again in a moment.');
+    steam.going[id] = { id, wish, state: 'asking', done: 0, of: 0, why: null };
+    app.emit('workshop-progress', steam.going[id]);
+    return fine;
+  };
+  // How that goes on. What Steam unsubscribes from is off the monitors, and gone
+  // from the disk, unless there is a `why`.
+  app.goes = (id, state, { done = 0, of = 0, why = null } = {}) => {
+    const was = steam.going[id], now = steam.going[id] = { ...was, state, done, of };
+    if (state === 'downloading') return app.emit('workshop-progress', now);
+    delete steam.going[id];
+    if (state === 'failed' && was.state === 'downloading') why = "Steam has subscribed to it, but it isn't all here yet. " + why;
+    if (state === 'gone') {
+      app.stopShowing(id);
+      w.items = why ? w.items.map((x) => (idOf(x.path) === id ? { ...x, finished: false } : x)) : w.items.filter((x) => idOf(x.path) !== id);
+      w.age = 0;
+    }
+    app.emit('workshop-progress', { ...now, why });
+  };
+  // Also what is based on it, if the test says so.
+  app.stopShowing = (id, ...based) => {
+    for (const [monitor, path] of Object.entries(w.choice.monitors)) if ([id, ...based].includes(idOf(path))) delete w.choice.monitors[monitor];
+    applied();
+    app.follow();
+  };
   // Steam has downloaded one, or the part of it that makes it look like all.
   app.download = (id, finished = true, trouble = null) => {
     const { title, kind } = steam.items.find((x) => x.id === id);
     const path = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\' + id;
     const item = { ...w.blank, path, title, kind, workshop: true, finished, trouble };
-    w.items = [...w.items.filter((x) => x.path !== path), item];
+    // What is based on it can be played now.
+    w.items = [...w.items.filter((x) => x.path !== path).map((x) => (finished && x.needs === id ? { ...x, trouble: null, needs: null } : x)), item];
     return path;
   };
   // What was opened in Steam is there, but maybe it can't be played.
