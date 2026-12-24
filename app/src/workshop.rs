@@ -45,7 +45,7 @@ const NOT_RATED: &str = "This one has no age rating. Choose all under \"Age rati
 const REPLACED: &str = "Something else was searched for since.";
 pub(crate) const NO_ITEM: &str = "This isn't the number of a Workshop item.";
 const NOT_OPENED: &str = "Windows took too long to open Steam.";
-const NOT_YET: &str = "Steam hasn't downloaded it so far. Click to open it again.";
+const NOT_YET: &str = "Steam hasn't downloaded it so far. Click to try again.";
 /// Steam has it, but the library has something else, or couldn't be read.
 const ELSEWHERE: &str = "Steam has downloaded it. Look for it in My wallpapers, with Rescan.";
 
@@ -1411,6 +1411,28 @@ mod tests {
         let (_, url, form) = &asked[0];
         assert_eq!(url.host_str(), Some("api.steampowered.com"));
         assert!(form.as_ref().unwrap().ends_with("=1234567"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_item_of_another_game_isnt_found_by_its_number() {
+        let rig = Rig::new();
+        let answer = |key: &str, app: Value| {
+            let mut item = item("1234567", "Rain");
+            item.as_object_mut().unwrap().remove("consumer_appid");
+            item[key] = app;
+            Does::Says(json!({"response": {"publishedfiledetails": [item]}}).to_string())
+        };
+        // Both names are Steam's.
+        let others = [
+            answer("consumer_app_id", json!(730)),
+            answer("consumer_appid", json!("730")),
+            answer("consumer_app_id", json!(431960)),
+        ];
+        rig.next(others);
+        for (number, found) in [("1234567", 0), ("2345678", 0), ("3456789", 1)] {
+            let titles = rig.titles(number).await.unwrap();
+            assert_eq!(titles.len(), found, "{number}");
+        }
     }
 
     // ---------- Steam ----------

@@ -176,6 +176,8 @@ impl Work {
             }
             // Not at once: a Steam that is ending has no marks either.
             Order::Unsubscribe(_) if now.duration_since(asked.marked) >= SURE_AFTER => State::Gone,
+            // It is about to be sure.
+            Order::Unsubscribe(_) if !subscribed => return,
             _ if waited >= ANSWER_WITHIN => State::Refused,
             _ => return,
         };
@@ -411,6 +413,25 @@ mod tests {
         assert_eq!(rig.after(100), ["state 5 refused", "state 6 asking"]);
         assert_eq!(rig.after(20_000), ["state 6 refused"]);
         assert_eq!(rig.steam.asked(), ["+5", "-6"]);
+    }
+
+    #[test]
+    fn a_mark_that_goes_late_is_no_refusal() {
+        let mut rig = Rig::new();
+        rig.steam.mark(5, SUBSCRIBED);
+        rig.steam.mark(6, SUBSCRIBED);
+        rig.take(&["unsubscribe 5", "unsubscribe 6"]);
+        rig.after(0);
+        assert!(rig.after(19_000).is_empty());
+        rig.steam.mark(5, 0);
+        assert!(rig.after(2900).is_empty());
+        assert_eq!(rig.after(100), ["state 5 gone", "state 6 asking"]);
+        // One that comes back is.
+        assert!(rig.after(19_000).is_empty());
+        rig.steam.mark(6, 0);
+        assert!(rig.after(2000).is_empty());
+        rig.steam.mark(6, SUBSCRIBED);
+        assert_eq!(rig.after(250), ["state 6 refused"]);
     }
 
     #[test]

@@ -47,6 +47,7 @@ const BROKEN: &str = "The connection to Steam broke off.";
 const NOT_SUBSCRIBED: &str = "Steam didn't subscribe to it.";
 const NOT_UNSUBSCRIBED: &str = "Steam didn't unsubscribe from it.";
 const BUSY: &str = "Steam is still busy with this one. Try again in a moment.";
+const COMING: &str = "Steam has subscribed to it, but it isn't all here yet.";
 const TAKEN_OFF: &str = "It isn't shown on a monitor any more.";
 const LATER: &str = "Steam deletes its files a little later.";
 
@@ -97,6 +98,8 @@ struct Item {
     tries: u8,
     /// Whether it was on a monitor until it was to be unsubscribed from.
     taken_off: bool,
+    /// Whether Steam was downloading it until then.
+    given_up: bool,
 }
 
 impl Item {
@@ -109,6 +112,7 @@ impl Item {
             begun: false,
             tries: 0,
             taken_off: false,
+            given_up: false,
         }
     }
 
@@ -210,6 +214,7 @@ impl Workshop {
                     return Err(BUSY.into());
                 }
                 *item = Item::new(id, wish);
+                item.given_up = true;
                 self.tell_page(item.for_page());
                 self.0.steam.more.notify_one();
             }
@@ -362,7 +367,7 @@ impl Workshop {
         Goes::On
     }
 
-    /// Nothing more is done with this item. What Steam downloads is waited for, as
+    /// Nothing more is done with this item. What Steam still downloads is waited for, as
     /// if it had been opened there: that also reads the library again.
     fn end(&self, id: u64, state: State, why: Option<&str>) {
         let mut work = self.0.steam.work();
@@ -370,11 +375,17 @@ impl Workshop {
             return;
         };
         let item = work.items.remove(place);
-        let downloads = matches!(item.state, State::Downloading { .. });
-        let why = why.map(|why| match downloads {
-            true => format!("Steam has subscribed to it, but it isn't all here yet. {why}"),
-            false if item.taken_off && state == State::Refused => format!("{why} {TAKEN_OFF}"),
-            false => why.into(),
+        let refused = state == State::Refused;
+        let downloads = item.given_up || matches!(item.state, State::Downloading { .. });
+        let downloads = refused && downloads;
+        let why = why.map(|why| {
+            let coming = if downloads { COMING } else { "" };
+            let taken_off = if refused && item.taken_off {
+                TAKEN_OFF
+            } else {
+                ""
+            };
+            format!("{coming} {why} {taken_off}").trim().to_string()
         });
         self.tell_page(for_page(id, item.wish, state, why.as_deref()));
         drop(work);
@@ -560,7 +571,7 @@ mod tests {
     use rgb_core::settings::{Shared, UiEvent};
     use rgb_core::updater::{Body, Response};
     use rgb_core::wallpapers::choice::Choice;
-    use rgb_core::wallpapers::players::{Host, HostError, Monitor, Orders, Place, Player};
+    use rgb_core::wallpapers::players::{Host, HostError, Monitor, Orders, Place, Player, Stage};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -644,21 +655,30 @@ mod tests {
     struct FakePc {
         steam: PathBuf,
         engine: Mutex<Option<PathBuf>>,
+        /// How far the players get.
+        stage: watch::Sender<Stage>,
     }
 
-    struct FakePlayer(watch::Sender<bool>);
+    struct FakePlayer {
+        ended: watch::Sender<bool>,
+        stage: watch::Receiver<Stage>,
+    }
 
     #[async_trait]
     impl Player for FakePlayer {
         async fn wait(&mut self) -> Option<i32> {
-            let _ = self.0.subscribe().wait_for(|ended| *ended).await;
+            let _ = self.ended.subscribe().wait_for(|ended| *ended).await;
             // It takes a moment.
             sleep(Duration::from_millis(500)).await;
             Some(1)
         }
 
         fn kill(&mut self) {
-            self.0.send_replace(true);
+            self.ended.send_replace(true);
+        }
+
+        fn stage(&self) -> Option<watch::Receiver<Stage>> {
+            Some(self.stage.clone())
         }
     }
 
@@ -680,7 +700,10 @@ mod tests {
         }
 
         async fn start(&self, _: &str, _: Place, _: Orders) -> Result<Box<dyn Player>, HostError> {
-            Ok(Box::new(FakePlayer(watch::Sender::new(false))))
+            Ok(Box::new(FakePlayer {
+                ended: watch::Sender::new(false),
+                stage: self.stage.subscribe(),
+            }))
         }
     }
 
@@ -748,6 +771,7 @@ mod tests {
             let pc = Arc::new(FakePc {
                 steam,
                 engine: Mutex::new(Some(assets)),
+                stage: watch::Sender::new(Stage::Shown),
             });
             let shared = Shared::new(dir.0.join("data"));
             let events = shared.events.subscribe();
@@ -1220,6 +1244,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_download_that_cant_be_given_up_still_arrives() {
+        let mut rig = Rig::new();
+        rig.begun(&["5", "6"]).await;
+        for id in ["5", "6"] {
+            rig.says(&format!("state {id} downloading 1 9")).await;
+            rig.unsubscribe(id).await.unwrap();
+        }
+        settle().await;
+        rig.news();
+        rig.says("state 5 asking").await;
+        rig.says("state 5 refused").await;
+        rig.says("failed closed").await;
+        let still = "Steam has subscribed to it, but it isn't all here yet.";
+        let failed = [
+            format!("5 failed: {still} {NOT_UNSUBSCRIBED}"),
+            format!("6 failed: {still} {CLOSED}"),
+        ];
+        assert_eq!(rig.news(), failed);
+        rig.put("5", RAIN);
+        rig.finished(&["5"]);
+        seconds(4).await;
+        assert_eq!(rig.news(), ["5 arrived: true"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_preset_can_be_played_once_its_base_arrives() {
         let mut rig = Rig::new();
         let look = rig.put("5", r#"{"title": "Look", "dependency": "6", "preset": {}}"#);
@@ -1354,6 +1403,50 @@ mod tests {
                 format!("7 failed: {CLOSED} {TAKEN_OFF}"),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_just_replaced_is_waited_for_as_well() {
+        const SCENE: &str = r#"{"title": "Sea", "type": "scene", "file": "scene.pkg"}"#;
+        let rig = Rig::new();
+        let rain = rig.put("5", RAIN);
+        let look = rig.put("6", r#"{"title": "Look", "dependency": "5", "preset": {}}"#);
+        let [sea, storm] = ["7", "8"].map(|id| {
+            let place = rig.put(id, SCENE);
+            fs::write(place.join("scene.pkg"), "x").unwrap();
+            place
+        });
+        rig.finished(&["5", "6", "7", "8"]);
+        let engine = lock(&rig.pc.engine).clone().unwrap();
+        fs::create_dir_all(engine).unwrap();
+        rig.wallpapers.begin().await;
+        rig.pick("a", &rain).await;
+        rig.pick("b", &look).await;
+        // The next ones have no picture yet, so the old ones stay.
+        rig.pc.stage.send_replace(Stage::Loading);
+        rig.pick("a", &sea).await;
+        rig.pick("b", &sea).await;
+        rig.unsubscribe("5").await.unwrap();
+        settle().await;
+        rig.says("ready").await;
+        seconds(2).await;
+        assert_eq!(rig.told(), [[""; 0]]);
+        rig.pc.stage.send_replace(Stage::Shown);
+        settle().await;
+        assert_eq!(rig.told(), [[""; 0]]); // the old ones still end
+        seconds(1).await;
+        assert_eq!(rig.told(), [["unsubscribe 5"]]);
+        let both = vec!["a".to_string(), "b".into()];
+        assert_eq!(rig.monitors().await, (both.clone(), both));
+
+        // Not for ever.
+        rig.pc.stage.send_replace(Stage::Loading);
+        rig.pick("a", &storm).await;
+        rig.unsubscribe("7").await.unwrap();
+        seconds(4).await;
+        assert_eq!(rig.told(), [["unsubscribe 5"]]);
+        seconds(2).await;
+        assert_eq!(rig.told(), [["unsubscribe 5", "unsubscribe 7"]]);
     }
 
     #[tokio::test(start_paused = true)]

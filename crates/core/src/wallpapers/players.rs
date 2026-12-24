@@ -21,7 +21,7 @@ use std::future::{pending, poll_fn, ready, Future};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex as AsyncMutex};
@@ -174,7 +174,12 @@ struct Inner {
     devices: watch::Sender<HashMap<String, Option<Instant>>>,
     /// By the monitor's id: `{path, state, error}`.
     status: Mutex<Map<String, Value>>,
+    /// What each player has open, until it is gone.
+    open: Mutex<Vec<Weak<Open>>>,
 }
+
+/// An item and the file of it, or of its base, that a player plays.
+type Open = Vec<PathBuf>;
 
 #[derive(Default)]
 struct Wishes {
@@ -317,6 +322,7 @@ impl Players {
             keepers: watch::Sender::new(()),
             devices: watch::Sender::default(),
             status: Mutex::default(),
+            open: Mutex::default(),
         }))
     }
 
@@ -432,6 +438,33 @@ impl Players {
     /// event `wallpapers-status` has the same, on every change.
     pub fn status(&self) -> Value {
         json!({ "monitors": *lock(&self.0.status) })
+    }
+
+    /// The items that the monitors are to show or still show, and the files of them
+    /// that are played. One that is being replaced has its own until its player has
+    /// ended.
+    pub fn in_use(&self) -> Vec<PathBuf> {
+        // In this order: a keeper that has got further has noted its player before.
+        let mut all: Vec<PathBuf> = {
+            let status = lock(&self.0.status);
+            let paths = status.values().filter_map(|now| now["path"].as_str());
+            paths.map(PathBuf::from).collect()
+        };
+        let open = lock(&self.0.open);
+        for player in open.iter().filter_map(Weak::upgrade) {
+            all.extend(player.iter().cloned());
+        }
+        all
+    }
+
+    /// Notes what a player is about to open. It counts until what this gives is gone.
+    fn note_open(&self, item: &Wallpaper) -> Arc<Open> {
+        let paths = [Some(&item.path), item.play.as_ref()];
+        let noted = Arc::new(paths.into_iter().flatten().cloned().collect());
+        let mut open = lock(&self.0.open);
+        open.retain(|player| player.strong_count() > 0);
+        open.push(Arc::downgrade(&noted));
+        noted
     }
 
     /// Ends all players for good. Returns when they are gone.
@@ -555,6 +588,8 @@ struct Old {
     path: PathBuf,
     heard: bool,
     has_browser: bool,
+    /// Goes after the player.
+    _open: Arc<Open>,
 }
 
 /// While a monitor's device is taken. When this is dropped, it is given back for a
@@ -845,6 +880,7 @@ impl Keeper {
         let orders = wish.orders(seen, device);
         let orders = orders.unwrap_or_default(); // it was just looked at
         let beside = self.old.is_some();
+        let open = players.note_open(item); // goes after the player
         let mut player = match self.start(place, orders.clone()).await {
             Ok(player) => player,
             Err(e) => {
@@ -957,6 +993,7 @@ impl Keeper {
                 place,
                 path: wish.path.clone(),
                 has_browser: has_browser(item),
+                _open: open,
             });
             return;
         };
@@ -3222,6 +3259,42 @@ mod tests {
         let log = rig.log();
         let last: Vec<_> = log.lines().rev().take(2).collect();
         assert!(last[1].contains("started on") && last[0].ends_with("DISPLAY1 ended (code 1)"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_player_has_is_in_use_until_it_has_ended() {
+        let rig = Rig::new(&["a"]);
+        *lock(&rig.host.dying) = ms(300);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let base = rig.item("2", "scene", "scene.pkg");
+        let look = rig.preset("3", "2");
+        let uses = |item: &Path| {
+            let all = rig.players.in_use();
+            all.iter().any(|path| path.starts_with(item))
+        };
+        assert!(!uses(&scene));
+        let [_, next] = rig.replace("a", &scene, &look).await;
+        // The old one is still seen. The next one plays what the preset is based on.
+        assert_eq!(rig.running(), 2);
+        assert!(uses(&scene) && uses(&base) && uses(&look));
+        next.stage.send_replace(Stage::Shown);
+        sleep(ms(200)).await;
+        assert!(uses(&scene), "it still ends");
+        sleep(ms(200)).await;
+        assert!(!uses(&scene) && uses(&base) && uses(&look));
+
+        rig.pick("a", None);
+        rig.players.apply().await;
+        sleep(ms(200)).await;
+        assert!(uses(&base) && uses(&look), "it still ends");
+        sleep(ms(200)).await;
+        assert_eq!(rig.players.in_use(), Vec::<PathBuf>::new());
+
+        // Also what is only to be shown, and what couldn't be.
+        rig.pick("a", Some(&rig.dir.0.dir.join("none")));
+        rig.apply().await;
+        assert_eq!(rig.state("a"), "failed");
+        assert_eq!(rig.players.in_use(), [rig.dir.0.dir.join("none")]);
     }
 
     /// mpv can stop for good in a window that is hidden at first.

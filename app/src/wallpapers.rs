@@ -508,18 +508,19 @@ impl Wallpapers {
         assets?.parent().map(Path::to_path_buf)
     }
 
-    /// Takes this item off all monitors, also as what another one is based on. It
-    /// isn't shown any more when this returns, unless its player doesn't end. Whether
-    /// it was on one.
+    /// Takes this item off all monitors, also as what another one is based on. No
+    /// player has it any more when this returns, unless one takes too long to end: also
+    /// none that was being replaced already. Whether the item was picked for a monitor.
     pub async fn stop_showing(&self, id: &str) -> Result<bool, String> {
         let (all, item) = (self.clone(), workshop::place_of(id));
+        let is_in = move |path: &Path| path.ancestors().any(|part| same_item(part, &item));
+        let is_in_item = is_in.clone();
         let stopped = blocking(move || {
             let Inner { shared, pc, .. } = &*all.0;
             let engine = pc.engine();
             let of_item = |path: &Path| {
                 let play = look_at(path, engine.as_deref()).play;
-                let play = play.iter().flat_map(|play| play.ancestors());
-                same_item(path, &item) || play.into_iter().any(|part| same_item(part, &item))
+                is_in_item(path) || play.is_some_and(|play| is_in_item(&play))
             };
             let picks = Choice::saved(shared).monitors.into_values();
             let paths: Vec<_> = picks.filter(|path| of_item(path)).collect();
@@ -530,23 +531,21 @@ impl Wallpapers {
             }
             Ok::<_, String>(paths)
         });
-        let paths: Vec<_> = stopped.await??.iter().map(|path| text_of(path)).collect();
-        if paths.is_empty() {
-            return Ok(false);
+        let paths = stopped.await??;
+        if !paths.is_empty() {
+            self.0.players.apply().await;
         }
-        self.0.players.apply().await;
-        let is_shown = || {
-            let status = self.0.players.status();
-            let mut all = status["monitors"].as_object().into_iter().flatten();
-            all.any(|(_, now)| paths.iter().any(|path| now["path"] == **path))
+        let is_in_use = || {
+            let mut all = self.0.players.in_use().into_iter();
+            all.any(|path| paths.contains(&path) || is_in(&path))
         };
         let ended = async {
-            while is_shown() {
+            while is_in_use() {
                 sleep(Duration::from_millis(50)).await;
             }
         };
         let _ = timeout(STOP_WITHIN, ended).await;
-        Ok(true)
+        Ok(!paths.is_empty())
     }
 
     /// Reads the library anew, for the page to ask for it.
