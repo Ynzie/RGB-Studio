@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "rgb-core"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "ab_glyph",
  "async-trait",
@@ -2852,14 +2852,14 @@ dependencies = [
 
 [[package]]
 name = "rgb-steam"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "rgb-studio"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
