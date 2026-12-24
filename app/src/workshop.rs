@@ -1798,7 +1798,10 @@ mod tests {
                 assert!(have * 2 > page.items.len(), "{:?}", page.items);
             }
             for item in &page.items {
-                assert!(item.is_rated(&query.ratings), "{name}: {item:?}");
+                // Of two ratings Steam can only be asked to leave out the third. So what
+                // isn't rated comes too, and the app leaves it out.
+                let unrated = query.ratings.len() == 2 && item.ratings.is_empty();
+                assert!(unrated || item.is_rated(&query.ratings), "{name}: {item:?}");
                 if let [only] = query.types[..] {
                     let kind = item.kind.map(kind_for_page);
                     assert_eq!(kind, Some(&*only.to_lowercase()), "{name}: {item:?}");
