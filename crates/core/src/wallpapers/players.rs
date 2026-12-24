@@ -903,7 +903,7 @@ fn orders(
     if !choice.pause {
         args.push("--no-pause".into());
     }
-    let settings = can.file(&look, false);
+    let settings = can.file(&look, choice.pause && choice.free_memory);
     Some(Orders { args, settings })
 }
 
@@ -1539,6 +1539,23 @@ mod tests {
         rig.apply().await;
         sleep(secs(20)).await;
         assert_eq!((rig.starts("a"), rig.running()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_scene_that_pauses_is_told_to_free_its_memory() {
+        let rig = Rig::new(&["a", "b"]);
+        rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+        rig.pick("b", Some(&rig.item("2", "web", "index.html")));
+        rig.begin().await;
+        assert_eq!(rig.last("a").settings, "{}");
+        rig.change(|c| c.free_memory = true).await;
+        assert_eq!(rig.last("a").settings, r#"{"pause_free_memory":true}"#);
+        rig.change(|c| c.pause = false).await;
+        assert_eq!(rig.last("a").settings, "{}");
+        rig.change(|c| c.free_memory = false).await;
+        // The page started again only for `pause`.
+        assert_eq!((rig.starts("a"), rig.starts("b")), (3, 2));
+        assert_eq!(rig.last("b").settings, "{}");
     }
 
     #[tokio::test(start_paused = true)]

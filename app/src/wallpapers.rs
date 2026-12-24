@@ -596,6 +596,7 @@ fn change_setting(choice: &mut Choice, key: &str, value: &Value) -> bool {
         "volume" => put(&mut choice.volume, number.filter(|&volume| volume <= 100)),
         "muted" => put(&mut choice.muted, value.as_bool()),
         "pause" => put(&mut choice.pause, value.as_bool()),
+        "freeMemory" => put(&mut choice.free_memory, value.as_bool()),
         "atStartup" => put(&mut choice.at_startup, value.as_bool()),
         _ => false,
     }
@@ -1562,7 +1563,7 @@ mod tests {
                     {"id": "b", "name": "Monitor b", "primary": false},
                 ],
                 "choice": {"own": [], "monitors": {"b": rain}, "fps": 30, "volume": 50,
-                    "muted": true, "pause": true, "atStartup": true},
+                    "muted": true, "pause": true, "freeMemory": false, "atStartup": true},
                 "status": {"monitors": {"b": {"path": rain, "state": "playing", "error": null}}},
             })
         );
@@ -1752,7 +1753,7 @@ mod tests {
     async fn only_good_values_are_set() {
         let rig = Rig::new(&[]);
         let good = json!({"fps": 60, "volume": 0, "muted": false, "pause": false,
-            "atStartup": false});
+            "freeMemory": true, "atStartup": false});
         result(&rig.all.set(&good).await).unwrap();
         let expected = Choice {
             own: vec![],
@@ -1761,6 +1762,7 @@ mod tests {
             volume: 0,
             muted: false,
             pause: false,
+            free_memory: true,
             at_startup: false,
             looks: Default::default(),
         };
@@ -1776,6 +1778,7 @@ mod tests {
             json!({"volume": null}),
             json!({"muted": 1}),
             json!({"pause": "true"}),
+            json!({"freeMemory": 0}),
             json!({"atStartup": null}),
             json!({"own": ["C:\\a.mp4"]}),
             json!({"monitors": {"a": "C:\\a.mp4"}}),

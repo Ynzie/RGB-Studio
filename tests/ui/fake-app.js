@@ -148,7 +148,7 @@ function wallpapers() {
       workshop('1003', 'Star Clock', 'web', { preview: null }),
     ],
     monitors: [monitor(1, 'DELL U2720Q', true)],
-    choice: { own: [own], monitors: {}, fps: 30, volume: 50, muted: true, pause: true, atStartup: true },
+    choice: { own: [own], monitors: {}, fps: 30, volume: 50, muted: true, pause: true, freeMemory: false, atStartup: true },
     status: { monitors: {} },
     filters: filters(),
     found: null,  // the items the next scan finds, if they are others
@@ -359,7 +359,7 @@ function fakeTauri(d) {
   app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };
   const overview = () => { const { found, chosen, blank, made, looks, ...all } = w; return { ok: true, ...all }; };
   const SETTINGS = { fps: (v) => [15, 30, 60].includes(v), volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
-    muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
+    muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', freeMemory: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
   // What of the picture each kind can do, at first and at most.
   const PICTURE = { brightness: [1, 0, 2], contrast: [1, 0, 2], saturation: [1, 0, 2], hue: [0, -180, 180], gamma: [1, 0.25, 2.5],
     fit: ['fill', 'fit', 'stretch', 'center'], flipX: [false, true], flipY: [false, true], speed: [1, 0.25, 2] };

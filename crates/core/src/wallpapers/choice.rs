@@ -26,6 +26,9 @@ pub struct Choice {
     pub muted: bool,
     /// Whether they pause during fullscreen apps.
     pub pause: bool,
+    /// Whether scenes give their graphics memory back meanwhile. Then the desktop
+    /// is without them until they are loaded again.
+    pub free_memory: bool,
     /// Whether they are shown again when the app starts.
     pub at_startup: bool,
     /// What was changed of the wallpapers themselves, by their paths.
@@ -88,6 +91,7 @@ impl Choice {
                 .unwrap_or(50),
             muted: flag("muted"),
             pause: flag("pause"),
+            free_memory: field("freeMemory").and_then(Value::as_bool) == Some(true),
             at_startup: flag("atStartup"),
             looks: looks
                 .filter_map(|(name, saved)| Some((path(&json!(name))?, Look::from_json(saved))))
@@ -143,6 +147,7 @@ impl Choice {
             "volume": self.volume,
             "muted": self.muted,
             "pause": self.pause,
+            "freeMemory": self.free_memory,
             "atStartup": self.at_startup,
             "looks": looks,
         })
@@ -219,6 +224,7 @@ mod tests {
             volume: 50,
             muted: true,
             pause: true,
+            free_memory: false,
             at_startup: true,
             looks: BTreeMap::new(),
         };
@@ -230,8 +236,8 @@ mod tests {
 
         let good = json!({
             "own": ["a.mp4", "b.png"], "monitors": {"m": "a.mp4"}, "fps": 60,
-            "volume": 0, "muted": false, "pause": false, "atStartup": false,
-            "looks": {"a.mp4": {"own": {}, "picture": {"hue": 5}}}
+            "volume": 0, "muted": false, "pause": false, "freeMemory": true,
+            "atStartup": false, "looks": {"a.mp4": {"own": {}, "picture": {"hue": 5}}}
         });
         let look = Look::from_json(&good["looks"]["a.mp4"]);
         let choice = Choice {
@@ -241,6 +247,7 @@ mod tests {
             volume: 0,
             muted: false,
             pause: false,
+            free_memory: true,
             at_startup: false,
             looks: [("a.mp4".into(), look)].into(),
         };
@@ -275,6 +282,7 @@ mod tests {
             assert!(with("muted", &bad).muted, "{bad}");
             assert!(with("pause", &bad).pause, "{bad}");
             assert!(with("atStartup", &bad).at_startup, "{bad}");
+            assert!(!with("freeMemory", &bad).free_memory, "{bad}");
         }
         for bad in [json!("a.mp4"), json!({"a": "b"}), json!(["", " ", 7, null])] {
             assert_eq!(with("own", &bad).own, Vec::<PathBuf>::new(), "{bad}");
