@@ -69,27 +69,37 @@ for all or for one of them. **Stop** takes it away again.
   They stay where they are; the page only remembers them.
 - New subscriptions are in the list when you come back to the page, once Steam has
   downloaded them. It looks at most once a minute; **Rescan** looks at once.
+- **Edit** changes how a wallpaper looks: what its maker lets you set, such as its
+  colors, and brightness, contrast, fit and more. It is kept for each wallpaper, and
+  **Reset to default** takes it back.
+- **Filters** beside the list show only some of them: by type, age rating or genre.
+- **Unsubscribe** asks first. Then Steam deletes the wallpaper from this PC.
 - Videos are silent until you switch Mute off. With the same wallpaper on several
   monitors, only one plays the sound: the main monitor, if it shows it.
 - Wallpapers pause while an app is fullscreen or maximized on their monitor, while
   Windows is locked, and in battery saver. They are shown again when RGB Studio
   starts. Both can be switched off.
+- **Free graphics memory while paused** is for games that need all of it. Scenes only,
+  and they take a moment to come back.
 - They go on when you close the window to the tray, and end when you quit
   RGB Studio.
 
 **Browse Workshop** is where you find new ones. Scroll through what is popular, or
-search; a Workshop link or number works too.
+search; a Workshop link or number works too. The filters are Steam's own, with
+category and resolution as well, and a search is sorted by the best match.
 
-1. Click a wallpaper. Steam opens and shows it.
-2. Press **Subscribe** in Steam. RGB Studio can't do that for you, and never asks for
-   your Steam account.
-3. The picture says **Waiting for Steam**, and **Play** once Steam has downloaded all of
-   it. Click again to put it on the desktop. It is in My wallpapers from then on.
+1. Click a wallpaper that says **Subscribe**. Your running Steam subscribes to it and
+   downloads it; its picture shows how far that is.
+2. Click it again once it says **Play**. It is in My wallpapers from then on.
 
-- Closed Steam without subscribing? Just click the wallpaper again. After 15 minutes it
-  stops waiting by itself.
-- **Show adult content** is off at first. Even when it is on, Steam leaves some of it
-  out, as RGB Studio isn't signed in.
+- Subscribing with one click needs Wallpaper Engine, and Steam has to be running. If it
+  can't be done, Steam opens and shows the wallpaper: press **Subscribe** there.
+  RGB Studio waits for it for 15 minutes, and never asks for your Steam account.
+- While Steam downloads one, your friends there may see you playing Wallpaper Engine.
+- A **preset** is made of another wallpaper. If you don't have that one, the preset's
+  card leads you to it.
+- Under **Age rating** only Everyone is chosen at first. Even with all of them, Steam
+  leaves some adult wallpapers out, as RGB Studio isn't signed in.
 - It shows at most 1000 wallpapers at a time. Search to find the others.
 - The list comes from Steam's public web page. If Steam changes that page, RGB Studio may
   not be able to read it any more. Then it says so and offers **Open the Workshop in
@@ -143,6 +153,7 @@ MonsGeek support only switch on when that hardware is plugged in.
 app\                   the app: window, tray, admin hand-off, updates, drivers
 app\installer\         what the installer does besides copying files
 crates\core\           effects engine, OpenRGB connection, settings, LCD pictures
+crates\steam-helper\   subscribes through the running Steam (runs without admin rights)
 ui\                    the page in the window
 tests\ui\              tests of the page
 tests\driver\          tests of the mouse driver, with simulated mice
@@ -249,6 +260,8 @@ SMBus access), so it is careful about what it starts:
   only ever shown as text and pictures.
 - Steam is opened as your normal user, never as admin, and only with an address that
   RGB Studio makes itself: the Workshop's, or a wallpaper's by its number.
+- What subscribes through the running Steam is a small program of its own. It runs as
+  your normal user too, only when you click, and ends right after.
 - Mouse/keyboard "open app or website" actions only run targets you saved,
   and they start through Explorer as your normal user, not as admin.
 - Wallpapers are made by strangers, so their player runs as your normal user, never
