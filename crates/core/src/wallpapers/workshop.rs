@@ -44,7 +44,18 @@ pub type Tags = Vec<&'static str>;
 
 // What an item can be tagged with, as Steam spells it. An item has all of these
 // that fit it, ...
-pub const ONLY: [&str; 3] = ["Approved", "Audio responsive", "Customizable"];
+pub const ONLY: [&str; 10] = [
+    "Approved",
+    "Audio responsive",
+    "3D",
+    "Customizable",
+    "Puppet Warp",
+    "HDR",
+    "Media Integration",
+    "User Shortcut",
+    "Video Texture",
+    "Asset Pack",
+];
 pub const GENRES: [&str; 25] = [
     "Abstract",
     "Animal",

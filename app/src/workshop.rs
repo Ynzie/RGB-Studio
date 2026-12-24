@@ -890,6 +890,19 @@ mod tests {
             filters["ratings"],
             json!(["Everyone", "Questionable", "Mature"])
         );
+        let special = json!([
+            "Approved",
+            "Audio responsive",
+            "3D",
+            "Customizable",
+            "Puppet Warp",
+            "HDR",
+            "Media Integration",
+            "User Shortcut",
+            "Video Texture",
+            "Asset Pack"
+        ]);
+        assert_eq!(filters["only"], special);
         assert_eq!(filters["genres"].as_array().unwrap().len(), 25);
         let dual = &filters["resolutions"][2];
         assert_eq!(dual["name"], "Dual monitor");
@@ -1559,48 +1572,61 @@ mod tests {
         })
     }
 
-    /// Every text in what Steam makes its page of, but for those of the items,
-    /// with the way there.
-    fn texts_of_page(html: &str) -> Vec<(String, String)> {
-        fn collect(value: Value, way: &str, all: &mut Vec<(String, String)>) {
+    /// The names of the filters in Steam's page, by their groups.
+    fn steams_filters(html: &str) -> Option<Vec<(String, Vec<String>)>> {
+        fn look_for(value: &Value) -> Option<Value> {
             match value {
-                Value::String(text) => match serde_json::from_str(&text) {
-                    Ok(within @ (Value::Object(_) | Value::Array(_))) => collect(within, way, all),
-                    _ => all.push((way.into(), text)),
+                Value::String(text) if text.contains("readytouse_tags") => {
+                    look_for(&serde_json::from_str(text).ok()?)
+                }
+                Value::Array(all) => all.iter().find_map(look_for),
+                Value::Object(object) => match object.get("readytouse_tags") {
+                    Some(groups) => Some(groups.clone()),
+                    None => object.values().find_map(look_for),
                 },
-                Value::Array(values) => {
-                    for (n, value) in values.into_iter().enumerate() {
-                        collect(value, &format!("{way}/{n}"), all);
-                    }
-                }
-                Value::Object(object) => {
-                    for (key, value) in object.into_iter().filter(|(key, _)| key != "results") {
-                        let way = format!("{way}/{key}");
-                        all.push((way.clone(), key));
-                        collect(value, &way, all);
-                    }
-                }
-                _ => {}
+                _ => None,
             }
         }
-        let data = html
-            .split_once("id=\"valve-ssr-data\"")
-            .and_then(|(_, rest)| rest.split_once('>'));
-        let data = data.and_then(|(_, rest)| {
-            serde_json::Deserializer::from_str(rest)
-                .into_iter()
-                .next()?
-                .ok()
-        });
-        let mut all = vec![];
-        collect(data.unwrap_or_default(), "", &mut all);
-        all
+        let (_, data) = html.split_once("id=\"valve-ssr-data\"")?;
+        let (_, data) = data.split_once('>')?;
+        let mut data = serde_json::Deserializer::from_str(data).into_iter();
+        let groups = look_for(&data.next()?.ok()?)?;
+        let name = |of: &Value| Some(of["name"].as_str()?.to_string());
+        let group = |group: &Value| {
+            let tags = group["tags"].as_array()?.iter().map(name);
+            Some((name(group)?, tags.collect::<Option<_>>()?))
+        };
+        groups.as_array()?.iter().map(group).collect()
     }
 
     /// Every tag that this app knows.
     fn known_tags() -> Vec<&'static str> {
         let all = [&ONLY[..], &TYPES, &CATEGORIES, &RATINGS, &GENRES].concat();
         all.into_iter().chain(resolutions()).collect()
+    }
+
+    #[test]
+    fn steams_filters_are_found_in_its_page() {
+        let groups = json!([
+            {"name": "Miscellaneous", "tags": [{"id": "1", "name": "Approved"}, {"name": "3D"}]},
+            {"name": "Type", "tags": [{"name": "Scene", "display_name": "Szene"}]},
+        ]);
+        let tags = json!({"guide_tags": [], "readytouse_tags": groups}).to_string();
+        let page =
+            |data: Value| format!("<html><script id=\"valve-ssr-data\">{data}</script></html>");
+        let expected = [
+            ("Miscellaneous".into(), vec!["Approved".into(), "3D".into()]),
+            ("Type".into(), vec!["Scene".into()]),
+        ];
+        let found = steams_filters(&page(json!({"loaderData": ["{}", "x", tags]})));
+        assert_eq!(found.unwrap(), expected);
+        for without in [
+            page_with(&json!([item("11", "readytouse_tags")])),
+            page(json!({"readytouse_tags": [{"name": "Type"}]})),
+            String::new(),
+        ] {
+            assert_eq!(steams_filters(&without), None, "{without}");
+        }
     }
 
     /// One question to Steam. None if it doesn't answer it, or not in time.
@@ -1650,125 +1676,92 @@ mod tests {
     /// Prints how Steam's page names its filters, and what it makes of ours.
     #[cfg(windows)]
     async fn look_around(web: &dyn Web) {
-        let Some(html) = steams_text(web, "the filters", &Query::default().ask()).await else {
+        let first = Query::default().ask();
+        let Some(html) = steams_text(web, "the filters", &first).await else {
             return;
         };
-        let html = String::from_utf8_lossy(&html).into_owned();
-        let texts = texts_of_page(&html);
-        println!("  {} texts in the page", texts.len());
-        for tag in known_tags() {
-            let ways: Vec<_> = texts.iter().filter(|(_, text)| text == tag).collect();
-            let near: Vec<_> = texts
-                .iter()
-                .filter(|(_, text)| text != tag && text.eq_ignore_ascii_case(tag))
-                .collect();
-            println!(
-                "  {tag}: {:?}, else {near:?}",
-                ways.iter().map(|(way, _)| way).collect::<Vec<_>>()
-            );
+        let steams = steams_filters(&String::from_utf8_lossy(&html));
+        for (group, tags) in steams.iter().flatten() {
+            println!("  {group}: {tags:?}");
         }
-        for mark in [
-            "Audio responsive",
-            "Dual 3840",
-            "3840 x 1080",
-            "Unspecified",
-            "requiredtags",
-            "textsearch",
-            "lastupdated",
-            "time_updated",
-            "\\\"results\\\"",
-            "tag_groups",
-            "readytouse",
-        ] {
-            println!("  {mark}: {} times", html.matches(mark).count());
-            for (place, _) in html.match_indices(mark).take(3) {
-                let start = html.floor_char_boundary(place.saturating_sub(300));
-                let end = html.ceil_char_boundary((place + 1500).min(html.len()));
-                println!("    {}", html[start..end].replace(['\n', '\r'], " "));
-            }
-        }
-        let ways = texts
-            .iter()
-            .filter(|(way, _)| way.to_lowercase().contains("tag"));
-        for (way, text) in ways.take(400) {
-            println!("  {way} = {}", text.chars().take(80).collect::<String>());
-        }
+        let steams = steams.into_iter().flatten().flat_map(|(_, tags)| tags);
+        let steams: Vec<_> = steams.collect();
+        let known = known_tags();
+        let missing = known.iter().filter(|tag| !steams.iter().any(|s| s == *tag));
+        println!("  Steam lacks {:?}", missing.collect::<Vec<_>>());
+        let new = steams.iter().filter(|tag| !known.contains(&tag.as_str()));
+        println!("  the app lacks {:?}", new.collect::<Vec<_>>());
 
-        for (name, query) in [
-            ("rain, popular", json!({"search": "rain", "sort": "trend"})),
-            (
-                "rain, again",
-                json!({"search": "rain", "sort": "trend", "days": 7, "page": 1}),
-            ),
-            (
-                "rain, best match",
-                json!({"search": "rain", "sort": "match"}),
-            ),
-            (
-                "rain, updated",
-                json!({"search": "rain", "sort": "updated"}),
-            ),
-            ("popular today", json!({"days": 1})),
-            ("popular this year", json!({"days": 365})),
-            ("only mature", json!({"ratings": ["Mature"]})),
-            ("only questionable", json!({"ratings": ["Questionable"]})),
-            (
-                "all but mature",
-                json!({"ratings": ["Everyone", "Questionable"]}),
-            ),
-            ("all ratings", json!({"ratings": RATINGS})),
-            ("presets", json!({"categories": ["Preset"]})),
-            (
-                "one resolution",
-                json!({"resolutions": ["Dual 3840 x 1080"]}),
-            ),
-            (
-                "wanted and hidden",
-                json!({"genres": {"wanted": ["Nature", "Anime"], "hidden": ["Girls"]}, "only": ["Customizable"]}),
-            ),
-        ] {
-            let query = query_of(&query);
-            let Some(text) = steams_text(web, name, &query.ask()).await else {
-                continue;
+        let add = |query: Value, name: &str, tags: Vec<&str>| {
+            let Ask::List(mut url) = query_of(&query).ask() else {
+                unreachable!();
             };
-            let text = String::from_utf8_lossy(&text).into_owned();
-            if let Some(place) = text.find("serverQuery") {
-                let end = text.ceil_char_boundary((place + 1500).min(text.len()));
-                println!("  {}", &text[place..end]);
+            for tag in tags {
+                url.query_pairs_mut().append_pair(name, tag);
             }
-            match workshop::read_list(&text, 1) {
-                Ok(page) => {
-                    let ids: Vec<_> = page.items.iter().map(|item| &item.id).collect();
-                    let rated = page
-                        .items
-                        .iter()
-                        .filter(|item| item.is_rated(&query.ratings));
-                    println!(
-                        "  {} items, here {}, as rated {}: {ids:?}",
-                        page.count,
-                        ids.len(),
-                        rated.count()
-                    );
-                }
-                Err(e) => println!("  {e:?}"),
-            }
-        }
-        // What Steam makes of an order that it doesn't know.
-        let Ask::List(url) = query_of(&json!({"search": "rain", "sort": "trend"})).ask() else {
-            unreachable!();
+            Ask::List(url)
         };
-        for sort in ["nonsense", "relevance", "textsearch", "mostrecent"] {
-            let url = url.as_str().replace("=trend", &format!("={sort}"));
-            let ask = Ask::List(Url::parse(&url).unwrap());
-            if let Some(text) = steams_text(web, sort, &ask).await {
-                let page = workshop::read_list(&String::from_utf8_lossy(&text), 1);
-                let ids = page.map(|page| {
-                    page.items
-                        .into_iter()
-                        .map(|item| item.id)
-                        .collect::<Vec<_>>()
-                });
-                println!("  {ids:?}");
+        let (must, never) = ("requiredtags[]", "excludedtags[]");
+        let mut asks = vec![
+            (
+                "two genres",
+                add(
+                    json!({"genres": {"wanted": ["Anime", "Nature"]}}),
+                    must,
+                    vec![],
+                ),
+            ),
+            (
+                "two others",
+                add(
+                    json!({"genres": {"wanted": ["Landscape", "Relaxing"]}}),
+                    must,
+                    vec![],
+                ),
+            ),
+            ("no genre", add(json!({}), never, GENRES.into())),
+            ("no type", add(json!({}), never, TYPES.into())),
+            ("no category", add(json!({}), never, CATEGORIES.into())),
+            (
+                "no resolution",
+                add(json!({}), never, resolutions().collect()),
+            ),
+            (
+                "one size",
+                add(json!({"resolutions": ["Dual 3840 x 1080"]}), must, vec![]),
+            ),
+            (
+                "one size, required",
+                add(
+                    json!({"resolutions": ["Dual 3840 x 1080"]}),
+                    must,
+                    vec!["Dual 3840 x 1080"],
+                ),
+            ),
+            (
+                "today, page 2",
+                add(json!({"days": 1, "page": 2}), must, vec![]),
+            ),
+            (
+                "today, page 3",
+                add(json!({"days": 1, "page": 3}), must, vec![]),
+            ),
+            (
+                "today, page 8",
+                add(json!({"days": 1, "page": 8}), must, vec![]),
+            ),
+        ];
+        let only = steams
+            .iter()
+            .take(10)
+            .map(|tag| (tag.as_str(), add(json!({}), must, vec![tag])));
+        asks.extend(only);
+        for (name, ask) in asks {
+            if let Some(text) = steams_text(web, name, &ask).await {
+                match workshop::read_list(&String::from_utf8_lossy(&text), 1) {
+                    Ok(page) => println!("  {} items, here {}", page.count, page.items.len()),
+                    Err(e) => println!("  {e:?}"),
+                }
             }
         }
     }
