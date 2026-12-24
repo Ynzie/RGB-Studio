@@ -174,7 +174,8 @@ foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app
 }
 foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}{2}' -f $monitor, $last[$monitor], $(if ($logOf[$monitor]) { ', see ' + $logOf[$monitor] })) }
 # What a player has said of the card, of what it left out of a scene, and of trouble.
-# Each monitor has a log. A monitor that is gone has an old one.
+# Each monitor has two logs that take turns: "last started" tells which is of the
+# player that runs, the other is of one before it. A monitor that is gone has old ones.
 $telling = '^(DPI|Host Mode|GPU|Scene Stats|Model Stats|Target FPS) *: | render warning: |device lost|\] (vo=|video stopped|could not)|^Error: |^Worker panic at '
 foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) {
     W ('{0}: last written at {1:yyyy-MM-ddTHH:mm:ss}Z' -f $log.BaseName, $log.LastWriteTimeUtc)
@@ -253,7 +254,7 @@ if (Test-Path $cfg) {
     Get-ChildItem $cfg -Recurse -ErrorAction SilentlyContinue | Select-Object -First 40 |
         ForEach-Object { W ($_.FullName.Substring($cfg.Length) + '  ' + $_.LastWriteTime) }
 }
-# What the last player of each monitor has said, without the wallpaper's name.
+# What the last players of each monitor have said, without the wallpaper's name.
 Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | ForEach-Object {
     Get-Content -LiteralPath $_.FullName -Tail 100 | ForEach-Object { Hide-Names $_ } | Set-Content (Join-Path $out ($_.Name + '.tail.txt')) -Encoding ASCII
 }

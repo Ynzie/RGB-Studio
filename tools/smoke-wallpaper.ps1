@@ -528,12 +528,32 @@ function Wait-FirstPicture($before) {
       if (-not $window) { continue }
       $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
       if (-not [Native]::IsWindowVisible($window)) { $hidden++; $at = $now; continue }
-      $said = @(Get-ChildItem $data -Filter 'wallpaper-*.log' | ForEach-Object { Read-Log $_.Name })
+      # The one that is replaced has a log too.
+      $log = @((Read-Log 'app.log') -match ' log of the wallpaper player on ')[-1] -replace '^.*: ', ''
+      $said = @(Read-Log "$log.log")
       return @{ visible = $true; hidden = $at; loaded = [bool]($said -match '^Target FPS '); how = "seen $hidden times while it was hidden, then visible; the log had $($said.Count) lines" }
     }
     Start-Sleep -Milliseconds 5
   }
   @{ visible = $false; hidden = $at; loaded = $false; how = "never visible, seen $hidden times while it was hidden" }
+}
+# Watches a player that is replaced until the next one's window is visible. The old
+# one's is looked at first: if neither was visible, there was nothing on the desktop.
+function Watch-Replaced([int]$before) {
+  $old = Get-WallpaperWindow $before
+  $both = 0; $neither = 0; $most = 1; $shown = $false
+  $end = (Get-Date).AddSeconds(40)
+  while (-not $shown -and (Get-Date) -lt $end) {
+    $there = [Native]::IsWindowVisible($old)
+    $players = @(Get-Player)
+    $most = [math]::Max($most, $players.Count)
+    $next = $players | Where-Object { $_.Id -ne $before } | Select-Object -First 1
+    $shown = [bool]($next -and (Get-WallpaperWindow $next.Id))
+    if (-not $shown -and -not $there) { $neither++ } elseif (-not $shown -and $next) { $both++ }
+    Start-Sleep -Milliseconds 5
+  }
+  @{ both = $shown -and $both -gt 0 -and $most -le 2; neither = $neither -gt 0
+    how = "next one shown: $shown; before that the old one was seen $both times beside it, and nothing $neither times; at most $most players" }
 }
 # Clicks a wallpaper whose window is hidden until it has its first picture, and
 # checks that the tab tells that. Gives what Wait-FirstPicture has seen.
@@ -639,6 +659,22 @@ $parts = [ordered]@{
     Test-Seen 'web page' $colors.web
     Show-PlayerLogs
   }
+  # The page that plays gets another color and then its own again.
+  'a changed page' = {
+    $path = "(await rgb.wallpapers.get()).items.find((one) => one.title === 'Smoke Page').path"
+    foreach ($one in @('changed', "setLook($path, { own: { shade: '#f08c14' } })", $colors.preset), @('as it was', "resetLook($path, 'own')", $colors.web)) {
+      $what, $change, $color = $one
+      $before = $last
+      Watch-Tab
+      $answer = Invoke-Page $page "rgb.wallpapers.$change"
+      $seen = Watch-Replaced $before.Id
+      Check "${what}: the old one is seen while the next one loads" ($seen.both -and -not $seen.neither) $seen.how
+      Check "${what}: the tab says that it plays" (Wait-For 30 { $said = @(Invoke-Page $page 'window.smokeSaid' | ConvertFrom-Json | ForEach-Object { $_.text }); $said.Count -and $said[-1] -eq 'Playing' }) "$(Read-Rows), the app's answer: $("$answer".Substring(0, [math]::Min(80, "$answer".Length)))"
+      $script:last = Test-Player "page, $what"
+      Check "${what}: the old one has ended" ($last -and $last.Id -ne $before.Id) "process $($before.Id), now $($last.Id)"
+      Test-Seen "page, $what" $color
+    }
+  }
   'a GIF' = {
     $title = [IO.Path]::GetFileNameWithoutExtension($gifFile)
     [void](Test-Begin $title $title)
@@ -690,14 +726,15 @@ $parts = [ordered]@{
     Check 'of its version' ($players.Count -ge 1 -and -not ($players -notmatch '  version \d+\.\d+\.\d+$')) ($players -join ' / ')
     Check 'of the graphics card and its driver' ($part -match '^graphics card: \S.*  driver \d[\d.]+ of \d{4}-') (($part -match '^graphics card') -join ' / ')
     Check 'of the card that the monitor hangs on' ($part -match '^monitor \\\\\.\\DISPLAY\d+: \d+x\d+ at \d+ Hz, on \S') (($part -match '^monitor') -join ' / ')
-    Check 'of what was started last, by its Workshop number, and of its log' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-\S+, see wallpaper-[0-9a-f]{16}$').Count -eq 1) (($part -match '^last started') -join ' / ')
+    Check 'of what was started last, by its Workshop number, and of its log' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-\S+, see wallpaper-[0-9a-f]{16}(-2)?$').Count -eq 1) (($part -match '^last started') -join ' / ')
     Check 'and of how the player draws a scene' ($part -match '^wallpaper-scene: GPU +: Some card' -and $part -match '^wallpaper-scene: Scene Stats ' -and $part -match '^wallpaper-scene: Monitor .* render warning: .*  \(2 times\)$' -and $part -match '^wallpaper-scene: Error: not found: `<file>\.mp4` \(os error 2\)$' -and -not ($part -match '^(wallpaper-|last started).*(Smoke|My scene)')) (($part -match '^wallpaper-') -join ' / ')
     Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
     Check 'of Windows'' settings' ($part -match '^User Account Control: on' -and $part -match '^Secondary Logon .*: \w+, start \w+') (($part -match 'Control|Secondary') -join ' / ')
     Check 'and nowhere who uses the PC' (-not ($lines -match '(?i)[\\/]users[\\/]+(?!public|<user>)' -or $lines -match 'some one')) (($lines -match '(?i)[\\/]users[\\/]' | Select-Object -First 3) -join ' / ')
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-scene.log.tail.txt'))
     Check 'in the log a path is only a number or a kind of file' ($kept -match '(?m)^Scene +: <Workshop 1004>\s*$' -and $kept -match '`<file>\.mp4`' -and $kept -notmatch '[A-Za-z]:\\|server1|some one') $kept
-    Check 'and has the end of the player''s log' (@(Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt').Count -eq 3) ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
+    # Two of the players', which take turns, and the two from here.
+    Check 'and has the end of each player''s log' (@(Get-ChildItem (Join-Path $root 'diagnostics') -Filter 'wallpaper-*.log.tail.txt').Count -eq 4) ((Get-ChildItem (Join-Path $root 'diagnostics') -Name) -join ', ')
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\wallpaper-page.log.tail.txt'))
     Check 'without the title of what was played' ($kept.Trim() -eq 'frame-rust Phase 3 web wallpaper running (1 monitor(s), entry=`<file>.html`, mode=x). Press Ctrl-C to stop.') $kept
     $kept = [IO.File]::ReadAllText((Join-Path $root 'diagnostics\settings.json'))
@@ -1196,7 +1233,7 @@ $parts = [ordered]@{
     Stop-Process -Id $app.ProcessId -Force
   }
   # GitHub answers the runners' shared addresses with 403 now and then.
-  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?(, with(out)? --high-perf)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|workshop: (?!can''t read |none of |Steam''s )' }
+  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}(-2)?$|wallpaper player (started on \S+: \w+(, Workshop \d+)?(, with(out)? --high-perf)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|workshop: (?!can''t read |none of |Steam''s )' }
 }
 # The parts of a player's WebView2 that show the page: the browser and those that
 # draw. Others come and go.

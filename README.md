@@ -229,7 +229,8 @@ has the installer it made.
   (the MonsGeek app fills from 0). The Fn key is never remapped.
 - Logs: `%APPDATA%\rgb-studio\app.log`, `kraken\driver.log`, `kraken\monsgeek.log`,
   `peripherals\peripherals.log`; the installer: `%APPDATA%\rgb-studio\install.log`; the wallpaper player:
-  `%APPDATA%\rgb-studio\wallpaper-<monitor>.log`, of its last start.
+  `%APPDATA%\rgb-studio\wallpaper-<monitor>.log` and `wallpaper-<monitor>-2.log`,
+  which take turns when one wallpaper replaces another.
 
 ## Security notes
 
