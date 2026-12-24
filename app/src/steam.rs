@@ -6,7 +6,7 @@
 //! What it says is taken as a stranger's: see lines.rs there.
 
 use crate::wallpapers::{answered, blocking};
-use crate::workshop::{Workshop, NO_ITEM};
+use crate::workshop::{Workshop, NO_ITEM, TOO_MANY_COMING};
 use async_trait::async_trait;
 use rgb_core::wallpapers::workshop::is_id;
 use rgb_steam_lines::{self as lines, Order, Said, State, Trouble};
@@ -171,6 +171,11 @@ impl Steam {
         }
     }
 
+    /// How many there is still something to do with.
+    pub fn going(&self) -> usize {
+        self.work().items.len()
+    }
+
     /// Whether the helper has something to do that it knows of.
     fn is_at_work(&self) -> bool {
         self.work().items.iter().any(|i| i.is_open() && i.told)
@@ -219,6 +224,9 @@ impl Workshop {
                 self.0.steam.more.notify_one();
             }
             return Ok(());
+        }
+        if wish == Wish::Subscribe && !self.has_room_for(&id.to_string(), work.items.len()) {
+            return Err(TOO_MANY_COMING.into());
         }
         let item = Item::new(id, wish);
         self.tell_page(item.for_page());
@@ -1026,6 +1034,50 @@ mod tests {
         }
         seconds(1).await;
         assert_eq!((rig.starts(), rig.news()), (0, vec![]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_of_many_that_fail_together_is_told() {
+        let mut rig = Rig::new();
+        for id in 1..=500 {
+            rig.subscribe(&id.to_string()).await.unwrap();
+        }
+        assert_eq!(rig.subscribe("501").await, Err(TOO_MANY_COMING.into()));
+        assert_eq!(rig.news().len(), 500);
+        settle().await;
+        rig.says("failed closed").await;
+        let failed = (1..=500).map(|id| format!("{id} failed: {CLOSED}"));
+        assert_eq!(rig.news(), failed.collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_steam_takes_is_always_waited_for() {
+        let mut rig = Rig::new();
+        for id in 1..=498 {
+            rig.all.wait_for(id.to_string());
+        }
+        rig.begun(&["1001", "1002"]).await;
+        rig.news();
+        // There is room for those two, and for no other.
+        assert_eq!(rig.subscribe("1003").await, Err(TOO_MANY_COMING.into()));
+        settle().await;
+        assert_eq!(rig.told(), [["subscribe 1001", "subscribe 1002"]]);
+        rig.says("state 1001 done").await;
+        rig.says("state 1002 done").await;
+        assert_eq!(rig.subscribe("1003").await, Err(TOO_MANY_COMING.into()));
+        assert_eq!(rig.news(), ["1001 done", "1002 done"]);
+        // One of them can be asked for again, and any can be got rid of.
+        rig.subscribe("1").await.unwrap();
+        rig.unsubscribe("1004").await.unwrap();
+        rig.news();
+        rig.put("1001", RAIN);
+        rig.put("1002", RAIN);
+        rig.finished(&["1001", "1002"]);
+        seconds(4).await;
+        assert_eq!(rig.news(), ["1001 arrived: true", "1002 arrived: true"]);
+        rig.says("state 1 done").await;
+        rig.says("state 1004 refused").await;
+        rig.subscribe("1003").await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

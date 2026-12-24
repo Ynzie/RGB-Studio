@@ -494,9 +494,8 @@ impl Wallpapers {
     pub async fn downloaded(&self, ids: Vec<String>) -> Vec<String> {
         let all = self.clone();
         let there = blocking(move || {
-            let steam = all.0.pc.steam();
-            let there = |id: &String| workshop::downloaded(&steam, id).is_some();
-            ids.into_iter().filter(there).collect()
+            let there = workshop::downloaded(&all.0.pc.steam(), ids);
+            there.into_keys().collect()
         });
         there.await.unwrap_or_default()
     }

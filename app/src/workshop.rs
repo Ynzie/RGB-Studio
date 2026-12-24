@@ -31,7 +31,8 @@ const OPEN_WITHIN: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// By then the user has subscribed to it, or doesn't want to.
 const WAIT_FOR: Duration = Duration::from_secs(15 * 60);
-const MAX_WAITING: usize = 20;
+/// More than anyone clicks together in that time. One look is for all of them.
+const MAX_WAITING: usize = 500;
 
 const NO_ANSWER: &str = "Steam can't be reached. Is this PC connected to the internet?";
 const TOO_SLOW: &str = "Steam took too long to answer.";
@@ -45,6 +46,8 @@ const NOT_RATED: &str = "This one has no age rating. Choose all under \"Age rati
 const REPLACED: &str = "Something else was searched for since.";
 pub(crate) const NO_ITEM: &str = "This isn't the number of a Workshop item.";
 const NOT_OPENED: &str = "Windows took too long to open Steam.";
+pub(crate) const TOO_MANY_COMING: &str =
+    "Too many wallpapers are still on their way from Steam. Try again once some are here.";
 const NOT_YET: &str = "Steam hasn't downloaded it so far. Click to try again.";
 /// Steam has it, but the library has something else, or couldn't be read.
 const ELSEWHERE: &str = "Steam has downloaded it. Look for it in My wallpapers, with Rescan.";
@@ -281,7 +284,11 @@ impl Workshop {
     /// it: `workshop-arrived` tells how that ended. Without a number it is the
     /// whole Workshop.
     pub async fn open(&self, id: Option<String>) -> Value {
-        let opened = self.open_in_steam(id.as_deref()).await;
+        let going = self.0.steam.going();
+        let opened = match id.as_deref() {
+            Some(id) if !self.has_room_for(id, going) => Err(TOO_MANY_COMING.into()),
+            id => self.open_in_steam(id).await,
+        };
         match (&opened, id) {
             (Ok(()), Some(id)) => self.wait_for(id),
             (Ok(()), None) => {}
@@ -298,14 +305,18 @@ impl Workshop {
         opened.map_err(|_| NOT_OPENED)??
     }
 
+    /// Whether this one can be waited for too, or is already. `going`: how many the
+    /// helper is at, which may all have to be waited for.
+    pub(crate) fn has_room_for(&self, id: &str, going: usize) -> bool {
+        let waiting = lock(&self.0.waiting);
+        waiting.len() + going < MAX_WAITING || waiting.iter().any(|one| one.id == id)
+    }
+
+    /// Steam may have it by now, so it is never refused here: ask `has_room_for` before.
     pub(crate) fn wait_for(&self, id: String) {
         let mut waiting = lock(&self.0.waiting);
         let first = waiting.is_empty();
         waiting.retain(|one| one.id != id); // from now on again
-        if waiting.len() >= MAX_WAITING {
-            let oldest = waiting.remove(0);
-            self.ended(&oldest.id, None, None);
-        }
         waiting.push(Waiting {
             id,
             until: Instant::now() + WAIT_FOR,
@@ -341,7 +352,7 @@ impl Workshop {
                 let waits = !here && Instant::now() < one.until;
                 if !waits {
                     let otherwise = if here { ELSEWHERE } else { NOT_YET };
-                    self.ended(&one.id, there.get(&one.id), Some(otherwise));
+                    self.ended(&one.id, there.get(&one.id), otherwise);
                 }
                 waits
             });
@@ -352,12 +363,12 @@ impl Workshop {
     }
 
     /// Nobody waits for this one any more. `listed`: the library has it, so `why`
-    /// is what that says of it. Else it is `otherwise`, if there is anything to say.
-    fn ended(&self, id: &str, there: Option<&Result<String, CantPlay>>, otherwise: Option<&str>) {
+    /// is what that says of it. Else it is `otherwise`.
+    fn ended(&self, id: &str, there: Option<&Result<String, CantPlay>>, otherwise: &str) {
         let (path, why) = match there {
             Some(Ok(path)) => (Some(path), None),
             Some(Err(trouble)) => (None, Some(trouble.why.as_str())),
-            None => (None, otherwise),
+            None => (None, Some(otherwise)),
         };
         let what = json!({"id": id, "path": path, "why": why, "listed": there.is_some()});
         self.0.shared.emit("workshop-arrived", what);
@@ -1608,16 +1619,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_so_many_are_waited_for() {
         let mut rig = Rig::new();
-        for id in 101..=122 {
+        for id in 1..=500 {
             assert_eq!(rig.open(&id.to_string()).await, ok());
         }
-        // The oldest are given up at once, and their cards hear about it. That says
-        // nothing about Steam, so there is no reason.
-        let given_up = |id: &str| json!({"id": id, "path": null, "why": null, "listed": false});
-        assert_eq!(rig.arrived(), [given_up("101"), given_up("102")]);
+        // None of them is forgotten for another one, which isn't even opened.
+        let refused = json!({"ok": false, "error": TOO_MANY_COMING});
+        assert_eq!(rig.open("501").await, refused);
+        assert_eq!(lock(&rig.opened).len(), 500);
+        // What is waited for already takes no more room, nor does the Workshop itself.
+        assert_eq!(rig.open("500").await, ok());
+        assert_eq!(rig.all.open(None).await, ok());
+        assert!(rig.arrived().is_empty());
         seconds(16 * 60).await;
-        let ids = (103..=122).map(|id| never_came(&id.to_string()));
+        let ids = (1..=500).map(|id| never_came(&id.to_string()));
         assert_eq!(rig.arrived(), ids.collect::<Vec<_>>());
+        assert_eq!(rig.open("501").await, ok());
     }
 
     // ---------- the real Steam ----------

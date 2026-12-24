@@ -173,6 +173,10 @@ pub struct UiEvent {
     pub payload: Value,
 }
 
+/// So many can wait for the page. The oldest would be lost beyond that, and hundreds of
+/// Workshop items may have news in one moment.
+const EVENTS: usize = 2048;
+
 /// The one owner of the data folder, the settings and the events.
 pub struct Shared {
     pub store: Store,
@@ -184,7 +188,7 @@ impl Shared {
     pub fn new(dir: PathBuf) -> Arc<Shared> {
         let store = Store { dir };
         let settings = Mutex::new(Settings::load(&store));
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(EVENTS);
         Arc::new(Shared {
             store,
             settings,

@@ -592,16 +592,19 @@ fn picture(address: &str) -> Option<String> {
 
 // ---------- what Steam has downloaded ----------
 
-/// The folder of this item, in any Steam library, once all of it is there.
-/// `steam`: where Steam may be.
-pub fn downloaded(steam: &[PathBuf], id: &str) -> Option<PathBuf> {
-    if !is_id(id) {
-        return None;
-    }
-    let folders = libraries(steam)
-        .into_iter()
-        .map(|library| workshop_of(&library).join(id));
-    folders.into_iter().find(|folder| is_complete(folder))
+/// The folders of these items, in any Steam library, once all of an item is there.
+/// It is one look for all of them. `steam`: where Steam may be.
+pub fn downloaded(steam: &[PathBuf], ids: Vec<String>) -> HashMap<String, PathBuf> {
+    let libraries = libraries(steam);
+    let folders: Vec<_> = libraries.iter().map(|one| workshop_of(one)).collect();
+    let mut finished = Finished::default();
+    let ids = ids.into_iter().filter(|id| is_id(id));
+    let found = ids.filter_map(|id| {
+        let mut places = folders.iter().map(|folder| folder.join(&id));
+        let place = places.find(|place| finished.has(place))?;
+        Some((id, place))
+    });
+    found.collect()
 }
 
 /// Stands for this item in any Steam library, to compare others with: see
@@ -610,13 +613,8 @@ pub fn place_of(id: &str) -> PathBuf {
     workshop_of(Path::new("")).join(id)
 }
 
-/// Whether Steam has finished the item in this folder: it says so, and nothing
-/// of it is left where Steam puts together what it downloads.
-pub fn is_complete(folder: &Path) -> bool {
-    Finished::default().has(folder)
-}
-
-/// The same for many items: what Steam says about a library is only read once.
+/// Whether Steam has finished items: it says so, and nothing of one is left where Steam
+/// puts together what it downloads. What it says about a library is only read once.
 #[derive(Default)]
 pub struct Finished(HashMap<PathBuf, Workshop>);
 
@@ -1559,7 +1557,10 @@ mod tests {
 
         fn has(&self, id: &str) -> bool {
             let folder = self.0 .0.dir.clone();
-            let found = downloaded(&["nowhere".into(), folder.clone()], id);
+            let ids = vec!["1/2".into(), id.into(), "7".into()];
+            let mut found = downloaded(&["nowhere".into(), folder.clone()], ids);
+            let (found, others) = (found.remove(id), found);
+            assert!(others.is_empty());
             let expected = folder.join(Self::WORKSHOP).join("content/431960").join(id);
             assert!(found.as_ref().is_none_or(|found| *found == expected));
             found.is_some()
@@ -1595,8 +1596,14 @@ mod tests {
         let path = other.0 .0.dir.to_str().unwrap().replace('\\', r"\\");
         let list = format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{path}\" }} }}");
         steam.put("steamapps/libraryfolders.vdf", &list);
-        let found = downloaded(std::slice::from_ref(&steam.0 .0.dir), "11").unwrap();
-        assert!(found.starts_with(&other.0 .0.dir));
+        steam.item("12");
+        steam.manifest(&["12"], &["12"]);
+        // Both in one look.
+        let ids = ["11", "12", "13"].map(String::from).into();
+        let found = downloaded(std::slice::from_ref(&steam.0 .0.dir), ids);
+        assert!(found["11"].starts_with(&other.0 .0.dir));
+        assert!(found["12"].starts_with(&steam.0 .0.dir));
+        assert_eq!(found.len(), 2);
     }
 
     #[test]
@@ -1612,7 +1619,7 @@ mod tests {
         assert!(finished.has(&content.join("11")));
         steam.manifest(&[], &[]);
         assert!(finished.has(&content.join("12")));
-        assert!(!is_complete(&content.join("12")));
+        assert!(!Finished::default().has(&content.join("12")));
     }
 
     #[test]
@@ -1661,6 +1668,7 @@ mod tests {
         for bad in ["..", "../431960/11", "", ".", "11 ", "11/"] {
             assert!(!steam.has(bad), "{bad}");
         }
-        assert!(!is_complete(Path::new("")) && !is_complete(Path::new("/")));
+        assert!(!Finished::default().has(Path::new("")));
+        assert!(!Finished::default().has(Path::new("/")));
     }
 }
