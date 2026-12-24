@@ -544,7 +544,7 @@
   .wp-card.going { opacity: .4; pointer-events: none; }
   .wp-card:hover { border-color: var(--muted); }
   .wp-card.on { background: var(--glass-sheen), var(--accent-soft); box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 0 0 2px var(--accent), 0 6px 20px var(--accent-soft); }
-  .wp-card:has(> .wp-play:focus-visible) { outline: 2px solid var(--accent2); outline-offset: 2px; }
+  .wp-card:has(> .wp-play:focus-visible), .wp-card:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
   .wp-play { display: flex; flex-direction: column; width: 100%; min-width: 0; padding: 0; border: none; cursor: pointer; text-align: left; font: inherit; color: var(--text); background: transparent; }
   #page-wallpapers .wp-play:focus-visible { outline: none; }
   .wp-pic { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 3 / 2; overflow: hidden; background: rgba(0,0,0,.3); color: var(--faint); font-size: 12px; font-weight: 700; flex: none; }
@@ -553,8 +553,8 @@
   .wp-acts { display: flex; flex-wrap: wrap; justify-content: space-between; padding: 0 3px 7px; }
   .wp-acts button { padding: 0 6px; border-radius: 7px; cursor: pointer; color: var(--accent); background: transparent; border: 1px solid transparent; font: 600 12px 'Segoe UI Variable Text', 'Segoe UI', sans-serif; line-height: inherit; text-align: left; }
   .wp-acts button:hover, .wp-acts .we-open[aria-expanded=true] { background: var(--accent-soft); border-color: var(--accent-glow); }
-  .wp-acts .ws-get { flex: 1 0 calc(100% - 14px); margin: 4px 7px; text-align: center; padding: 3px 6px; background: var(--accent-soft); border-color: var(--accent-glow); }
-  .wp-acts .ws-get:hover { border-color: var(--accent); }
+  .wp-acts .ws-needs { flex: 1 0 calc(100% - 14px); margin: 4px 7px; text-align: center; padding: 3px 6px; background: var(--accent-soft); border-color: var(--accent-glow); }
+  .wp-acts .ws-needs:hover { border-color: var(--accent); }
   .wp-acts .ws-leave { color: var(--muted); }
   .wp-acts .ws-leave:hover { color: #ff8a8f; background: rgba(255,77,94,.12); border-color: rgba(255,77,94,.4); }
   #page-wallpapers .wp-acts button:focus-visible { outline-offset: -1px; }
@@ -588,6 +588,8 @@
   .wb-foot { grid-column: 1 / -1; padding: 6px 24px; font-size: 13px; }
   .wb-foot:only-child { padding: 40px 24px; font-size: 14px; }
   .wb-foot:focus { outline: none; }
+  .wb-foot.found { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 12px; padding: 0; }
+  .wb-foot.found > p, .wp-lib .wb-foot.found > .row { margin: 0; }
   .wp-empty .row { justify-content: center; margin-top: 12px; }
   .wb-foot .row:first-child { margin-top: 0; }
   .wp-card.cannot { border-color: var(--border); background: transparent; box-shadow: none; }
@@ -825,7 +827,7 @@
     <div class="card wp-lib">
       <div class="row wp-views">
         <div class="seg" id="wpView"><button data-v="mine">My wallpapers</button><button data-v="browse">Browse Workshop</button></div>
-        <div class="wb-how" id="wbHow" hidden>A click subscribes to a wallpaper with your Steam account; once it is downloaded, the next click plays it. <span>Friends may briefly see you playing Wallpaper Engine.</span></div>
+        <div class="wb-how" id="wbHow" hidden>A click subscribes to a wallpaper with your Steam account; once it is downloaded, the next click plays it. <span>While it downloads, friends may see you playing Wallpaper Engine.</span></div>
       </div>
       <div class="msg" id="wpMsg" role="status"></div>
       <div class="wf-read" id="wsTold" role="log"></div>
@@ -3656,12 +3658,17 @@ function wpShow() {
   $('#wpEngineRuns').hidden = !wpEngineRuns;
   $('#wpNoEngine').hidden = wpLibrary.engine || wbBrowsing;
   $('#wbNoEngine').hidden = wpLibrary.engine || !wbBrowsing;
-  const rows = wpRows();
+  const rows = wpRows(), asks = wsAsked, held = !!asks && asks.box.contains(document.activeElement);
   wpShowMonitors();
   wpShowNow(rows);
   wpShowList();
   wpMark(rows);
   wbMark(rows);
+  if (asks && wsAsked === asks && !asks.card.el.isConnected) {
+    wsUnask();
+    const card = wpCards.get(asks.card.item.path); // it was made anew, so that asks on
+    if (card && card.el.isConnected && !card.acts.leave.hidden) wsAsk(card, held);
+  }
   weFollow();
 }
 
@@ -3829,7 +3836,7 @@ function wpShowList() {
     if (at >= 0 && cards.length) {
       // Its card may be a new one in another place.
       const next = cards.find((c) => c.dataset.path === had[at].dataset.path) || cards[Math.min(at, cards.length - 1)];
-      (focus.isConnected ? focus : next.firstChild).focus({ preventScroll: true });
+      if (focus.isConnected) focus.focus({ preventScroll: true }); else wsGive(next.firstChild);
     }
   }
 
@@ -3843,15 +3850,15 @@ function wpShowList() {
     if (!filtered) return;
     const reset = wpEl('button', 'btn secondary', 'Reset filters');
     // The button goes with that, so the keyboard goes on with the first card.
-    reset.onclick = () => { wfReset('mine'); ($('#wpGrid .wp-play') || $('#wpFold')).focus({ preventScroll: true }); };
+    reset.onclick = () => { wfReset('mine'); wsGive($('#wpGrid .wp-play') || $('#wpFold')); };
     const row = wpEl('div', 'row');
     row.append(reset);
     $('#wpEmpty').append(row);
   };
   if (!items.length) {
     say(!wpLibrary.engine
-      ? 'Click Add file to use a video, picture or web page of your own. The ones in the Steam Workshop need Wallpaper Engine: once you have installed it and subscribed to some, click Rescan.'
-      : 'In the Steam Workshop of Wallpaper Engine, click Subscribe on the ones you like. Once Steam has downloaded them, click Rescan. Or click Add file to use a video, picture or web page of your own.', 'No wallpapers yet');
+      ? 'Click Add file to use a video, picture or web page of your own. The ones in the Steam Workshop need Wallpaper Engine: once you have installed it, look under Browse Workshop.'
+      : 'Click the ones you like under Browse Workshop. Once Steam has downloaded them, they are here. Or click Add file to use a video, picture or web page of your own.', 'No wallpapers yet');
   } else if (none) say(wfNoneText(none));
   else if (typed) say(`Nothing here matches \u201c${typed}\u201d${filtered ? ' with these filters' : ''}.`);
   else if (only.includes(WF_OWN) && !items.some(isOwn)) say('No files of your own yet. Click Add file to pick a video, picture or web page.');
@@ -3887,7 +3894,7 @@ function wpMark(rows) {
     if (remove && wpRemoving.has(path)) remove.setAttribute('aria-disabled', 'true'); else if (remove) remove.removeAttribute('aria-disabled');
     const says = state && !steam.leaves ? { badge: state, text: WP_STATES[state] } : steam.says;
     wsMark(card, { ...says, on: !!state, off: !!item.trouble || steam.leaves, why: steam.why || item.trouble,
-      edit: !steam.leaves, get: steam.gets, leave: !!id && !steam.busy });
+      edit: !steam.leaves, needs: steam.needs, leave: !!id && steam.free });
   }
 }
 
@@ -3954,13 +3961,16 @@ const WE_PICTURE = {
   speed: { label: 'Speed', kind: 'slider', default: 1, min: 0.25, max: 2, step: 0.05, unit: '\u00d7' },
 };
 const WE_TYPING = 700;             // ms after the last letter
+const WE_QUIET = 400;              // ms without another change after which the app starts it anew
 const WE_STARTS = 1500;            // ms after an answer by which the app has started it anew
 // The wallpaper in the panel, null while that is closed: { path, title, kind, from:
 // 'now' or 'card', where its button was, on: the monitors where it was last, look:
 // the app's last answer, made: what the controls were made of, controls, busy:
 // changes on their way, until: when it should have begun to start anew, changed:
-// and hasn't played with that yet, began: to start since then, error }. Another one
-// opened is another object.
+// and hasn't played with that yet, began: to start since then, plays: the look it was
+// last started with, left: since it was changed from that and not started anew yet,
+// { changed: as it was then, at: the last change, quick: no pause so far }, error }.
+// Another one opened is another object.
 let we = null;
 const weNarrow = matchMedia('(max-width: 1240px)'); // as in the styles: it lies over the cards
 
@@ -3989,7 +3999,7 @@ function weOpen(item, from) {
   weFlush();
   const panel = $('#wpEdit'), split = $(wbBrowsing ? '#wpBrowse' : '#wpMine').querySelector('.wf-split');
   we = { path: item.path, title: item.title || wpName(item.path), kind: item.kind, from, on: weOn(item.path), look: null, made: null,
-    controls: { own: [], picture: [] }, busy: 0, until: 0, changed: false, began: false, error: '' };
+    controls: { own: [], picture: [] }, busy: 0, until: 0, changed: false, began: false, plays: null, left: null, error: '' };
   if (panel.parentNode !== split) split.append(panel);
   $('#weTitle').textContent = $('#weTitle').title = we.title;
   $('#weParts').replaceChildren(wpEl('p', 'we-none', 'Loading\u2026'));
@@ -4050,7 +4060,7 @@ function weSay() {
   const states = weOn(we.path).map((id) => ({ name: names[id], ...wpStateOf(id, we.path) })).filter(({ state }) => state !== 'away');
   const failed = states.filter(({ state }) => state === 'failed'), waits = states.some(({ state }) => state === 'waiting');
   const starts = waits || we.busy > 0 || performance.now() < we.until;
-  if (waits && !we.busy) we.began = true;
+  if (waits && !we.busy) Object.assign(we, { began: true, plays: JSON.stringify(we.look), left: null });
   let [state, text] = ['playing', WP_STATES.playing];
   if (!states.length) [state, text] = ['away', 'Not playing now. What you change is there when it plays.'];
   else if (starts) [state, text] = ['waiting', we.changed || we.busy ? 'Starting it with your change\u2026' : WP_STATES.waiting];
@@ -4073,7 +4083,10 @@ function weSay() {
 async function weLoad() {
   const me = we, r = await window.rgb.wallpapers.look(me.path);
   if (me !== we) return;
-  if (r.ok) return weDraw(r);
+  if (r.ok) {
+    me.plays = me.plays || JSON.stringify(r);
+    return weDraw(r);
+  }
   me.error = r.error;
   if (me.look) weShow(); else $('#weParts').replaceChildren();
   weSay();
@@ -4096,8 +4109,13 @@ async function weTell(me, c, ask) {
     return;
   }
   if (r.ok) {
-    if (JSON.stringify(r) !== JSON.stringify(me.look)) { // the same after all starts nothing
-      Object.assign(me, { changed: true, began: false, until: performance.now() + WE_STARTS });
+    const now = JSON.stringify(r), was = JSON.stringify(me.look), at = performance.now();
+    if (now !== was) { // the same after all starts nothing
+      if (was === me.plays) me.left = { changed: me.changed, at, quick: true };
+      else if (me.left) Object.assign(me.left, { at, quick: me.left.quick && at - me.left.at < WE_QUIET });
+      // Nor does what is taken back before the app has begun.
+      const back = now === me.plays && me.left && me.left.quick;
+      Object.assign(me, back ? { changed: me.left.changed, until: 0 } : { changed: true, until: at + WE_STARTS }, { began: false });
       setTimeout(weSay, WE_STARTS + 10);
     }
     return weDraw(r);
@@ -4491,6 +4509,7 @@ document.querySelectorAll('#wpFps button').forEach((b) => { b.onclick = () => wp
 // What goes on with items of the Workshop, for the cards of both views. The app has
 // the Steam of this PC do it, and tells each step. Nothing here is asked for without
 // a click on that very item. Where it can't be done, Steam is opened instead.
+const WS_NEW = 600;                // ms in which a click was meant for what was there before: a double one is faster, to see and aim takes longer
 const WS_CLICKED = 1000;           // ms after a click by which a card takes none, as it may be a double one
 const WS_ASKED = 500;              // the same for the answer to "Unsubscribe?"
 const WS_TOGETHER = 5000;          // ms after Steam was opened for one, in which it isn't for others that were clicked before
@@ -4503,10 +4522,14 @@ const wsWaiting = new Set();       // ids that were opened in Steam, or are on t
 const wsClicked = new Set();       // ids whose click isn't over yet, so another one doesn't count
 const wsSince = new Map();         // id -> when it was clicked
 const wsNames = new Map();         // id -> what it is called here
+const wsHalf = new Set();          // ids that Steam has subscribed to, or keeps something of, without being done
 const wsHeard = new Set();         // ids the app has told something of since Browse has asked: its answer may be older
 let wsOpened = -Infinity;          // when Steam was last opened for one that failed
 let wsAsked = null;                // the card that asks "Unsubscribe?", with its box: { card, box }
+let wsPointer = null;              // where the pointer is, and since when the page has another button of a card there: { x, y, on, since }
+let wsGiven = null;                // the button that last got the focus from the page: { on, since }
 
+const wsLoads = (now) => now.wish === 'subscribe' && now.state === 'downloading';
 const wsId = (path) => (/^workshop (\d+)$/.exec(wpKey(path)) || [null, null])[1];
 const wsName = (id) => wsNames.get(id) || (wbCards.has(id) ? wbCards.get(id).title : 'Workshop item ' + id);
 function wsShow() {
@@ -4525,9 +4548,41 @@ function wsTell(text) {
   if (box.children.length > WS_TOLD) box.firstChild.remove();
 }
 
-// Subscribes or unsubscribes. The app tells the rest, see below.
+// ---- Clicks that came too soon ----
+// An impatient second click, or a key that is still held, isn't meant for the card
+// that the first one has brought there.
+const wsButton = (el) => (el && el.closest ? el.closest('.wp-card button') : null);
+for (const type of ['pointermove', 'pointerdown']) {
+  document.addEventListener(type, ({ clientX: x, clientY: y, target }) => {
+    const on = wsButton(target), was = wsPointer;
+    wsPointer = { x, y, on, since: was && was.on === on ? was.since : -Infinity };
+  }, { capture: true, passive: true });
+}
+new MutationObserver(() => {
+  if (!wsPointer || !wpOpen()) return;
+  const on = wsButton(document.elementFromPoint(wsPointer.x, wsPointer.y));
+  if (on !== wsPointer.on) Object.assign(wsPointer, { on, since: performance.now() });
+}).observe($('#page-wallpapers'), { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'class'] });
+function wsGive(el) {
+  wsGiven = { on: el, since: performance.now() };
+  el.focus({ preventScroll: true });
+}
+for (const grid of [$('#wpGrid'), $('#wbGrid')]) {
+  grid.addEventListener('click', (e) => {
+    const on = wsButton(e.target), card = on && wbCards.get(on.closest('.wp-card').dataset.id);
+    if (!on) return;
+    const by = e.detail ? wsPointer : wsGiven; // 0: a key
+    const since = Math.max(by && by.on === on ? by.since : -Infinity, card ? card.since : -Infinity);
+    if (performance.now() - since < WS_NEW) e.stopPropagation();
+  }, true);
+  grid.addEventListener('keydown', (e) => { if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault(); }, true);
+}
+
+// Subscribes or unsubscribes. The app tells the rest, see below. A download can be
+// given up, anything else has to end first.
 async function wsWish(id, wish, name) {
-  if (wsGoing.has(id)) return;
+  const was = wsGoing.get(id);
+  if (was && (was.wish === wish || !wsLoads(was))) return;
   const now = { id, wish, state: 'asking', done: 0, of: 0, why: null }; // the app says the same in a moment
   wsGoing.set(id, now);
   wsWhy.delete(id);
@@ -4540,7 +4595,7 @@ async function wsWish(id, wish, name) {
   wsShow();
   const r = wish === 'subscribe' ? await window.rgb.wallpapers.subscribe(id) : await window.rgb.wallpapers.unsubscribe(id);
   if (r.ok || wsGoing.get(id) !== now) return;
-  wsGoing.delete(id);
+  if (was) wsGoing.set(id, was); else wsGoing.delete(id);
   wsWhy.set(id, { wish, why: r.error });
   wsTell(`${name}: ${r.error}`);
   wsShow();
@@ -4548,14 +4603,17 @@ async function wsWish(id, wish, name) {
 window.rgb.wallpapers.onProgress((now) => {
   const { id, wish, state, why } = now, was = wsGoing.get(id), over = state === 'gone' || state === 'failed';
   wsHeard.add(id);
+  if (over && was && was.wish !== wish) return; // it was given up meanwhile
   wsWhy.delete(id);
   if (over) wsGoing.delete(id); else wsGoing.set(id, now);
   if (over && wish === 'subscribe') wsFailed(id, why, was);
   else if (over) {
-    if (why) wsWhy.set(id, { wish, why });
-    wsTell(state === 'gone' ? `Unsubscribed from ${wsName(id)}.` : `${wsName(id)}: ${why}`);
+    if (why) wsWhy.set(id, { wish, why, left: state === 'gone' });
+    if (state === 'failed') wsSayWhy(id, why);
+    else if (was || why) wsTell(`Unsubscribed from ${wsName(id)}.`); // else its files are gone too, later
     if (state === 'gone') {
       wsWaiting.delete(id);
+      wsHalf.delete(id);
       wbTake(id, { path: null, trouble: null, needs: null, gone: true });
     }
     // The app has taken it off the monitors, also if Steam then didn't want to.
@@ -4568,7 +4626,7 @@ window.rgb.wallpapers.onProgress((now) => {
 async function wsFailed(id, why, was) {
   const card = wbCards.get(id), begun = !!was && was.state === 'downloading', now = performance.now();
   if (card && card.item.path) return; // it is there all the same
-  if (begun) wsWaiting.add(id);
+  if (begun) { wsWaiting.add(id); wsHalf.add(id); }
   const told = { wish: 'subscribe', why };
   wsWhy.set(id, told);
   if (now - wsOpened > WS_TOGETHER || (wsSince.get(id) || 0) > wsOpened) {
@@ -4580,7 +4638,12 @@ async function wsFailed(id, why, was) {
     if (r.ok && !begun) told.why += WS_INSTEAD;
     wsShow();
   }
-  wsTell(`${wsName(id)}: ${told.why}`);
+  wsSayWhy(id, told.why);
+}
+// The card says it, if it is there to be seen.
+function wsSayWhy(id, why) {
+  const seen = [...(wbBrowsing ? wbCards : wpCards).values()].some((card) => (card.id === id || card.item.needs === id) && card.el.isConnected);
+  if (seen) wsTell(`${wsName(id)}: ${why}`); else wpSay(`${wsName(id)}: ${wsShort(why)}`, true);
 }
 // It is there (`listed`), and without a path it can't be played. Or it didn't come,
 // or is given up for newer ones: there is no reason then.
@@ -4591,6 +4654,7 @@ window.rgb.wallpapers.onArrived(({ id, path, why, listed }) => {
   if (ends) wsGoing.delete(id);
   if (listed) {
     wsWhy.delete(id);
+    wsHalf.delete(id);
     wbTake(id, { path, trouble: why });
     wsTell(`${wsName(id)}${path ? ' can be played now.' : ': ' + why}`);
     wpNews.library = ++wpTime; // an answer from before doesn't have it
@@ -4610,16 +4674,18 @@ function wsSays(id) {
   if (text !== 'Downloading' || !(now.of > 0)) return { badge: 'waiting', text: text + '\u2026' };
   return { badge: 'waiting', text, part: Math.max(0, Math.min(100, Math.floor(now.done / now.of * 100))) };
 }
-// For the card of an item. It also shows what goes on with the one that it needs.
+// For the card of an item. It also shows how the one that it needs is coming.
+// `free`: it can be unsubscribed from, if there is anything of it.
 function wsNow(id, needs) {
-  const now = wsGoing.get(id), { why } = wsWhy.get(id) || wsWhy.get(needs) || {};
-  return { says: wsSays(id) || wsSays(needs), busy: !!now, leaves: !!now && now.wish === 'unsubscribe', why: now ? null : why,
-    needed: wsGoing.has(needs), gets: !!needs && !now && !wsGoing.has(needs) };
+  const now = wsGoing.get(id), said = wsWhy.get(id), comes = (x) => !!x && x.wish === 'subscribe', needed = comes(wsGoing.get(needs));
+  const { why } = said || (comes(wsWhy.get(needs)) && wsWhy.get(needs)) || {};
+  return { says: wsSays(id) || (needed || !wsGoing.has(needs) ? wsSays(needs) : null), busy: !!now, leaves: !!now && now.wish === 'unsubscribe', why: now ? null : why,
+    needed, needs: !now && wbIsItem(needs || ''), loads: !!now && wsLoads(now), free: now ? wsLoads(now) : !(said && said.left) };
 }
 
 // The buttons of a card besides the card itself, made when they are needed first.
 const WS_ACTS = {
-  get: ['Get the one it needs', ({ title }) => `Get the one it needs, for ${title}`, ({ item, title }) => wsWish(item.needs, 'subscribe', `what ${title} needs`)],
+  needs: ['Show the one it needs', ({ title }) => `Show the one it needs, for ${title}`, wbFind],
   leave: ['Unsubscribe', ({ title }) => `Unsubscribe from ${title}`, wsAsk],
 };
 function wsAdd(card, name, button) {
@@ -4629,12 +4695,12 @@ function wsAdd(card, name, button) {
   card.acts[name] = button;
 }
 // What is said on a card, and which buttons it has: { badge, text, part, on, off,
-// title, why, edit, get, leave }.
+// title, why, edit, needs, leave }.
 function wsMark(card, now) {
   const made = JSON.stringify(now);
   if (card.now === made) return;
   card.now = made;
-  const { el, play, acts } = card, focus = document.activeElement;
+  const { el, play, acts } = card, focus = document.activeElement, had = el.contains(focus);
   el.classList.toggle('on', now.on);
   wpBadge(play, now.badge, now.text, now.part);
   // Not `disabled`, or the keyboard would lose its place, and never get to the reason.
@@ -4652,7 +4718,7 @@ function wsMark(card, now) {
     if (!why) play.querySelector('.wp-text').append(why = wpEl('span', 'wp-why'));
     why.textContent = wsShort(now.why);
   }
-  for (const name of ['edit', 'get', 'leave']) {
+  for (const name of ['edit', 'needs', 'leave']) {
     if (now[name] && !acts[name] && WS_ACTS[name]) {
       const [text, says, does] = WS_ACTS[name], button = wpEl('button', 'ws-' + name, text);
       button.setAttribute('aria-label', says(card));
@@ -4665,14 +4731,17 @@ function wsMark(card, now) {
   if (row) row.hidden = ![...row.children].some((b) => !b.hidden);
   if (wsAsked && wsAsked.card === card && !now.leave) wsUnask();
   // The button with the focus is gone.
-  if (el.contains(focus) && focus !== play && (!focus.isConnected || focus.hidden)) play.focus({ preventScroll: true });
+  if (had && focus !== play && (!focus.isConnected || focus.hidden)) wsGive(play);
 }
 
 // Asks once more, in the card. The keyboard is on the answer that does nothing.
-function wsAsk(card) {
+function wsAsk(card, takes = true) {
   wsUnask();
   const { el, id, title, play } = card, since = performance.now(), box = wpEl('div', 'ws-ask');
-  const text = wpEl('p', '', 'Steam deletes its files from this PC.' + (el.matches('.on') ? ' It stops playing.' : ''));
+  // Which one is based on it only the app knows.
+  const { loads } = wsNow(id), plays = Object.values(wpPicked()).map(wsId), others = !loads && plays.some((x) => x && x !== id);
+  const stops = plays.includes(id) ? ` It stops playing${others ? ', and so does what is based on it' : ''}.` : others ? ' If what plays is based on it, that stops too.' : '';
+  const text = wpEl('p', '', (loads ? 'The download stops, and Steam deletes what is here.' : 'Steam deletes its files from this PC.') + stops);
   const row = wpEl('div', ''), keep = wpEl('button', 'btn', 'Keep'), leave = wpEl('button', 'btn secondary', 'Unsubscribe');
   box.setAttribute('role', 'group');
   box.setAttribute('aria-label', `Unsubscribe from ${title}?`);
@@ -4682,7 +4751,7 @@ function wsAsk(card) {
   leave.onclick = () => {
     if (performance.now() - since < WS_ASKED) return;
     wsUnask();
-    play.focus({ preventScroll: true });
+    wsGive(play);
     wsWish(id, 'unsubscribe', title);
   };
   box.onkeydown = (e) => {
@@ -4696,7 +4765,7 @@ function wsAsk(card) {
   el.classList.add('asks');
   el.append(box);
   wsAsked = { card, box };
-  keep.focus();
+  if (takes) keep.focus();
 }
 function wsUnask(back) {
   if (!wsAsked) return;
@@ -4729,6 +4798,7 @@ let wbBusy = false;                // a question is on its way
 let wbStop = null;                 // why no more is asked for by itself: { text, err, buttons }
 let wbPage = 0, wbEmpty = 0, wbThin = 0; // the last page that is here, and how many had nothing or little new since one had
 let wbAlone = 0;                   // how many were asked for since the user scrolled or clicked
+let wbFrom = null;                 // the preset whose other part is shown, and what was here before: { id: of the other part, of: its own, title, mine, search }
 const wbCards = new Map();         // id -> its card, as wbCard makes it, in Steam's order
 const wbArrived = new Map();       // id -> { path, trouble }, since the last question: its answer may not know yet. Or it is `gone`
 
@@ -4754,6 +4824,29 @@ function wbAsks() {
 const wbIsItem = (search) => /^\d{6,20}$|steamcommunity\.com\/.*[?&]id=\d/i.test(search);
 const wbLeavesOut = ({ search }) => (wfViews.browse.chosen.only || []).includes(WF_NOT_YET) && !wbIsItem(search);
 const wbFiltered = () => wfFiltered('browse') && !wbIsItem(wbQuery.search);
+// The list is of what a preset needs.
+const wbFound = () => !!wbFrom && !!wbQuery && wbQuery.search === wbFrom.id;
+// Shows what a preset needs, as if its number was searched for. That number is out of
+// a stranger's file: nobody subscribes to it without having seen what it is.
+function wbFind({ item: { needs }, id, title }) {
+  wbFrom = { id: needs, of: id, title, mine: !wbBrowsing, search: $('#wbSearch').value };
+  wbSearch(needs);
+  if (wbFrom.mine) $('#wpView [data-v="browse"]').click();
+  $('#wbFoot').focus({ preventScroll: true }); // and then the card
+}
+function wbSearch(text) {
+  $('#wbSearch').value = text;
+  wbShowSort();
+  wbAnew();
+}
+function wbBack() {
+  const { of, mine, search } = wbFrom;
+  wbFrom = null;
+  if (mine) $('#wpView [data-v="mine"]').click();
+  wbSearch(search);
+  const card = mine && [...wpCards.values()].find((c) => c.id === of && c.el.isConnected);
+  if (card && card.acts.needs && !card.acts.needs.hidden) card.acts.needs.focus(); else if (card) wsGive(card.play);
+}
 // The saved filters are here, or what there is to choose from: that may be another list.
 function wbAgain() {
   if (wbQuery && JSON.stringify([wbAsks(), wbLeavesOut(wbAsks())]) !== JSON.stringify([wbQuery, wbNotYet])) wbAnew();
@@ -4811,7 +4904,7 @@ async function wbMore() {
   const reset = wbFiltered() ? ['reset'] : [];
   if (!wbCards.size && wbPage >= r.pages) wbStop = { text: wbNothing(), buttons: reset };
   else if (wbCards.size >= WB_MOST) wbStop = { text: `Search to narrow it down. Only the first ${WB_MOST} are shown here.` };
-  else if (wbPage >= r.pages) wbStop = { text: "That's all of them." };
+  else if (wbPage >= r.pages) wbStop = { text: wbFound() ? `\u201c${wbFrom.title}\u201d is based on this one.` : "That's all of them." };
   else if (wbEmpty >= WB_STOPPED_AT || wbThin >= WB_FEW_AT) {
     // The filters can leave out nearly all. That would go on for minutes.
     wbStop = wbCards.size ? { buttons: ['further'] } : { text: `Nothing on the first ${wbPage} of ${r.pages} pages.`, buttons: ['further', ...reset] };
@@ -4819,8 +4912,16 @@ async function wbMore() {
   const focused = document.activeElement === $('#wbFoot'); // a button there was clicked
   wbShowFoot();
   wbMark();
-  if (focused && added.length) added[0].play.focus({ preventScroll: true });
+  if (focused && added.length) wbLand(added[0]);
   wbMore(); // the window may be taller than that
+}
+
+// The keyboard goes on with this card, but not on the button that subscribes.
+function wbLand({ el, title }) {
+  el.tabIndex = -1;
+  el.setAttribute('role', 'group');
+  el.setAttribute('aria-label', title);
+  el.focus({ preventScroll: true });
 }
 
 function wbNothing() {
@@ -4835,6 +4936,7 @@ const WB_BUTTONS = {
   again: ['Try again', wbGoOn],
   further: ['Look further', wbGoOn],
   reset: ['Reset filters', () => { wfReset('browse'); $('#wbFoot').focus({ preventScroll: true }); }], // and then the first card
+  back: ['Go back', wbBack],
   steam: ['Open the Workshop in Steam', (e) => wpBusy(e.target, 'Opening\u2026', async () => {
     wpSay('');
     const r = await window.rgb.wallpapers.openInSteam();
@@ -4848,7 +4950,9 @@ function wbGoOn() {
 }
 function wbShowFoot() {
   const foot = $('#wbFoot'), loading = wbPage ? 'Loading more\u2026' : 'Loading from Steam\u2026';
-  const { text = '', err = false, buttons = [] } = wbStop || { text: wbBusy || !wbPage ? loading : '' };
+  const { text = '', err = false, buttons: ways = [] } = wbStop || { text: wbBusy || !wbPage ? loading : '' };
+  const buttons = wbStop && wbFound() ? [...ways, 'back'] : ways;
+  foot.classList.toggle('found', buttons.length > ways.length && !!wbCards.size); // in one line below the card
   if (!wpChanged('foot', [text, err, buttons])) return;
   const focused = foot.contains(document.activeElement);
   const parts = text ? [wpEl('p', err ? 'msg err' : '', text)] : [];
@@ -4935,6 +5039,8 @@ function wbTake(id, news) {
 function wbTakeLibrary(items, read, anew) {
   const there = new Map(items.filter((x) => x.finished).map((x) => [wsId(x.path), { path: x.trouble ? null : x.path, trouble: x.trouble, needs: x.needs || null }]));
   const all = new Set(items.map((x) => wsId(x.path)));
+  for (const id of wsHalf) if (all.has(id) || !wsWaiting.has(id)) wsHalf.delete(id);
+  for (const { path, workshop, finished } of items) if (workshop && !finished) wsHalf.add(wsId(path));
   for (const [id, { wish }] of wsWhy) if (wish === 'subscribe' ? there.has(id) : !all.has(id)) wsWhy.delete(id);
   for (const { item, since } of wbCards.values()) {
     if (wsWaiting.has(item.id)) continue;
@@ -4954,7 +5060,7 @@ function wbMark(rows = wpLibrary ? wpRows() : []) {
     const says = steam.leaves || (!path && steam.says) ? steam.says : state ? { badge: state, text: WP_STATES[state] } : rests;
     wsMark(card, { ...says, on: !!state, off: steam.leaves || (!path && (steam.busy || steam.needed || wsClicked.has(id))),
       title: waits ? 'Click to subscribe here again.' : null, why: steam.why || (path || steam.busy ? null : trouble),
-      get: steam.gets, leave: !!(path || trouble) && !steam.busy });
+      needs: steam.needs, leave: (!!(path || trouble) || steam.loads || wsHalf.has(id)) && steam.free });
   }
 }
 
@@ -5016,6 +5122,7 @@ $('#wbGrid').addEventListener('scroll', () => {
 });
 new ResizeObserver(wbMore).observe($('#wbGrid'));
 $('#wbSearch').addEventListener('input', () => {
+  wbFrom = null;
   wbShowSort();
   if (!wbTyping && wbQuery && $('#wbSearch').value.trim() === wbQuery.search) return; // only a space
   wbSoon();

@@ -170,7 +170,8 @@
       // The answers of both have all filters too: { only, types, categories,
       // ratings, resolutions: [{ name, tags: [{ tag, label }] }], genres }, also if
       // the wallpapers can't be read. `needs` of an item, here and in browse(): the id
-      // of the one that it is based on, if that isn't here. subscribe() takes it.
+      // of the one that it is based on, if that isn't here. It is out of a stranger's
+      // file, so the user should see that one, as browse() finds it, before subscribing.
       get: () => tell('wallpapers_get'),
       scan: () => tell('wallpapers_scan'),
       set: (partial) => wallpaperSettings('wallpapers_set', { partial }, names(partial).join()),

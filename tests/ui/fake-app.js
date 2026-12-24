@@ -335,6 +335,7 @@ function fakeTauri(d) {
   // The players follow after the answer. With app.slow, not before app.follow().
   let behind = null;
   const anew = new Set(); // monitors whose player starts again, as the look has changed
+  const began = {};       // the look that each path was last started with, if that isn't the first one
   const applied = (again = []) => {
     behind = [...(behind || []), ...again];
     if (!app.slow) setTimeout(app.follow);
@@ -349,6 +350,7 @@ function fakeTauri(d) {
       const stays = there(id) && was && was.path === path && !anew.has(id) && !(was.state === 'failed' && again.includes(id));
       now[id] = stays ? was : { path, state: 'waiting', error: null }; // also without its monitor
     }
+    for (const id of anew) if (now[id]) began[now[id].path] = JSON.stringify(w.looks[now[id].path]);
     anew.clear();
     if (JSON.stringify(now) === JSON.stringify(w.status.monitors)) return;
     w.status.monitors = now;
@@ -393,7 +395,9 @@ function fakeTauri(d) {
     for (const name of can(item)) if (look.picture[name] === first(item, name)) delete look.picture[name];
     w.looks[item.path] = look;
     if (JSON.stringify(look) !== JSON.stringify(was)) {
-      for (const [id, picked] of Object.entries(w.choice.monitors)) if (same(picked, item.path)) anew.add(id);
+      const first = began[item.path] = began[item.path] || JSON.stringify(was), back = JSON.stringify(look) === first;
+      // What is taken back before anything was started starts nothing.
+      for (const [id, picked] of Object.entries(w.choice.monitors)) if (same(picked, item.path)) { if (back) anew.delete(id); else anew.add(id); }
       applied();
     }
     const now = Object.fromEntries(own.map((s) => [s.key, Object.hasOwn(look.own, s.key) ? look.own[s.key] : s.default]));
@@ -467,6 +471,13 @@ function fakeTauri(d) {
     workshop_browse: ({ query: q }) => {
       if (steam.next.length) return steam.next.shift();
       const lists = w.filters, words = q.search.toLowerCase();
+      // The number of an item, or a link to it: that one, whatever is chosen but its rating.
+      const [meant] = /^\d{6,20}$/.exec(q.search) || (/steamcommunity\.com\/sharedfiles/.test(q.search) && /\d{6,20}/.exec(q.search)) || [];
+      if (meant) {
+        const items = steam.items.filter((x) => x.id === meant), rating = items.length && lists.ratings.find((tag) => items[0].tags.includes(tag));
+        if (rating && !(q.ratings || ['Everyone']).includes(rating)) return { ...no(`This one is rated ${rating}. Choose that under "Age rating" to see it.`), unreadable: false };
+        return { ok: true, page: q.page, pages: 1, count: items.length, items: items.map(({ tags, ...x }) => ({ ...x, ...finished(x.id) })) };
+      }
       // What is left out is as at first. Of these four an item has one of each.
       const groups = [[lists.types, q.types], [lists.categories, q.categories], [lists.resolutions.flatMap((r) => r.tags.map((t) => t.tag)), q.resolutions],
         [lists.ratings, q.ratings || ['Everyone']]].map(([all, on]) => [all, all.filter((tag) => !on || on.includes(tag))]);
@@ -487,11 +498,13 @@ function fakeTauri(d) {
     workshop_subscribe: ({ id }) => wished(id, 'subscribe'),
     workshop_unsubscribe: ({ id }) => wished(id, 'unsubscribe'),
   });
-  // As app/src/steam.rs does it: each item once, until it is over.
+  // As app/src/steam.rs does it: each item once, until it is over. Only a download
+  // can be given up.
   const wished = (id, wish) => {
     if (!/^\d{1,20}$/.test(id)) return no("This isn't the number of a Workshop item.");
     const now = steam.going[id];
-    if (now) return now.wish === wish ? fine : no('Steam is still busy with this one. Try again in a moment.');
+    if (now && now.wish === wish) return fine;
+    if (now && now.state !== 'downloading') return no('Steam is still busy with this one. Try again in a moment.');
     steam.going[id] = { id, wish, state: 'asking', done: 0, of: 0, why: null };
     app.emit('workshop-progress', steam.going[id]);
     return fine;
@@ -531,7 +544,7 @@ function fakeTauri(d) {
     app.emit('workshop-arrived', { id, path: why ? null : path, why, listed: true });
   };
   // It isn't waited for any more.
-  app.gaveUp = (id, why = "Steam hasn't downloaded it so far. Click to open it again.") => app.emit('workshop-arrived', { id, path: null, why, listed: false });
+  app.gaveUp = (id, why = "Steam hasn't downloaded it so far. Click to try again.") => app.emit('workshop-arrived', { id, path: null, why, listed: false });
 
   // What Tauri itself refuses: unknown or forbidden commands, and arguments
   // that are missing or of the wrong type.

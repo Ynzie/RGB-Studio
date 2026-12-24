@@ -1547,9 +1547,10 @@ describe('wallpapers', () => {
     assert.match(await text(page, '#wpNoEngine'), /Scenes need Wallpaper Engine, installed through Steam\. Your own videos, pictures and web pages work without it\./);
     assert.ok(await page.isVisible('#wpNoEngine'));
     // What works comes first, and nobody is sent to the Workshop for nothing.
-    assert.match(await text(page, '#wpEmpty'), /^No wallpapers yetClick Add file.*Steam Workshop need Wallpaper Engine.*Rescan/);
+    assert.match(await text(page, '#wpEmpty'), /^No wallpapers yetClick Add file.*Steam Workshop need Wallpaper Engine.*Browse Workshop\.$/);
     const none = await tab(t, (w) => { w.items = []; w.choice.own = []; });
-    assert.match(await text(none, '#wpEmpty'), /Steam Workshop.*Subscribe.*Rescan.*Add file/s);
+    assert.match(await text(none, '#wpEmpty'), /^No wallpapers yetClick the ones you like under Browse Workshop\. .*Add file/);
+    assert.doesNotMatch(await text(none, '#wpEmpty'), /Rescan|Subscribe/);
     const has = await tab(t);
     assert.ok(!await has.isVisible('#wpNoEngine'));
     assert.ok(!await has.isVisible('#wpNoPlayer'));
@@ -2124,6 +2125,8 @@ describe('wallpapers', () => {
     const TOO_MANY = 'Steam says there were too many requests. Try again in a minute.';
     const DIFFERENT = "Steam's Workshop page isn't what RGB Studio expects, so it can't be shown here.";
     const view = (page, v) => page.click(`#wpView button[data-v="${v}"]`);
+    // A card that has just come up takes no click.
+    const calm = (page) => page.waitForTimeout(650);
     // Opens the view, and waits for its first cards or for what it says instead.
     // A picture that is given back while it still loads is broken off.
     async function browse(t, change, more) {
@@ -2131,6 +2134,7 @@ describe('wallpapers', () => {
       await view(page, 'browse');
       await until(page, () => document.querySelector('#wbGrid .wp-card') || app.held.workshop_browse || app.late.workshop_browse
         || (document.querySelector('#wbFoot').textContent && !/^Loading/.test(document.querySelector('#wbFoot').textContent)));
+      await calm(page);
       return page;
     }
     const asked = async (page) => (await calls(page, 'workshop_browse')).map((c) => c.query);
@@ -2154,10 +2158,11 @@ describe('wallpapers', () => {
     // Why it can't be played or didn't come, by its card. '' if that says nothing.
     const whyIs = (page, title, wanted) => until(page, ([name, w]) => {
       const card = [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.querySelector('.wp-title').textContent === name);
-      return [...card.querySelectorAll('.wp-why')].map((x) => x.textContent).join(' | ') === w;
+      return !!card && [...card.querySelectorAll('.wp-why')].map((x) => x.textContent).join(' | ') === w;
     }, [title, wanted]);
-    const NOT_YET = "Steam hasn't downloaded it so far. Click to open it again.", NO_BASE = "The wallpaper this preset is based on isn't installed.";
+    const NOT_YET = "Steam hasn't downloaded it so far. Click to try again.", NO_BASE = "The wallpaper this preset is based on isn't installed.";
     const NO_ENGINE = 'Needs Wallpaper Engine installed through Steam';
+    const SHOW = 'Show the one it needs', BASE = '700700';
     // The user comes back to the window, and the library is looked through anew.
     const lookAgain = async (page) => {
       const before = await count(page, 'wallpapers_scan');
@@ -2167,7 +2172,7 @@ describe('wallpapers', () => {
     };
     const badgeIs = (page, title, wanted) => until(page, ([name, w]) => {
       const card = [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.querySelector('.wp-title').textContent === name);
-      return ((card.querySelector('.wp-badge') || {}).textContent || null) === w;
+      return !!card && ((card.querySelector('.wp-badge') || {}).textContent || null) === w;
     }, [title, wanted]);
     const scroll = (page, top) => page.evaluate((y) => { document.querySelector('#wbGrid').scrollTop = y; }, top);
     const END = 1e6;
@@ -2182,7 +2187,8 @@ describe('wallpapers', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     }, hidden);
     // From now on time only passes with clock.runFor().
-    const stopClock = async (page) => { await page.clock.install({ time: 0 }); await page.clock.pauseAt(1000); };
+    // The clock begins anew at 0: far enough on, what was there before is no longer new.
+    const stopClock = async (page) => { await page.clock.install({ time: 0 }); await page.clock.pauseAt(60000); };
     const FIRST = { search: '', sort: 'trend', days: 7, ratings: ['Everyone'], page: 1 };
     const searched = (search, more) => ({ search, sort: 'match', ratings: ['Everyone'], page: 1, ...more });
     const SIDE = '#wbSide';
@@ -2986,6 +2992,7 @@ describe('wallpapers', () => {
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
       await allTypes(page);
       await cards(page, 30);
+      await calm(page);
       await badgeIs(page, 'Item 1005', 'Downloading 43%');
       await goes(page, '5005', 'done');
       await badgeIs(page, 'Item 1005', 'Finishing\u2026');
@@ -3179,12 +3186,14 @@ describe('wallpapers', () => {
       assert.ok(!(await found(page)).includes('Item 1005'));
     });
 
-    test('a preset without the one it is based on: a click of its own gets that', async (t) => {
-      const page = await browse(t, (steam, w) => { w.items.push(workshop('5005', 'Item 1005', 'scene', { trouble: NO_BASE, needs: '5020' })); });
-      const GET = 'Get the one it needs';
+    test('a preset without the one it is based on: a button shows that one in Browse, and only a click there gets it', async (t) => {
+      const page = await browse(t, (steam, w) => {
+        w.items.push(workshop('5005', 'Item 1005', 'scene', { trouble: NO_BASE, needs: BASE }));
+        steam.items.push({ ...steam.items[0], id: BASE, title: 'Rain Base' });
+      });
       const views = [['browse', '#wbGrid'], ['mine', '#wpGrid']];
       const inView = (grid) => page.locator(`${grid} .wp-card`, { has: page.locator('.wp-title', { hasText: /^Item 1005$/ }) });
-      const says = async (badge, why, gets) => {
+      const says = async (badge, why, shows) => {
         for (const [v, grid] of views) {
           await view(page, v);
           const one = inView(grid), badges = one.locator('.wp-badge');
@@ -3196,40 +3205,362 @@ describe('wallpapers', () => {
           }, [grid, JSON.stringify(wanted)]);
           assert.equal(await badges.count(), wanted.length);
           assert.deepEqual(await one.locator('.wp-why').allTextContents(), why ? [why] : [], v);
-          assert.equal(await one.locator('button:visible', { hasText: GET }).count(), gets ? 1 : 0, v);
+          assert.equal(await one.locator('button:visible', { hasText: SHOW }).count(), shows ? 1 : 0, v);
         }
       };
       await says('Open in Steam', NO_BASE, true);
-      // The click on the card itself is another one.
+      assert.equal(await inView('#wpGrid').locator('button', { hasText: SHOW }).getAttribute('aria-label'), SHOW + ', for Item 1005');
+      // From both views, with what was looked at before.
       await view(page, 'browse');
-      await inView('#wbGrid').locator('.wp-play').click();
-      await until(page, () => app.count('workshop_open') === 1);
-      assert.deepEqual([await opened(page), await subscribed(page)], [['5005'], []]);
+      await page.fill('#wbSearch', 'Item 100');
+      await cards(page, 7);
+      await box(page, SIDE, 'types', 'Scene').click();
+      await box(page, SIDE, 'types', 'Web').click();
+      await cards(page, 2);
+      await calm(page);
+      const before = (await asked(page)).at(-1);
+      for (const [v, grid] of views) {
+        await view(page, v);
+        const n = await count(page, 'workshop_browse');
+        const show = v === 'browse' ? item(page, 'Item 1005') : inView(grid);
+        await show.locator('button', { hasText: SHOW }).dblclick();
+        await until(page, () => document.querySelectorAll('#wbGrid .wp-title').length === 1 && document.querySelector('#wbGrid .wp-title').textContent === 'Rain Base');
+        assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), ['Browse Workshop']);
+        assert.equal(await page.inputValue('#wbSearch'), BASE);
+        assert.deepEqual((await asked(page)).slice(n).map((q) => q.search), [BASE]);
+        await footIs(page, '\u201cItem 1005\u201d is based on this one.');
+        await badgeIs(page, 'Rain Base', 'Subscribe');
+        // The way back: a button, or a search that is cleared.
+        await page.click('#wbFoot button:text-is("Go back")');
+        assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), [v === 'browse' ? 'Browse Workshop' : 'My wallpapers']);
+        await view(page, 'browse');
+        await cards(page, 2);
+        assert.deepEqual((await asked(page)).at(-1), before);
+        assert.equal(await page.inputValue('#wbSearch'), 'Item 100');
+      }
+      assert.deepEqual([await subscribed(page), await opened(page)], [[], []]);
       await view(page, 'mine');
-      await inView('#wpGrid').locator('button', { hasText: GET }).focus();
+      await inView('#wpGrid').locator('button', { hasText: SHOW }).focus();
       await page.keyboard.press('Enter');
-      assert.deepEqual(await subscribed(page), ['5020']);
-      assert.ok(await inView('#wpGrid').locator('.wp-play').evaluate((b) => b === document.activeElement)); // the button is gone
-      await says('Subscribing\u2026', NO_BASE, false);
-      await goes(page, '5020', 'downloading', { done: 43, of: 100 });
-      await says('Downloading 43%', NO_BASE, false);
-      await badgeIs(page, 'Item 1020', 'Downloading 43%');
-      await goes(page, '5020', 'failed', { why: CLOSED });
+      await badgeIs(page, 'Rain Base', 'Subscribe');
+      await page.keyboard.press('Enter');
+      await calm(page);
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await subscribed(page), []);
+      await item(page, 'Rain Base').locator('.wp-play').click();
+      assert.deepEqual(await subscribed(page), [BASE]);
+      await page.fill('#wbSearch', '');
+      await cards(page, 24);
+      const { page: _, ...rest } = (await asked(page)).at(-1);
+      assert.deepEqual(rest, { search: '', sort: 'trend', days: 7, types: ['Video'], ratings: ['Everyone'] });
+      await allTypes(page);
+      await cards(page, 30);
+      // Its card tells how that goes on.
+      await says('Subscribing\u2026', NO_BASE, true);
+      await goes(page, BASE, 'downloading', { done: 43, of: 100 });
+      await says('Downloading 43%', NO_BASE, true);
+      await goes(page, BASE, 'failed', { why: CLOSED });
       await says('Waiting for Steam', "Steam has subscribed to it, but it isn't all here yet. " + CLOSED, true);
-      assert.deepEqual(await opened(page), ['5005', '5020']);
-      await inView('#wpGrid').locator('button', { hasText: GET }).click();
-      await goes(page, '5020', 'done');
-      await inView('#wpGrid').locator('.wp-play').focus();
-      await page.evaluate(() => app.arrived('5020'));
-      await badgeIs(page, 'Item 1020', 'Play');
+      await page.evaluate((id) => app.arrived(id), BASE);
       await until(page, () => ![...document.querySelectorAll('#wpGrid .wp-card')].some((c) => c.textContent.includes('isn\'t installed')));
-      // It has another place now, and the keyboard goes along.
-      assert.equal(await page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent), 'Item 1005');
       await says('Play', '', false);
       assert.deepEqual(await picks(page), []);
       await view(page, 'browse');
       await inView('#wbGrid').locator('.wp-play').click();
       await nowIs(page, ['Item 1005 | Starting\u2026']);
+    });
+
+    test('what a preset needs and cannot be shown says why, as for a pasted link', async (t) => {
+      const page = await browse(t, (steam, w) => {
+        for (const [id, needs] of [['5005', BASE], ['5006', '800800'], ['5007', '42']]) w.items.push(workshop(id, 'Item 1' + id.slice(1), 'scene', { trouble: NO_BASE, needs }));
+        steam.items.push({ ...steam.items[0], id: BASE, title: 'Rain Base', tags: ['Mature'] });
+      });
+      await item(page, 'Item 1005').locator('button', { hasText: SHOW }).click();
+      await footIs(page, 'This one is rated Mature. Choose that under "Age rating" to see it.');
+      await box(page, SIDE, 'ratings', 'Mature').click();
+      await badgeIs(page, 'Rain Base', 'Subscribe');
+      await page.click('#wbFoot button:text-is("Go back")');
+      await cards(page, 30);
+      await calm(page);
+      await item(page, 'Item 1006').locator('button', { hasText: SHOW }).click(); // another game's, or none at all
+      await footIs(page, 'Nothing in the Workshop matches \u201c800800\u201d.');
+      await page.click('#wbFoot button:text-is("Go back")');
+      await cards(page, 30);
+      // Too short for an item's number: that would search for a word.
+      await whyIs(page, 'Item 1007', NO_BASE);
+      assert.equal(await item(page, 'Item 1007').locator('button', { hasText: SHOW }).count(), 0);
+      assert.deepEqual([await subscribed(page), await opened(page)], [[], []]);
+    });
+
+    test('the first click after a list was made anew counts for nothing if it comes too soon', async (t) => {
+      const error = { ok: false, error: TOO_MANY, unreadable: false };
+      const page = await browse(t, (steam, w) => { w.items = []; steam.next.push(error); });
+      const at = async (selector) => { const b = await page.locator(selector).boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+      const spot = await at('#wbFoot button:text-is("Try again")');
+      await page.mouse.click(...spot);
+      await cards(page, 30);
+      await page.mouse.click(...spot);
+      await page.waitForTimeout(200);
+      await page.mouse.click(...spot);
+      assert.deepEqual(await subscribed(page), []);
+      await item(page, 'Item 1001').locator('.wp-play').click(); // nor on another one of them
+      assert.deepEqual(await subscribed(page), []);
+      await calm(page);
+      await page.mouse.click(...spot);
+      assert.equal((await subscribed(page)).length, 1);
+      // The keyboard goes on at the first card, but not on a button that does something.
+      await page.evaluate((e) => app.data.steam.next.push(e), error);
+      await page.selectOption('#wbSort', 'newest');
+      await footIs(page, TOO_MANY);
+      await page.focus('#wbFoot button');
+      await page.keyboard.down('Enter');
+      await cards(page, 30);
+      await page.keyboard.down('Enter'); // it is still held
+      await page.keyboard.up('Enter');
+      await calm(page);
+      await page.keyboard.press('Enter');
+      assert.equal((await subscribed(page)).length, 1);
+      const first = (await found(page))[0];
+      assert.equal(await page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent), first);
+      await page.keyboard.press('Tab');
+      assert.ok(await page.evaluate(() => document.activeElement.matches('#wbGrid .wp-card:first-child .wp-play')));
+      await page.keyboard.press('Enter');
+      assert.equal((await subscribed(page)).length, 2);
+    });
+
+    test('a key that is held counts once', async (t) => {
+      const page = await browse(t);
+      const one = item(page, 'Item 1005').locator('.wp-play');
+      await stopClock(page);
+      await one.focus();
+      await page.keyboard.down('Enter');
+      await badgeIs(page, 'Item 1005', 'Subscribing\u2026');
+      await goes(page, '5005', 'failed', { why: CLOSED });
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      await page.clock.runFor(2000);
+      assert.equal(await one.getAttribute('aria-disabled'), null);
+      await page.keyboard.down('Enter');
+      await page.keyboard.down('Enter');
+      assert.deepEqual([await subscribed(page), await opened(page)], [['5005'], ['5005']]);
+      await page.keyboard.up('Enter');
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await subscribed(page), ['5005', '5005']);
+    });
+
+    test('a card that comes up under the pointer, or gets the focus from the page, takes no click at once', async (t) => {
+      const page = await browse(t);
+      await view(page, 'mine');
+      const at = async (title) => { const b = await card(page, title).locator('.wp-play').boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+      const spot = await at('Neon Street');
+      await page.mouse.move(...spot);
+      await page.evaluate(() => {
+        app.data.steam.items[4].title = 'A new one';
+        app.download('5005');
+        app.data.wallpapers.items.unshift(app.data.wallpapers.items.pop()); // the first one by name
+        app.emit('workshop-arrived', { id: '5005', path: app.data.wallpapers.items[0].path, why: null, listed: true });
+      });
+      await until(page, () => document.querySelector('#wpGrid .wp-title').textContent === 'A new one');
+      await page.mouse.click(...spot);
+      await page.mouse.move(spot[0] + 1, spot[1]); // a hand isn't that still
+      await page.mouse.click(...spot);
+      await settled(page);
+      assert.deepEqual(await picks(page), []);
+      await card(page, 'A new one').locator('.wp-play').click(); // that is meant
+      assert.equal((await picks(page)).length, 1);
+      await calm(page);
+      await page.mouse.click(...spot);
+      assert.equal((await picks(page)).length, 2);
+      // The button goes, so the page gives the focus to a card.
+      await genre(page, '#wpSide', 'Nature').click();
+      await page.focus('#wpEmpty button');
+      await page.keyboard.press('Enter');
+      assert.ok(await page.evaluate(() => document.activeElement.matches('#wpGrid .wp-play')));
+      await page.keyboard.press('Enter');
+      assert.equal((await picks(page)).length, 2);
+      await calm(page);
+      await page.keyboard.press('Enter');
+      assert.equal((await picks(page)).length, 3);
+    });
+
+    test('a double click on Keep plays nothing', async (t) => {
+      const page = await browse(t);
+      for (const [v, grid] of [['browse', '#wbGrid'], ['mine', '#wpGrid']]) {
+        await view(page, v);
+        const one = page.locator(`${grid} .wp-card`, { hasText: 'Forest Rain' });
+        await one.locator('.ws-leave').click();
+        await calm(page);
+        const b = await one.locator('.ws-ask button', { hasText: 'Keep' }).boundingBox();
+        await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+        await settled(page);
+        assert.equal(await one.locator('.ws-ask').count(), 0);
+        assert.deepEqual(await picks(page), [], v);
+      }
+    });
+
+    test('a download can be given up, in both views', async (t) => {
+      const page = await browse(t);
+      const GIVEN_UP = 'The download stops, and Steam deletes what is here.';
+      const one = item(page, 'Item 1005'), leave = one.locator('.ws-leave:visible');
+      const answers = async (box) => { await page.waitForTimeout(650); await box.locator('.ws-ask button', { hasText: 'Unsubscribe' }).click(); };
+      await one.locator('.wp-play').click();
+      await badgeIs(page, 'Item 1005', 'Subscribing\u2026');
+      assert.equal(await leave.count(), 0); // the app doesn't take it yet
+      await goes(page, '5005', 'downloading', { done: 1, of: 100 });
+      await badgeIs(page, 'Item 1005', 'Downloading 1%');
+      await leave.click();
+      assert.equal(await one.locator('.ws-ask p').textContent(), GIVEN_UP);
+      await goes(page, '5005', 'downloading', { done: 2, of: 100 });
+      assert.equal(await one.locator('.ws-ask').count(), 1); // it still asks
+      await answers(one);
+      await badgeIs(page, 'Item 1005', 'Unsubscribing\u2026');
+      assert.deepEqual((await calls(page, 'workshop_unsubscribe')).map((c) => c.id), ['5005']);
+      assert.equal(await leave.count(), 0);
+      // That it fails is of no interest any more. Steam stays closed.
+      await page.evaluate((why) => app.emit('workshop-progress', { id: '5005', wish: 'subscribe', state: 'failed', done: 0, of: 0, why }), CLOSED);
+      await settled(page);
+      await badgeIs(page, 'Item 1005', 'Unsubscribing\u2026');
+      assert.deepEqual(await opened(page), []);
+      await goes(page, '5005', 'gone');
+      await badgeIs(page, 'Item 1005', 'Subscribe');
+      assert.equal(await leave.count(), 0);
+      // Steam has subscribed to it, and brings the rest some time.
+      await calm(page);
+      await one.locator('.wp-play').click();
+      await goes(page, '5005', 'downloading', { done: 1, of: 100 });
+      await goes(page, '5005', 'failed', { why: CLOSED });
+      await badgeIs(page, 'Item 1005', 'Waiting for Steam');
+      assert.equal(await leave.count(), 1);
+      await page.evaluate(() => { app.download('5005', false, 'A part of this one is missing. Steam may still be downloading it.'); });
+      await lookAgain(page);
+      assert.equal(await leave.count(), 1);
+      await leave.click();
+      await answers(one);
+      await goes(page, '5005', 'gone', { why: 'Steam deletes its files a little later.' });
+      await badgeIs(page, 'Item 1005', 'Subscribe');
+      await settled(page);
+      assert.equal(await leave.count(), 0); // some of it is here, but nothing to unsubscribe from
+      // In My wallpapers, of one that is half there.
+      await view(page, 'mine');
+      const half = card(page, 'Lost Harbor');
+      await page.evaluate(() => {
+        app.data.steam.going['1005'] = { id: '1005', wish: 'subscribe', state: 'downloading', done: 1, of: 2, why: null };
+        app.emit('workshop-progress', app.data.steam.going['1005']);
+      });
+      await half.locator('.ws-leave:visible').click();
+      assert.equal(await half.locator('.ws-ask p').textContent(), GIVEN_UP);
+      await answers(half);
+      assert.deepEqual((await calls(page, 'workshop_unsubscribe')).at(-1), { id: '1005' });
+      await goes(page, '1005', 'gone');
+      await until(page, () => ![...document.querySelectorAll('#wpGrid .wp-title')].some((x) => x.textContent === 'Lost Harbor'));
+    });
+
+    test('a refusal that comes after something newer changes nothing', async (t) => {
+      const page = await browse(t);
+      await page.evaluate(() => {
+        app.data.steam.going['5005'] = { id: '5005', wish: 'unsubscribe', state: 'asking', done: 0, of: 0, why: null };
+        app.delay('workshop_subscribe');
+      });
+      await item(page, 'Item 1005').locator('.wp-play').click();
+      await until(page, () => (app.late.workshop_subscribe || []).length === 1);
+      await page.evaluate(() => app.emit('workshop-progress', { id: '5005', wish: 'subscribe', state: 'downloading', done: 43, of: 100, why: null }));
+      await page.evaluate(() => app.arrive('workshop_subscribe'));
+      await settled(page);
+      await badgeIs(page, 'Item 1005', 'Downloading 43%');
+      await whyIs(page, 'Item 1005', '');
+      // The app doesn't give it up either: what it was doing goes on.
+      await page.evaluate(() => { app.data.steam.going['5005'] = { id: '5005', wish: 'subscribe', state: 'done' }; });
+      await item(page, 'Item 1005').locator('.ws-leave').click();
+      await page.waitForTimeout(650);
+      await item(page, 'Item 1005').locator('.ws-ask button', { hasText: 'Unsubscribe' }).click();
+      await badgeIs(page, 'Item 1005', 'Downloading 43%');
+    });
+
+    test('the question goes with what it is about, and stays with a card that is made anew', async (t) => {
+      const evil = '"><img src=x onerror="window.hit=1"><script>window.hit=1</script>';
+      const page = await browse(t, (steam, w) => { steam.items[1].title = w.items.find((x) => x.title === 'Forest Rain').title = evil; });
+      const drop = (id) => page.evaluate((i) => { app.data.wallpapers.items = app.data.wallpapers.items.filter((x) => !x.path.endsWith(i)); }, id);
+      const focused = () => page.evaluate(() => document.activeElement.closest('.wp-card') && document.activeElement.className);
+      const rain = page.locator('#wbGrid .wp-card[data-id="1001"]');
+      await rain.locator('.ws-leave').click();
+      assert.equal(await rain.locator('.ws-ask b').textContent(), `Unsubscribe from ${evil}?`);
+      assert.equal(await page.locator('.ws-ask img, .ws-ask script').count(), 0);
+      assert.equal(await page.evaluate(() => window.hit), undefined);
+      // It is taken out in Steam meanwhile.
+      await drop('1001');
+      await lookAgain(page);
+      assert.equal(await page.locator('.ws-ask').count(), 0);
+      assert.equal(await focused(), 'wp-play');
+      // Steam brings it up to date.
+      await view(page, 'mine');
+      const neon = card(page, 'Neon Street');
+      await neon.locator('.ws-leave').click();
+      const again = async (title) => { await page.evaluate((n) => { app.data.wallpapers.items.find((x) => x.path.endsWith('1002')).title = n; }, title); await lookAgain(page); };
+      await again('Neon Street 2');
+      assert.equal(await card(page, 'Neon Street 2').locator('.ws-ask b').textContent(), 'Unsubscribe from Neon Street 2?');
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Keep');
+      await page.keyboard.press('Enter');
+      assert.equal(await page.locator('.ws-ask').count(), 0);
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Unsubscribe');
+      assert.deepEqual(await picks(page), []);
+      // The keyboard is somewhere else, and stays there.
+      await page.keyboard.press('Enter');
+      await page.focus('#wpSearch');
+      await again('Neon Street 3');
+      assert.equal(await page.locator('.ws-ask').count(), 1);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wpSearch');
+      await drop('1002');
+      await lookAgain(page);
+      assert.equal(await page.locator('.ws-ask').count(), 0);
+    });
+
+    test('the question says what stops playing', async (t) => {
+      const page = await browse(t, (steam, w, d) => two(d));
+      await view(page, 'mine');
+      const mine = (title) => page.locator('#wpGrid .wp-card', { hasText: title });
+      const says = async (title) => {
+        await mine(title).locator('.ws-leave').click();
+        const said = await mine(title).locator('.ws-ask p').textContent();
+        await page.keyboard.press('Escape');
+        return said.replace('Steam deletes its files from this PC.', '').trim();
+      };
+      assert.equal(await says('Neon Street'), '');
+      await chip(page, 1);
+      await mine('Neon Street').locator('.wp-play').click();
+      await nowIs(page, ['Neon Street | Starting\u2026']);
+      await chip(page, 2);
+      assert.equal(await says('Neon Street'), 'It stops playing.'); // though not on the chosen monitor
+      assert.equal(await says('Star Clock'), 'If what plays is based on it, that stops too.');
+      await calm(page);
+      await mine('Forest Rain').locator('.wp-play').click();
+      await nowIs(page, ['Forest Rain | Starting\u2026']);
+      assert.equal(await says('Neon Street'), 'It stops playing, and so does what is based on it.');
+      // Nothing can be based on one that isn't here yet.
+      await view(page, 'browse');
+      await item(page, 'Item 1005').locator('.wp-play').click();
+      await goes(page, '5005', 'downloading', { done: 1, of: 2 });
+      await item(page, 'Item 1005').locator('.ws-leave').click();
+      assert.equal(await item(page, 'Item 1005').locator('.ws-ask p').textContent(), 'The download stops, and Steam deletes what is here.');
+    });
+
+    test('one that fails out of sight says why above the list', async (t) => {
+      const page = await browse(t);
+      await item(page, 'Item 1005').locator('.wp-play').click();
+      await page.fill('#wbSearch', 'Item 104');
+      await cards(page, 10);
+      await goes(page, '5005', 'failed', { why: CLOSED });
+      await until(page, (w) => $('#wpMsg').textContent === w, 'Item 1005: ' + CLOSED + INSTEAD);
+      assert.ok(await page.isVisible('#wpMsg'));
+      assert.deepEqual(await opened(page), ['5005']);
+      // One that is in sight says it itself.
+      await calm(page);
+      await opens(page, 'Item 1041', '5041');
+      await whyIs(page, 'Item 1041', CLOSED + INSTEAD);
+      assert.equal(await text(page, '#wpMsg'), '');
+      // In the other view it can't be seen either.
+      await item(page, 'Item 1042').locator('.wp-play').click();
+      await view(page, 'mine');
+      await goes(page, '5042', 'failed', { why: CLOSED });
+      await until(page, () => $('#wpMsg').textContent.startsWith('Item 1042: '));
     });
 
     test('unsubscribing asks once more in the card, in both views', async (t) => {
@@ -3318,8 +3649,16 @@ describe('wallpapers', () => {
       await badgeIs(page, 'Forest Rain', 'Subscribe');
       await view(page, 'mine');
       assert.equal(await page.locator('#wpGrid .wp-card', { hasText: 'Forest Rain' }).locator('.wp-why').textContent(), 'Steam deletes its files a little later.');
-      await page.evaluate(() => { app.data.wallpapers.items = app.data.wallpapers.items.filter((x) => x.title !== 'Forest Rain'); });
-      await lookAgain(page);
+      assert.equal(await page.locator('#wpGrid .wp-card', { hasText: 'Forest Rain' }).locator('.ws-leave:visible').count(), 0); // only files are left of it
+      // Later they are gone too. That it is unsubscribed from has been said.
+      const told = () => page.locator('#wsTold p', { hasText: 'Unsubscribed from Forest Rain.' }).count();
+      assert.equal(await told(), 1);
+      await page.evaluate(() => {
+        app.data.wallpapers.items = app.data.wallpapers.items.filter((x) => x.title !== 'Forest Rain');
+        app.emit('workshop-progress', { id: '1001', wish: 'unsubscribe', state: 'gone', done: 0, of: 0, why: null });
+      });
+      await until(page, () => ![...document.querySelectorAll('#wpGrid .wp-title')].some((x) => x.textContent === 'Forest Rain'));
+      assert.equal(await told(), 1);
       await view(page, 'browse');
       await whyIs(page, 'Forest Rain', '');
     });
@@ -3345,7 +3684,7 @@ describe('wallpapers', () => {
     test('the cards say before the click what it does, also to a screen reader', async (t) => {
       const page = await browse(t);
       assert.equal(await text(page, '#wbHow'), 'A click subscribes to a wallpaper with your Steam account; once it is downloaded, the next click plays it. '
-        + 'Friends may briefly see you playing Wallpaper Engine.');
+        + 'While it downloads, friends may see you playing Wallpaper Engine.');
       const named = (name) => page.locator('#wbGrid').getByRole('button', { name });
       assert.equal(await named(/^Subscribe Item 1005 /).count(), 1);
       assert.equal(await named(/^Play Forest Rain /).count(), 1);
@@ -3381,6 +3720,7 @@ describe('wallpapers', () => {
       await allTypes(page);
       await cards(page, 30);
       await whyIs(page, 'Item 1005', NOT_YET);
+      await calm(page);
       await opens(page, 'Item 1005', '5005');
       await whyIs(page, 'Item 1005', CLOSED + INSTEAD);
       assert.deepEqual(await opened(page), ['5005', '5005']);
@@ -3716,8 +4056,7 @@ describe('wallpapers', () => {
       await nowIs(page, ['Forest Rain | Starting\u2026']);
       await page.keyboard.press('Tab');
       assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Unsubscribe');
-      await page.keyboard.press('Tab');
-      await page.keyboard.press('Tab');
+      for (let n = 0; n < 3; n++) await page.keyboard.press('Tab'); // the next one is half there: that can be unsubscribed from too
       assert.notEqual(await page.evaluate(() => getComputedStyle(document.activeElement.parentNode).outlineStyle), 'none');
       await page.keyboard.press('Enter');
       await badgeIs(page, 'Item 1004', 'Subscribing\u2026');
@@ -4532,6 +4871,39 @@ describe('wallpapers', () => {
       await saidIs(page, 'Failed: It broke.');
     });
 
+    test('a change that is taken back before it was started with is not blamed for anything', async (t) => {
+      const page = await edit(t, plays(RAIN));
+      await page.evaluate(() => { app.slow = true; });
+      // So many clicks on one switch, right after each other.
+      const flip = async (times) => {
+        const before = await count(page, 'wallpapers_set_look');
+        await field(page, 'Mirrored').evaluate((i, n) => { while (n--) i.click(); }, times);
+        await until(page, (n) => app.count('wallpapers_set_look') === n, before + times);
+      };
+      const BLAMED = 'It couldn\u2019t be started with this change: It broke.';
+      await flip(2);
+      await page.evaluate(() => app.follow()); // it starts nothing
+      await saidIs(page, 'Playing');
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, 'Failed: It broke.');
+      // Back only after a while: it has been started with the change by then.
+      await state(page, 'playing');
+      await flip(1);
+      await page.waitForTimeout(500);
+      await flip(1);
+      await page.waitForTimeout(1700);
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, BLAMED);
+      // What it can't be started with is still that, after another change was taken back.
+      await flip(1);
+      await page.evaluate(() => app.follow());
+      await saidIs(page, 'Starting it with your change\u2026');
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, BLAMED);
+      await flip(2);
+      await saidIs(page, BLAMED);
+    });
+
     test('with two monitors it says which one failed', async (t) => {
       const page = await withTwo(t, plays(RAIN));
       await page.click(NOW);
@@ -4558,6 +4930,7 @@ describe('wallpapers', () => {
         w.status.monitors[RIGHT.id] = { path: RAIN, state: 'waiting', error: null };
       });
       assert.equal(await said(page), 'Not playing now. What you change is there when it plays.');
+      await page.waitForTimeout(650); // the panel has moved the cards
       await play(page, 'Forest Rain');
       await saidIs(page, 'Starting\u2026');
       await state(page, 'playing', null, LEFT.id);
