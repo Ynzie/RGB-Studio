@@ -555,6 +555,10 @@ function Watch-Replaced([int]$before) {
   @{ shown = $shown; both = $shown -and $both -gt 0 -and $most -le 2; neither = $neither -gt 0; most = $most
     how = "next one shown: $shown; before that the old one was seen $both times beside it, and nothing $neither times; at most $most players" }
 }
+# Where the WebView2 of a player keeps its files.
+function Get-BrowserFolder([int]$id) {
+  @(Get-WebViews $id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique) -join ', '
+}
 # Clicks a wallpaper whose window is hidden until it has its first picture, and
 # checks that the tab tells that. Gives what Wait-FirstPicture has seen.
 function Test-Begin($search, $title) {
@@ -660,15 +664,14 @@ $parts = [ordered]@{
     Show-PlayerLogs
   }
   # The page that plays gets another color and then its own again. What a page stores
-  # must be there after each change, so the old one ends first: two can't use the
-  # monitor's one folder for that at a time.
+  # must be there after each change, so pages always have the monitor's first folder.
+  # Two can't use it at a time, so the old one ends first.
   'a changed page' = {
     $path = "(await rgb.wallpapers.get()).items.find((one) => one.title === 'Smoke Page').path"
-    $stores = { @(Get-WebViews $last.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique) -join ', ' }
     foreach ($one in @('changed', "setLook($path, { own: { shade: '#f08c14' } })", $colors.preset), @('as it was', "resetLook($path, 'own')", $colors.web)) {
       $what, $change, $color = $one
       $before = $last
-      $folder = & $stores
+      $folder = Get-BrowserFolder $before.Id
       $answer = Invoke-Page $page "rgb.wallpapers.$change"
       $seen = Watch-Replaced $before.Id
       Check "${what}: there are never two players" ($seen.shown -and $seen.most -eq 1) "$($seen.how), the app's answer: $("$answer".Substring(0, [math]::Min(80, "$answer".Length)))"
@@ -676,7 +679,7 @@ $parts = [ordered]@{
       $script:last = Test-Player "page, $what"
       Check "${what}: the old one has ended" ($last -and $last.Id -ne $before.Id) "process $($before.Id), now $($last.Id)"
       Test-Seen "page, $what" $color
-      $now = & $stores
+      $now = Get-BrowserFolder $last.Id
       Check "${what}: it stores in the same folder" ($folder -and $now -eq $folder) "$folder, now $now"
     }
     $folders = @(Get-ChildItem $browsers -Directory)
@@ -687,6 +690,24 @@ $parts = [ordered]@{
     [void](Test-Begin $title $title)
     $script:last = Test-Player 'GIF'
     Test-Seen 'GIF' $colors.gif
+    $folder = Get-BrowserFolder $last.Id
+    Check 'after a page its browser has the second folder' ($folder -match '\\wallpaper-[0-9a-f]{16}-2\\EBWebView$') $folder
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $owner = if ($folder) { (Get-Acl -LiteralPath (Split-Path -Parent $folder)).Owner }
+    Check 'which belongs to the user' ($owner -eq $me) $owner
+  }
+  # Both have a browser, each with a folder of its own.
+  'a picture after a GIF' = {
+    $before = $last
+    Select-Wallpaper 'llpaper'
+    $seen = Watch-Replaced $before.Id
+    Check 'the GIF is seen while the picture loads' ($seen.both -and -not $seen.neither) $seen.how
+    Check 'the tab says that it plays' (Wait-State ([IO.Path]::GetFileNameWithoutExtension($pictureFile)) 'on') (Read-Rows)
+    $script:last = Test-Player 'picture after a GIF'
+    Check 'the GIF has ended' ($last -and $last.Id -ne $before.Id) "process $($before.Id), now $($last.Id)"
+    Test-Seen 'picture after a GIF' $colors.picture
+    $folder = Get-BrowserFolder $last.Id
+    Check 'its browser has the first folder' ($folder -match '\\wallpaper-[0-9a-f]{16}\\EBWebView$') $folder
   }
   'a preset' = {
     Select-Wallpaper 'Smoke Preset'
