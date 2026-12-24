@@ -4648,8 +4648,8 @@ function wsSayWhy(id, why) {
   const seen = [...(wbBrowsing ? wbCards : wpCards).values()].some((card) => (card.id === id || card.item.needs === id) && card.el.isConnected);
   if (seen) wsTell(`${wsName(id)}: ${why}`); else wpSay(`${wsName(id)}: ${wsShort(why)}`, true);
 }
-// It is there (`listed`), and without a path it can't be played. Or it didn't come,
-// or is given up for newer ones: there is no reason then.
+// It is there (`listed`), and without a path it can't be played. Or it didn't come:
+// there is no reason then.
 window.rgb.wallpapers.onArrived(({ id, path, why, listed }) => {
   const now = wsGoing.get(id), ends = !!now && now.state === 'done';
   wsHeard.add(id);
