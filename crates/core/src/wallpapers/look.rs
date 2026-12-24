@@ -661,7 +661,7 @@ fn as_number(value: &Value) -> Option<f64> {
 fn as_switch(value: &Value) -> Option<bool> {
     let word = value.as_str().map(|text| text.trim().to_lowercase());
     match word.as_deref() {
-        Some("true") => Some(true),
+        Some("true" | "yes" | "on") => Some(true),
         Some("false") => Some(false),
         _ => value.as_bool().or(as_number(value).map(|n| n != 0.0)),
     }
@@ -1113,6 +1113,18 @@ mod tests {
             ),
             (json!({"type": "bool"}), json!(["switch", false])),
             (
+                json!({"type": "bool", "value": "yes"}),
+                json!(["switch", true]),
+            ),
+            (
+                json!({"type": "bool", "value": " On "}),
+                json!(["switch", true]),
+            ),
+            (
+                json!({"type": "bool", "value": "off"}),
+                json!(["switch", false]),
+            ),
+            (
                 json!({"type": "slider", "value": "7"}),
                 json!(["slider", 7]),
             ),
@@ -1372,6 +1384,7 @@ mod tests {
         for written in [
             json!({"type": "color", "value": "1 0.5 0"}),
             json!({"type": "bool", "value": "true"}),
+            json!({"type": "bool", "value": "yes"}),
             json!({"type": "slider", "value": 5}),
             json!({"type": "combo", "value": "a", "options": ["b", "A"]}),
             json!({"type": "textinput", "value": ""}),
