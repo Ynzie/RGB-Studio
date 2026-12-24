@@ -1477,8 +1477,10 @@ mod windows_tests {
             );
             std::fs::write(dir.0.join("does.txt"), does).unwrap();
             let tests = std::env::current_exe().unwrap();
-            let program = tests.ancestors().nth(2).unwrap().join("rgb-steam.exe");
-            assert!(program.is_file(), "cargo build -p rgb-steam makes it");
+            // How far below it cargo puts the tests has changed with its version.
+            let mut near = tests.ancestors().map(|dir| dir.join("rgb-steam.exe"));
+            let program = near.find(|program| program.is_file());
+            let program = program.expect("cargo build -p rgb-steam makes it");
             let job = Job::new().unwrap();
             let helper = program::start(&program, &dir.0, &job).unwrap();
             Rig {
