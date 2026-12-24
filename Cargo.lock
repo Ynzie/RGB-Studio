@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "rgb-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "ab_glyph",
  "async-trait",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "rgb-studio"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
