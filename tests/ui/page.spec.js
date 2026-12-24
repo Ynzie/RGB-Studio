@@ -573,6 +573,65 @@ test('a GIF from the search plays and is remembered', async (t) => {
   assert.deepEqual(saved[0].partial.recentGifs.map((g) => g.id), ['g0', 'r1']);
 });
 
+// The pictures behind the categories, and what the page has asked GIPHY for.
+const gifTiles = (page) => page.evaluate(() => [...document.querySelectorAll('.gif-cat')].filter((t) => t.style.backgroundImage).length);
+async function giphyAnswers(page, status) {
+  const asked = [];
+  await page.context().route('https://api.giphy.com/**', (r) => {
+    const key = new URL(r.request().url()).searchParams.get('api_key');
+    asked.push(key);
+    const code = status(key, asked.length);
+    return code === 200 ? r.fallback() : r.fulfill({ status: code, json: {}, headers: { 'Access-Control-Allow-Origin': '*' } });
+  });
+  return asked;
+}
+
+test('a GIPHY key that is pasted later brings the pictures of the categories', async (t) => {
+  const page = await open(t, { change: (d) => { d.settings.giphyKey = ''; } });
+  await label(page, CONNECTED);
+  const asked = await giphyAnswers(page, () => 200);
+  await go(page, 'lcd');
+  await until(page, () => $('#giphyMsg').textContent.includes('needs a free GIPHY API key'));
+  assert.equal(await gifTiles(page), 1); // the one that was played last
+  assert.equal(asked.length, 0);
+  await go(page, 'settings');
+  await page.fill('#setGiphyKey', ' new-key ');
+  await page.press('#setGiphyKey', 'Tab');
+  await until(page, () => GIPHY_KEY === 'new-key');
+  await go(page, 'lcd');
+  await until(page, () => [...document.querySelectorAll('.gif-cat')].every((c) => c.style.backgroundImage));
+  assert.equal(await text(page, '#giphyMsg'), '');
+  assert.deepEqual(asked, Array(15).fill('new-key'));
+  // They are asked for once.
+  await go(page, 'settings');
+  await go(page, 'lcd');
+  await page.waitForTimeout(100);
+  assert.equal(asked.length, 15);
+});
+
+test('a GIPHY key that is refused or used up is said, and only what is missing is asked for again', async (t) => {
+  const page = await open(t, { expected: ['Failed to load resource'] });
+  await label(page, CONNECTED);
+  let answer = () => 401;
+  const asked = await giphyAnswers(page, (key, n) => answer(key, n));
+  await go(page, 'lcd');
+  await until(page, () => $('#giphyMsg').textContent === "GIPHY doesn't accept this key. Check it in Settings.");
+  assert.equal(await gifTiles(page), 1);
+  await go(page, 'settings');
+  asked.length = 0;
+  answer = (key, n) => (n > 10 ? 429 : 200);
+  await go(page, 'lcd');
+  await until(page, () => $('#giphyMsg').textContent.startsWith("GIPHY's limit for this key is used up"));
+  await until(page, () => [...document.querySelectorAll('.gif-cat')].filter((c) => c.style.backgroundImage).length === 11);
+  await go(page, 'settings');
+  asked.length = 0;
+  answer = () => 200;
+  await go(page, 'lcd');
+  await until(page, () => [...document.querySelectorAll('.gif-cat')].every((c) => c.style.backgroundImage));
+  assert.equal(asked.length, 5);
+  assert.equal(await text(page, '#giphyMsg'), '');
+});
+
 test('what became of the last picture is shown, from before the page and after', async (t) => {
   const busy = 'The screen was busy \u2014 trying your gif again in a few seconds\u2026';
   const page = await open(t, { change: (d) => { d.lcd.restore = { message: 'The screen was busy \u2014 trying your gif again in a few seconds\u2026', error: false }; } });

@@ -1773,12 +1773,15 @@ const GIF_CATEGORIES = [
   { label: 'Cars', q: 'cars drift' },
 ];
 let gifCatsBuilt = false;
+let gifCatsMissing = [];   // the categories without a picture so far
 
 async function giphyFetch(endpoint, params) {
   if (!GIPHY_KEY) throw new Error('GIF search needs a free GIPHY API key - add it in Settings (developers.giphy.com).');
   const url = GIPHY + endpoint + '?api_key=' + GIPHY_KEY + '&rating=pg-13&' + params;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const res = await fetch(url).catch(() => { throw new Error("GIPHY can't be reached. Is this PC online?"); });
+  if (res.status === 401 || res.status === 403) throw new Error("GIPHY doesn't accept this key. Check it in Settings.");
+  if (res.status === 429) throw new Error("GIPHY's limit for this key is used up. Try again in an hour.");
+  if (!res.ok) throw new Error('GIPHY failed: HTTP ' + res.status);
   return (await res.json()).data || [];
 }
 
@@ -1792,7 +1795,7 @@ function recentGifs() {
   return (appSettings.recentGifs || []).filter((g) => g && g.id && g.url);
 }
 
-// Category tiles, each with a live GIF behind its name (fetched once).
+// Category tiles, each with a live GIF behind its name.
 function buildGifCategories() {
   if (gifCatsBuilt) return;
   gifCatsBuilt = true;
@@ -1808,13 +1811,31 @@ function buildGifCategories() {
     box.appendChild(tile);
     const setBg = (u) => { if (u) tile.style.backgroundImage = `url("${u}")`; };
     if (c.recent) setBg((recentGifs()[0] || {}).thumb);
-    else {
-      (c.trending ? giphyFetch('trending', 'limit=1') : giphyFetch('search', 'limit=1&q=' + encodeURIComponent(c.q)))
-        .then((d) => d[0] && setBg(d[0].images.fixed_width_downsampled?.url || d[0].images.fixed_width_small?.url))
-        .catch(() => {});
-    }
+    else gifCatsMissing.push({ c, setBg });
   }
   showGifView('cats');
+}
+
+// Asks for the pictures that aren't there yet: once if all goes well, and again
+// with each visit if not, such as before there is a key.
+async function fillGifCategories() {
+  const missing = gifCatsMissing;
+  if (!missing.length) return;
+  gifCatsMissing = [];
+  const msg = $('#giphyMsg');
+  const failed = [];
+  let why = '';
+  await Promise.all(missing.map(async (m) => {
+    try {
+      const [g] = m.c.trending ? await giphyFetch('trending', 'limit=1') : await giphyFetch('search', 'limit=1&q=' + encodeURIComponent(m.c.q));
+      if (g) m.setBg(g.images.fixed_width_downsampled?.url || g.images.fixed_width_small?.url);
+    } catch (e) {
+      failed.push(m);
+      why = e.message;
+    }
+  }));
+  gifCatsMissing.push(...failed);
+  if (why && $('#gifCats').style.display !== 'none') msg.textContent = why;
 }
 
 function showGifResults(list, emptyMsg) {
@@ -1840,7 +1861,7 @@ async function openGifCategory(c) {
     const d = c.trending ? await giphyFetch('trending', 'limit=36') : await giphyFetch('search', 'limit=36&q=' + encodeURIComponent(c.q));
     showGifResults(d, 'No GIFs found.');
   } catch (e) {
-    $('#giphyMsg').textContent = 'GIPHY failed: ' + e.message;
+    $('#giphyMsg').textContent = e.message;
   }
 }
 
@@ -1851,7 +1872,7 @@ async function giphySearch() {
   try {
     showGifResults(await giphyFetch('search', 'limit=36&q=' + encodeURIComponent(q)), 'No results for that search.');
   } catch (e) {
-    $('#giphyMsg').textContent = 'GIPHY search failed: ' + e.message;
+    $('#giphyMsg').textContent = e.message;
   }
 }
 let gifTypeTimer = null;
@@ -1860,8 +1881,9 @@ $('#giphyQ').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clear
 $('#gifBack').onclick = () => { $('#giphyQ').value = ''; showGifView('cats'); $('#giphyMsg').textContent = ''; };
 document.querySelector('nav button[data-page="lcd"]').addEventListener('click', () => {
   settingsThere.then(() => { // they need the key
-    if (!gifCatsBuilt) $('#giphyMsg').textContent = '';
+    if (!gifCatsBuilt || gifCatsMissing.length) $('#giphyMsg').textContent = '';
     buildGifCategories();
+    fillGifCategories();
   }, (e) => { $('#giphyMsg').textContent = noSettings(e); });
 });
 
