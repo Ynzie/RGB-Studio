@@ -261,7 +261,7 @@ SMBus access), so it is careful about what it starts:
 - Steam is opened as your normal user, never as admin, and only with an address that
   RGB Studio makes itself: the Workshop's, or a wallpaper's by its number.
 - What subscribes through the running Steam is a small program of its own. It runs as
-  your normal user too, only when you click, and ends right after.
+  your normal user too, only when you click, and ends once that is done.
 - Mouse/keyboard "open app or website" actions only run targets you saved,
   and they start through Explorer as your normal user, not as admin.
 - Wallpapers are made by strangers, so their player runs as your normal user, never
