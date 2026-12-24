@@ -16,7 +16,26 @@ struct Screen {
     primary: bool,
 }
 
-fn monitors(screens: Vec<Screen>) -> Vec<Monitor> {
+/// A graphics card, as Windows describes it.
+struct Card {
+    /// Not one that Windows only imitates, or that is in another PC.
+    real: bool,
+    /// The `device` of each screen that hangs on it.
+    screens: Vec<String>,
+}
+
+/// Whether the screen hangs on another card than the one that saves power. None
+/// if that can't be told. `cards`: the one that saves the most first.
+fn on_other_card(cards: &[Card], device: &str) -> Option<bool> {
+    let real: Vec<_> = cards.iter().filter(|card| card.real).collect();
+    if real.len() < 2 {
+        return Some(false); // there is no choice
+    }
+    let has = |card: &&Card| card.screens.iter().any(|screen| screen == device);
+    Some(real.iter().position(has)? > 0)
+}
+
+fn monitors(screens: Vec<Screen>, cards: Option<&[Card]>) -> Vec<Monitor> {
     let mut ids = HashSet::new();
     let one = |screen: Screen| {
         let given = [&screen.interface, &screen.device];
@@ -34,6 +53,7 @@ fn monitors(screens: Vec<Screen>) -> Vec<Monitor> {
         Monitor {
             id,
             name: name.into(),
+            other_card: cards.and_then(|cards| on_other_card(cards, &screen.device)),
             device: screen.device,
             primary: screen.primary,
         }
@@ -45,12 +65,12 @@ fn monitors(screens: Vec<Screen>) -> Vec<Monitor> {
 /// thread.
 #[cfg(windows)]
 pub fn list() -> Vec<Monitor> {
-    monitors(windows_list::screens())
+    monitors(windows_list::screens(), windows_list::cards().as_deref())
 }
 
 #[cfg(windows)]
 mod windows_list {
-    use super::Screen;
+    use super::{Card, Screen};
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -59,6 +79,10 @@ mod windows_list {
         QDC_ONLY_ACTIVE_PATHS,
     };
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory6, DXGI_ADAPTER_FLAG_REMOTE,
+        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    };
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
@@ -94,6 +118,49 @@ mod windows_list {
             });
         }
         screens
+    }
+
+    /// The graphics cards, the one that saves the most power first. None if
+    /// Windows doesn't tell.
+    ///
+    /// The player has another order: that of `EnumAdapters1`, which begins with the
+    /// primary monitor's card. In it, it takes the first integrated card, or with
+    /// `--high-perf` the first dedicated one. Windows takes the integrated ones for
+    /// those that save power, so both agree. If all are of one kind, the player
+    /// takes the same one with and without the flag.
+    pub fn cards() -> Option<Vec<Card>> {
+        // SAFETY: the calls only read, and what they give is freed when dropped.
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let mut cards = Vec::new();
+        loop {
+            // SAFETY: as above.
+            let card = unsafe {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    cards.len() as u32,
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                )
+            };
+            match card {
+                Ok(card) => cards.push(described(&card)?),
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Some(cards),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn described(card: &IDXGIAdapter1) -> Option<Card> {
+        const NOT_REAL: i32 = DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0;
+        // SAFETY: only reads.
+        let about = unsafe { card.GetDesc1() }.ok()?;
+        let screen = |n| {
+            // SAFETY: only reads.
+            let about = unsafe { card.EnumOutputs(n).ok()?.GetDesc() }.ok()?;
+            Some(text(&about.DeviceName))
+        };
+        Some(Card {
+            real: about.Flags & NOT_REAL as u32 == 0,
+            screens: (0..).map_while(screen).collect(),
+        })
     }
 
     fn text(wide: &[u16]) -> String {
@@ -199,12 +266,13 @@ mod tests {
     #[test]
     fn ids_are_never_empty_and_never_the_same() {
         const DELL: &str = r"\\?\DISPLAY#DEL40F1#5&1&0&UID256#{e6f07b5f}";
-        let found = monitors(vec![
+        let screens = vec![
             screen(1, DELL, ["DELL U2720Q", "Generic PnP Monitor"]),
             screen(2, "", ["", ""]),
             screen(3, DELL, ["DELL U2720Q", "Generic PnP Monitor"]),
             screen(4, DELL, ["  ", " Generic PnP Monitor "]),
-        ]);
+        ];
+        let found = monitors(screens, None);
         let ids: Vec<_> = found.iter().map(|m| m.id.as_str()).collect();
         let (second, third) = (format!("{DELL}-2"), format!("{DELL}-3"));
         assert_eq!(ids, [DELL, r"\\.\DISPLAY2", &second, &third]);
@@ -214,6 +282,84 @@ mod tests {
         assert_eq!(found[2].device, r"\\.\DISPLAY3");
         let primary: Vec<_> = found.iter().map(|m| m.primary).collect();
         assert_eq!(primary, [false, true, false, false]);
+    }
+
+    #[test]
+    fn the_card_that_a_monitor_hangs_on() {
+        let card = |real, screens: &[u32]| Card {
+            real,
+            screens: screens.iter().map(|n| format!(r"\\.\DISPLAY{n}")).collect(),
+        };
+        let (real, none) = (|screens: &[u32]| card(true, screens), || card(true, &[]));
+        let imitated = |screens: &[u32]| card(false, screens);
+        let (saving, other, unknown) = (Some(false), Some(true), None);
+        // The cards, the one that saves the most first, and what the screens 1
+        // and 2 get.
+        let cases = [
+            ("one card", vec![real(&[1, 2])], [saving; 2]),
+            (
+                "one card and one that isn't real",
+                vec![real(&[1, 2]), imitated(&[])],
+                [saving; 2],
+            ),
+            (
+                "one that isn't real comes first",
+                vec![imitated(&[]), real(&[1, 2])],
+                [saving; 2],
+            ),
+            ("none that is real", vec![imitated(&[1, 2])], [saving; 2]),
+            (
+                "both on the integrated one of two",
+                vec![real(&[1, 2]), none()],
+                [saving; 2],
+            ),
+            (
+                "both on the dedicated one of two",
+                vec![none(), real(&[1, 2])],
+                [other; 2],
+            ),
+            ("one on each", vec![real(&[2]), real(&[1])], [other, saving]),
+            (
+                "one on each, and one that isn't real before",
+                vec![imitated(&[]), real(&[2]), real(&[1])],
+                [other, saving],
+            ),
+            (
+                "an integrated and two dedicated ones",
+                vec![none(), real(&[1]), real(&[2])],
+                [other; 2],
+            ),
+            (
+                "on no card, and on one that isn't real",
+                vec![none(), none(), imitated(&[2])],
+                [unknown; 2],
+            ),
+        ];
+        for (what, cards, want) in cases {
+            let screens = [1, 2].map(|n| screen(n, "", ["", ""]));
+            let found = monitors(screens.into(), Some(&cards));
+            let found: Vec<_> = found.iter().map(|m| m.other_card).collect();
+            assert_eq!(found, want, "{what}");
+        }
+        // Windows doesn't tell.
+        let found = monitors(vec![screen(1, "", ["", ""])], None);
+        assert_eq!(found[0].other_card, unknown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_of_the_cards() {
+        let begin = std::time::Instant::now();
+        let cards = windows_list::cards().expect("Windows doesn't tell");
+        println!("asked for {:?}", begin.elapsed());
+        for card in &cards {
+            println!("real: {}, with {:?}", card.real, card.screens);
+        }
+        assert!(!cards.is_empty(), "no card, not even an imitated one");
+        // With one card there is no other.
+        if cards.iter().filter(|card| card.real).count() < 2 {
+            assert!(list().iter().all(|m| m.other_card == Some(false)));
+        }
     }
 
     #[cfg(windows)]

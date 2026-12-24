@@ -40,11 +40,13 @@ pub fn monitors() -> Vec<Monitor> {
     let device = env::var_os("RGB_STUDIO_SECOND_MONITOR");
     let device = device.and_then(|file| fs::read_to_string(file).ok());
     if let Some(device) = device {
+        let other_card = all.first().and_then(|first| first.other_card);
         all.push(Monitor {
             id: "second".into(),
             device,
             name: "Second monitor".into(),
             primary: false,
+            other_card,
         });
     }
     all

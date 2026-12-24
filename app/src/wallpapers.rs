@@ -1207,6 +1207,7 @@ mod tests {
             device: format!(r"\\.\DISPLAY{n}"),
             name: format!("Monitor {id}"),
             primary: n == 1,
+            other_card: Some(false),
         }
     }
 

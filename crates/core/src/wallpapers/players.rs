@@ -63,6 +63,9 @@ pub struct Monitor {
     pub device: String,
     pub name: String,
     pub primary: bool,
+    /// Whether it hangs on another graphics card than the one that saves power.
+    /// None if that can't be told.
+    pub other_card: Option<bool>,
 }
 
 /// What the players need of the system. The calls that aren't async may read
@@ -157,11 +160,25 @@ struct Wish {
     path: PathBuf,
     /// None while the monitor isn't there.
     device: Option<String>,
+    /// As the monitor has it.
+    other_card: Option<bool>,
     choice: Arc<Choice>,
     /// Another monitor has the sound of this wallpaper.
     silent: bool,
     retries: u64,
     changes: u64,
+}
+
+impl Wish {
+    fn arguments(
+        &self,
+        item: &Wallpaper,
+        engine: Option<&Path>,
+        device: &str,
+    ) -> Option<Vec<OsString>> {
+        let Wish { other_card, .. } = *self;
+        arguments(item, engine, device, other_card, &self.choice, self.silent)
+    }
 }
 
 enum State {
@@ -271,6 +288,7 @@ impl Players {
                 .send_replace(choice.monitors.get(id).map(|path| Wish {
                     path: path.clone(),
                     device: monitor.map(|m| m.device.clone()),
+                    other_card: monitor.and_then(|m| m.other_card),
                     choice: choice.clone(),
                     silent: silent.contains(&id.as_str()),
                     retries: keeper.retries,
@@ -438,8 +456,9 @@ impl Drop for Taken<'_> {
 /// What was tried last, and how that went.
 struct Attempt {
     path: PathBuf,
-    /// Without the device, and with the sound also where another monitor has it:
-    /// neither makes a new attempt. Empty if the wallpaper can't be played.
+    /// Without the device and its graphics card, and with the sound also where
+    /// another monitor has it: none of that makes a new attempt. Empty if the
+    /// wallpaper can't be played.
     args: Vec<OsString>,
     /// Quick ends in a row.
     quick: u32,
@@ -534,7 +553,7 @@ impl Keeper {
             _ = self.wish.changed() => return,
             seen = look => seen,
         };
-        let args = arguments(&item, engine.as_deref(), "", &wish.choice, false);
+        let args = arguments(&item, engine.as_deref(), "", None, &wish.choice, false);
         let playable = args.is_some();
         let args = args.unwrap_or_default();
         if self.attempt.path != wish.path || self.attempt.args != args {
@@ -601,7 +620,7 @@ impl Keeper {
         engine: Option<&Path>,
     ) {
         let (players, device) = (self.players.clone(), taken.device);
-        let args = arguments(item, engine, device, &wish.choice, wish.silent);
+        let args = wish.arguments(item, engine, device);
         let args = args.unwrap_or_default(); // it was just looked at
         let started = players.0.host.start(&self.id, args.clone()).await;
         let mut player = match started {
@@ -628,6 +647,10 @@ impl Keeper {
             }
         }
         players.log(&format!("wallpaper player started on {device}: {what}"));
+        if wish.other_card.is_none() && chooses_card(item.kind) {
+            let line = "can't tell the graphics card of";
+            players.log(&format!("{line} {device}: the one that saves power draws"));
+        }
         let mut shown = player.shown();
         if shown.is_none() {
             self.show(wish, State::Playing);
@@ -697,7 +720,7 @@ impl Keeper {
             return false;
         };
         wish.path == self.attempt.path
-            && arguments(item, engine, device, &wish.choice, wish.silent).as_ref() == Some(args)
+            && wish.arguments(item, engine, device).as_ref() == Some(args)
     }
 
     fn show(&self, wish: &Wish, state: State) -> bool {
@@ -761,6 +784,13 @@ impl Attempt {
     }
 }
 
+/// Those that the player draws itself. Unless it is told otherwise, it does so on
+/// the graphics card that saves power. For a monitor that hangs on another one
+/// that is slow, and each picture has to get across.
+fn chooses_card(kind: Kind) -> bool {
+    matches!(kind, Kind::Scene | Kind::Live2d)
+}
+
 /// What the player is told, each kind by its own command: `run-wallpaper`
 /// would find out the kind by itself, and also run programs. None if this one
 /// can't be played. The volume is only in it if it is heard: another one starts
@@ -769,6 +799,7 @@ fn arguments(
     item: &Wallpaper,
     engine: Option<&Path>,
     device: &str,
+    other_card: Option<bool>,
     choice: &Choice,
     silent: bool,
 ) -> Option<Vec<OsString>> {
@@ -836,6 +867,9 @@ fn arguments(
     if preset && matches!(item.kind, Kind::Scene | Kind::Web) {
         args.extend(["--preset-dir".into(), (&item.path).into()]);
     }
+    if other_card == Some(true) && chooses_card(item.kind) {
+        args.push("--high-perf".into());
+    }
     args.extend(["--no-tray", "--monitor", device].map(Into::into));
     if !choice.pause {
         args.push("--no-pause".into());
@@ -872,6 +906,14 @@ mod tests {
             device: format!(r"\\.\DISPLAY{device}"),
             name: format!("Monitor {id}"),
             primary: device == 1,
+            other_card: Some(false),
+        }
+    }
+
+    fn on_card(id: &str, device: u32, other_card: Option<bool>) -> Monitor {
+        Monitor {
+            other_card,
+            ..monitor(id, device)
         }
     }
 
@@ -1395,6 +1437,88 @@ mod tests {
             want.push("--no-pause".into());
             assert_eq!(rig.last("a").args, want);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scenes_are_drawn_on_the_card_of_the_monitor() {
+        let rig = Rig::new(&["a"]);
+        rig.begin().await;
+        let scene = rig.item("1", "scene", "scene.pkg");
+        for (path, choosy) in [
+            (scene, true),
+            (rig.preset("10", "1"), true),
+            (rig.item("4", "live2d", "cat.model3.json"), true),
+            (rig.item("2", "video", "rain.mp4"), false),
+            (rig.item("3", "web", "index.html"), false),
+            (rig.file("sea.png"), false),
+            (rig.file("waves.gif"), false),
+        ] {
+            *lock(&rig.host.monitors) = vec![on_card("a", 1, Some(false))];
+            rig.pick("a", Some(&path));
+            rig.apply().await;
+            let saving = rig.last("a").args.clone();
+            let of_card = ["--high-perf", "--presentation"];
+            assert!(!saving.iter().any(|a| of_card.contains(&a.as_str())));
+
+            *lock(&rig.host.monitors) = vec![on_card("a", 1, Some(true))];
+            rig.apply().await;
+            let mut args = rig.last("a").args.clone();
+            if choosy {
+                let at = args.iter().position(|a| a == "--high-perf");
+                args.remove(at.unwrap_or_else(|| panic!("no --high-perf: {args:?}")));
+            }
+            assert_eq!(args, saving);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_monitor_has_its_own_card_and_may_get_another() {
+        let rig = Rig::new(&[]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let cards = |a, b| {
+            *lock(&rig.host.monitors) = vec![on_card("a", 1, a), on_card("b", 2, b)];
+        };
+        let told = |id: &str| rig.last(id).args.contains(&"--high-perf".to_string());
+        let starts = || (rig.starts("a"), rig.starts("b"));
+        rig.pick("a", Some(&scene));
+        rig.pick("b", Some(&scene));
+        cards(Some(true), Some(false));
+        rig.begin().await;
+        assert_eq!((told("a"), told("b")), (true, false));
+
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        assert_eq!(starts(), (1, 1));
+        cards(Some(true), Some(true));
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        assert_eq!((told("a"), told("b")), (true, true));
+        assert_eq!((starts(), rig.running()), ((1, 2), 2));
+
+        // One that has failed doesn't start all over because of that: a player
+        // that crashes the graphics driver may cause it.
+        while rig.comes_back("b", 7).await.is_some() {}
+        let before = starts();
+        cards(Some(true), Some(false));
+        rig.apply().await;
+        assert_eq!((rig.state("b").as_str(), starts()), ("failed", before));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_card_is_only_told_in_the_log() {
+        let rig = Rig::new(&[]);
+        *lock(&rig.host.monitors) = vec![on_card("a", 1, None)];
+        rig.begin().await;
+        let unknown = r"can't tell the graphics card of \\.\DISPLAY1";
+        rig.pick("a", Some(&rig.file("rain.mp4")));
+        rig.apply().await;
+        assert!(!rig.log().contains(unknown), "{}", rig.log());
+        rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+        rig.apply().await;
+        rig.apply().await;
+        assert_eq!((rig.state("a").as_str(), rig.starts("a")), ("playing", 2));
+        assert!(!rig.last("a").args.contains(&"--high-perf".into()));
+        assert_eq!(rig.log().matches(unknown).count(), 1, "{}", rig.log());
     }
 
     #[tokio::test(start_paused = true)]
