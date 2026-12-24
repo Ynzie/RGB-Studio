@@ -177,7 +177,12 @@ impl Wallpapers {
             Ok(library) => blocking(move || all.describe(&library)).await,
             Err(e) => Err(e),
         };
-        seen.unwrap_or_else(|e| answered(Err(e)))
+        // Browse can be filtered without a library too.
+        seen.unwrap_or_else(|e| {
+            let mut answer = answered(Err(e));
+            answer["filters"] = filters();
+            answer
+        })
     }
 
     fn describe(&self, library: &Library) -> Value {
@@ -1329,6 +1334,8 @@ mod tests {
         scans: AtomicU32,
         scanning: AtomicU32,
         slow: Mutex<Duration>,
+        /// Looking for Steam goes wrong.
+        no_library: Mutex<bool>,
     }
 
     fn monitor(id: &str, n: usize) -> Monitor {
@@ -1368,6 +1375,7 @@ mod tests {
             assert_eq!(self.scanning.fetch_add(1, Relaxed), 0, "two at once");
             std::thread::sleep(*lock(&self.slow));
             self.scanning.fetch_sub(1, Relaxed);
+            assert!(!*lock(&self.no_library), "no library");
             vec![self.steam.clone()]
         }
 
@@ -1420,6 +1428,7 @@ mod tests {
                 scans: AtomicU32::default(),
                 scanning: AtomicU32::default(),
                 slow: Mutex::default(),
+                no_library: Mutex::default(),
             });
             let shared = Shared::new(dir.0.join("data"));
             let events = shared.events.subscribe();
@@ -1569,6 +1578,18 @@ mod tests {
         );
         // The page may load that one picture and nothing else.
         assert_eq!(*lock(&rig.pc.shown), [rain.join("p.jpg")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_filters_are_told_also_without_a_library() {
+        let rig = Rig::new(&["a"]);
+        *lock(&rig.pc.no_library) = true;
+        for answer in [rig.all.get().await, rig.all.scan().await] {
+            assert!(result(&answer).is_err(), "{answer}");
+            assert_eq!(answer["filters"], filters());
+        }
+        *lock(&rig.pc.no_library) = false;
+        assert_eq!(rig.titles().await, [""; 0]);
     }
 
     #[tokio::test(start_paused = true)]
