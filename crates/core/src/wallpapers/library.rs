@@ -415,7 +415,12 @@ fn kind_of_file(name: &str) -> Kind {
 
 /// Whether the page can show it as a preview.
 fn is_picture(path: &Path) -> bool {
-    kind_of_file(&path.to_string_lossy()) == Kind::Image || extension(path) == "gif"
+    kind_of_file(&path.to_string_lossy()) == Kind::Image || is_gif(path)
+}
+
+/// A moving picture. It counts as a video, but a browser shows it.
+pub(super) fn is_gif(path: &Path) -> bool {
+    extension(path) == "gif"
 }
 
 fn title_of_file(name: &str) -> &str {
@@ -443,6 +448,13 @@ fn is_preset(project: &Map<String, Value>) -> bool {
         "" => !text(project, "dependency").is_empty() || settings.is_some_and(|s| !s.is_empty()),
         _ => false,
     }
+}
+
+/// The settings that a preset has for what it is based on, by their names.
+pub(super) fn preset_of(folder: &Path) -> Map<String, Value> {
+    let project = read_project(folder).unwrap_or_default();
+    let preset = project.get("preset").and_then(Value::as_object);
+    preset.cloned().unwrap_or_default()
 }
 
 /// The folder of the item `id`: next to the preset, or in the Workshop folder
@@ -639,7 +651,7 @@ fn is_playlist(start: &[u8]) -> bool {
         || start.first() != Some(&0) && start.split(|&byte| byte == b'\n').any(network)
 }
 
-fn read_project(folder: &Path) -> Result<Map<String, Value>, &'static str> {
+pub(super) fn read_project(folder: &Path) -> Result<Map<String, Value>, &'static str> {
     let file = file_in(folder, "project.json")?;
     let text = read_text(&file).ok_or(UNREADABLE)?;
     match serde_json::from_str(&plain_json(&text)) {
@@ -658,7 +670,7 @@ pub(super) fn read_text(path: &Path) -> Option<String> {
 }
 
 /// A text or number of a project.json. Empty if there is none.
-fn text(project: &Map<String, Value>, key: &str) -> String {
+pub(super) fn text(project: &Map<String, Value>, key: &str) -> String {
     match project.get(key) {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Number(n)) => n.to_string(),

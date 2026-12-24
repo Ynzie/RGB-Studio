@@ -96,6 +96,10 @@ const WITH_OK = [
   ['wallpapers.pick', ['m1', 'D:\\a.mp4'], 'wallpapers_pick', { monitorId: 'm1', path: 'D:\\a.mp4' }],
   ['wallpapers.add', [], 'wallpapers_add', {}],
   ['wallpapers.remove', ['D:\\a.mp4'], 'wallpapers_remove', { path: 'D:\\a.mp4' }],
+  ['wallpapers.look', ['D:\\a.mp4'], 'wallpapers_look', { path: 'D:\\a.mp4' }],
+  ['wallpapers.setLook', ['D:\\a.mp4', { own: { big: true }, picture: { hue: 5 } }], 'wallpapers_set_look',
+    { path: 'D:\\a.mp4', change: { own: { big: true }, picture: { hue: 5 } } }],
+  ['wallpapers.resetLook', ['D:\\a.mp4', 'own'], 'wallpapers_reset_look', { path: 'D:\\a.mp4', what: 'own' }],
   ['wallpapers.browse', [{ search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } }], 'workshop_browse',
     { query: { search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } } }],
   ['wallpapers.openInSteam', ['1234567'], 'workshop_open', { id: '1234567' }],
@@ -399,4 +403,26 @@ test('the last picked wallpaper wins, and sliders do not wait for it', async () 
   assert.deepEqual(of('wallpapers_set').map((a) => a.partial), [{ volume: 1 }, { volume: 20 }, { muted: false }]);
   const last = calls.map(([cmd]) => cmd).filter((cmd) => cmd !== 'wallpapers_set').pop();
   assert.equal(last, 'wallpapers_remove');
+});
+
+test('of a dragged look only the last values wait, and none is lost', async () => {
+  const { answer, next, open } = slow();
+  const { rgb, calls } = load(answer);
+  for (let v = 1; v <= 20; v++) rgb.wallpapers.setLook('a', { own: { size: v } });
+  for (let v = 1; v <= 20; v++) rgb.wallpapers.setLook('a', { picture: { size: v } });
+  for (let v = 1; v <= 20; v++) rgb.wallpapers.setLook('b', { own: { size: v } });
+  rgb.wallpapers.setLook('a', { own: { size: 21, big: true } });
+  rgb.wallpapers.resetLook('a', 'own');
+  rgb.wallpapers.setLook('a', { own: { size: 22 } }); // in place of the 20
+  rgb.wallpapers.look('a');
+  while (open.length) await next();
+  assert.deepEqual(calls.map(([, a]) => [a.path, a.what || a.change]), [
+    ['a', { own: { size: 1 } }],
+    ['a', { picture: { size: 20 } }],
+    ['b', { own: { size: 20 } }],
+    ['a', { own: { size: 21, big: true } }],
+    ['a', 'own'],
+    ['a', { own: { size: 22 } }],
+    ['a', undefined], // not before what it has to tell
+  ]);
 });

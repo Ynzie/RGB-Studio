@@ -77,7 +77,7 @@ fn shorten(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use process::{local_app_data, open, start, StartError, Started, User};
+pub use process::{as_user, local_app_data, open, start, StartError, Started, User};
 
 #[cfg(windows)]
 mod process {
@@ -312,6 +312,13 @@ mod process {
             return Err(failed("letting it run")(Error::from_thread()));
         }
         Ok(())
+    }
+
+    /// Does something with the rights of the user whose desktop this is, in place of
+    /// ours: `User::with_rights`.
+    pub fn as_user<T>(work: impl FnOnce() -> T) -> std::result::Result<T, StartError> {
+        let user = User(Arc::new(desktop()?.token));
+        user.with_rights(work).map_err(failed("the user's rights"))
     }
 
     /// Where the programs of the user whose desktop this is keep their files.

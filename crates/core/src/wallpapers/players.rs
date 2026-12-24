@@ -6,7 +6,8 @@
 //! at a time, so that none is ever forgotten or doubled.
 
 use super::choice::{self, Choice};
-use super::library::{look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
+use super::library::{is_gif, look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
+use super::look::{self, Adjustable};
 use crate::settings::Shared;
 use crate::store::blocking;
 use async_trait::async_trait;
@@ -77,10 +78,17 @@ pub trait Host: Send + Sync {
     fn monitors(&self) -> Vec<Monitor>;
     /// Wallpaper Engine's `assets`, asked before each start.
     fn engine(&self) -> Option<PathBuf>;
-    /// `monitor`: its lasting id. The host keeps a log and a browser folder for
-    /// each. Never dropped halfway, so it has to return at some time.
-    async fn start(&self, monitor: &str, args: Vec<OsString>)
-        -> Result<Box<dyn Player>, HostError>;
+    /// `monitor`: its lasting id. The host keeps a log and a folder for each. Never
+    /// dropped halfway, so it has to return at some time.
+    async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError>;
+}
+
+/// What a player is told.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Orders {
+    pub args: Vec<OsString>,
+    /// The whole of its settings file. It must find this one and no other.
+    pub settings: String,
 }
 
 #[derive(Debug)]
@@ -195,15 +203,17 @@ struct Wish {
 }
 
 impl Wish {
-    fn arguments(
-        &self,
-        item: &Wallpaper,
-        engine: Option<&Path>,
-        device: &str,
-    ) -> Option<Vec<OsString>> {
-        let Wish { other_card, .. } = *self;
-        arguments(item, engine, device, other_card, &self.choice, self.silent)
+    fn orders(&self, seen: &Seen, device: &str) -> Option<Orders> {
+        orders(seen, device, self.other_card, &self.choice, self.silent)
     }
+}
+
+/// A wallpaper as it was right before its player started.
+struct Seen {
+    item: Wallpaper,
+    /// What can be changed of it.
+    can: Adjustable,
+    engine: Option<PathBuf>,
 }
 
 enum State {
@@ -483,9 +493,9 @@ impl Drop for Taken<'_> {
 struct Attempt {
     path: PathBuf,
     /// Without the device and its graphics card, and with the sound also where
-    /// another monitor has it: none of that makes a new attempt. Empty if the
-    /// wallpaper can't be played.
-    args: Vec<OsString>,
+    /// another monitor has it: none of that makes a new attempt. Without
+    /// arguments if the wallpaper can't be played.
+    orders: Orders,
     /// Quick ends in a row.
     quick: u32,
     /// How many pauses there were since the last long run.
@@ -571,25 +581,27 @@ impl Keeper {
         let (host, path) = (self.players.0.host.clone(), wish.path.clone());
         let look = blocking(move || {
             let engine = host.engine();
-            (look_at(&path, engine.as_deref()), engine)
+            let item = look_at(&path, engine.as_deref());
+            let can = look::read(&item);
+            Seen { item, can, engine }
         });
-        let (item, engine) = tokio::select! {
+        let seen = tokio::select! {
             biased;
             // A drive that doesn't answer must not hold up the end of the app.
             _ = self.wish.changed() => return,
             seen = look => seen,
         };
-        let args = arguments(&item, engine.as_deref(), "", None, &wish.choice, false);
-        let playable = args.is_some();
-        let args = args.unwrap_or_default();
-        if self.attempt.path != wish.path || self.attempt.args != args {
+        let orders = orders(&seen, "", None, &wish.choice, false);
+        let playable = orders.is_some();
+        let orders = orders.unwrap_or_default();
+        if self.attempt.path != wish.path || self.attempt.orders != orders {
             let again = self.attempt.again;
             let same = self.attempt.path == wish.path;
-            self.attempt = Attempt::new(wish.path.clone(), args);
+            self.attempt = Attempt::new(wish.path.clone(), orders);
             self.attempt.again = if same { again } else { 0 };
         }
         if !playable {
-            self.attempt.failure = Some(item.trouble.clone().unwrap_or(UNSUPPORTED.into()));
+            self.attempt.failure = Some(seen.item.trouble.clone().unwrap_or(UNSUPPORTED.into()));
         }
 
         if let Some(why) = self.attempt.failure.clone() {
@@ -613,7 +625,7 @@ impl Keeper {
         }
         let mut devices = self.players.0.devices.subscribe();
         match self.players.take(device) {
-            Ok(taken) => self.play(&wish, taken, &item, engine.as_deref()).await,
+            Ok(taken) => self.play(&wish, taken, &seen).await,
             Err(Some(free)) => self.wait_until(free).await,
             Err(None) => tokio::select! {
                 _ = devices.changed() => {}
@@ -638,17 +650,11 @@ impl Keeper {
 
     /// Starts the attempt's player on the device and stays with it until it has
     /// ended.
-    async fn play(
-        &mut self,
-        wish: &Wish,
-        taken: Taken<'_>,
-        item: &Wallpaper,
-        engine: Option<&Path>,
-    ) {
-        let (players, device) = (self.players.clone(), taken.device);
-        let args = wish.arguments(item, engine, device);
-        let args = args.unwrap_or_default(); // it was just looked at
-        let started = players.0.host.start(&self.id, args.clone()).await;
+    async fn play(&mut self, wish: &Wish, taken: Taken<'_>, seen: &Seen) {
+        let (players, device, item) = (self.players.clone(), taken.device, &seen.item);
+        let orders = wish.orders(seen, device);
+        let orders = orders.unwrap_or_default(); // it was just looked at
+        let started = players.0.host.start(&self.id, orders.clone()).await;
         let mut player = match started {
             Ok(player) => player,
             Err(e) => {
@@ -673,7 +679,7 @@ impl Keeper {
             }
         }
         if chooses_card(item.kind) {
-            let with = args.iter().any(|arg| arg == HIGH_PERF);
+            let with = orders.args.iter().any(|arg| arg == HIGH_PERF);
             let with = if with { "with" } else { "without" };
             what.push_str(&format!(", {with} {HIGH_PERF}"));
         }
@@ -692,7 +698,7 @@ impl Keeper {
                 biased;
                 code = player.wait() => break Some(code),
                 changed = self.wish.changed() => {
-                    if changed.is_err() || !self.still_right(item, engine, &args) {
+                    if changed.is_err() || !self.still_right(seen, &orders) {
                         break None;
                     }
                 }
@@ -737,12 +743,7 @@ impl Keeper {
 
     /// Whether the running player is what is wanted now. Doesn't look at the
     /// item again: what plays is fine.
-    fn still_right(
-        &mut self,
-        item: &Wallpaper,
-        engine: Option<&Path>,
-        args: &Vec<OsString>,
-    ) -> bool {
+    fn still_right(&mut self, seen: &Seen, orders: &Orders) -> bool {
         let wish = self.wish.borrow_and_update();
         let Some(wish) = &*wish else { return false };
         // What plays needs no other try.
@@ -750,8 +751,7 @@ impl Keeper {
         let Some(device) = &wish.device else {
             return false;
         };
-        wish.path == self.attempt.path
-            && wish.arguments(item, engine, device).as_ref() == Some(args)
+        wish.path == self.attempt.path && wish.orders(seen, device).as_ref() == Some(orders)
     }
 
     fn show(&self, wish: &Wish, state: State) -> bool {
@@ -762,13 +762,13 @@ impl Keeper {
 impl Attempt {
     /// No wallpaper has an empty path.
     fn nothing() -> Attempt {
-        Attempt::new(PathBuf::new(), Vec::new())
+        Attempt::new(PathBuf::new(), Orders::default())
     }
 
-    fn new(path: PathBuf, args: Vec<OsString>) -> Attempt {
+    fn new(path: PathBuf, orders: Orders) -> Attempt {
         Attempt {
             path,
-            args,
+            orders,
             quick: 0,
             pauses: 0,
             again: 0,
@@ -780,7 +780,7 @@ impl Attempt {
     /// Whether what was given up may be tried again. What can't be played is
     /// looked at each time anyway.
     fn is_due(&self) -> bool {
-        !self.args.is_empty() && self.next <= Instant::now()
+        !self.orders.args.is_empty() && self.next <= Instant::now()
     }
 
     /// One try for what was given up. If that is a quick end too, it is again.
@@ -826,14 +826,15 @@ fn chooses_card(kind: Kind) -> bool {
 /// would find out the kind by itself, and also run programs. None if this one
 /// can't be played. The volume is only in it if it is heard: another one starts
 /// the player again.
-fn arguments(
-    item: &Wallpaper,
-    engine: Option<&Path>,
+fn orders(
+    seen: &Seen,
     device: &str,
     other_card: Option<bool>,
     choice: &Choice,
     silent: bool,
-) -> Option<Vec<OsString>> {
+) -> Option<Orders> {
+    let Seen { item, can, engine } = seen;
+    let look = choice.look(&item.path);
     let play = item.play.as_ref()?;
     let muted = choice.muted || silent;
     let (fps, volume) = (choice.fps.to_string(), choice.volume.to_string());
@@ -843,16 +844,12 @@ fn arguments(
     // instead, and without a name it looks for no event. Not for videos: mpv
     // can stop for good in a window that is hidden at first.
     let hidden = [READY_EVENT, ""].map(OsString::from);
-    let gif = |file: &Path| {
-        file.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
-    };
     match item.kind {
         Kind::Scene => {
             args.extend(["run-scene".into(), play.into()]);
             args.extend(hidden);
             args.extend(["--fps", &fps, "--we-assets"].map(Into::into));
-            args.push(engine?.into());
+            args.push(engine.as_ref()?.into());
             if muted {
                 args.push("--mute".into());
             } else {
@@ -864,7 +861,7 @@ fn arguments(
             args.extend(["run-video".into(), play.into()]);
             args.extend(hidden);
         }
-        Kind::Video if gif(play) => {
+        Kind::Video if is_gif(play) => {
             args.extend(["run-video".into(), play.into()]);
             args.extend(hidden);
         }
@@ -894,6 +891,7 @@ fn arguments(
         }
         Kind::Application | Kind::Unknown => return None,
     }
+    args.extend(can.arguments(&look));
     let preset = *play != item.path;
     if preset && matches!(item.kind, Kind::Scene | Kind::Web) {
         args.extend(["--preset-dir".into(), (&item.path).into()]);
@@ -905,11 +903,13 @@ fn arguments(
     if !choice.pause {
         args.push("--no-pause".into());
     }
-    Some(args)
+    let settings = can.file(&look, false);
+    Some(Orders { args, settings })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::look::Look;
     use super::*;
     use crate::settings::UiEvent;
     use crate::store::test_dir::TestDir;
@@ -953,6 +953,7 @@ mod tests {
         monitor: String,
         device: String,
         args: Vec<String>,
+        settings: String,
         started: Instant,
         /// The code, once it has ended.
         ended: watch::Sender<Option<Option<i32>>>,
@@ -1082,11 +1083,8 @@ mod tests {
             lock(&self.engine).clone()
         }
 
-        async fn start(
-            &self,
-            monitor: &str,
-            args: Vec<OsString>,
-        ) -> Result<Box<dyn Player>, HostError> {
+        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+            let Orders { args, settings } = orders;
             let args: Vec<String> = args.iter().map(|a| a.to_str().unwrap().into()).collect();
             let at = args.iter().position(|a| a == "--monitor").unwrap();
             let device = args[at + 1].clone();
@@ -1110,6 +1108,7 @@ mod tests {
                 monitor: monitor.into(),
                 device,
                 args,
+                settings,
                 started: Instant::now(),
                 ended: watch::Sender::new(None),
                 ended_at: Mutex::default(),
@@ -1468,6 +1467,99 @@ mod tests {
             want.push("--no-pause".into());
             assert_eq!(rig.last("a").args, want);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_goes_to_the_player_in_its_settings_and_arguments() {
+        let rig = Rig::new(&["a"]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let own = json!({"rain": {"type": "bool", "value": true}});
+        let project = json!({"type": "scene", "file": "scene.pkg", "general": {"properties": own}});
+        rig.project("1", project);
+        let video = rig.file("rain.mp4");
+        let look = json!({"own": {"rain": false}, "picture": {"hue": 5, "fit": "fit", "speed": 2}});
+        for path in [&scene, &video] {
+            rig.set(|c| c.change_look(path, |l| *l = Look::from_json(&look)));
+        }
+        rig.pick("a", Some(&scene));
+        rig.begin().await;
+        // What there is of a file is what the look has said to it: see there.
+        let file = |path: &Path| {
+            let item = look_at(path, Some(path));
+            look::read(&item).file(&Look::from_json(&look), false)
+        };
+        let last = rig.last("a");
+        assert!(
+            last.settings.contains(r#""rain":false"#),
+            "{}",
+            last.settings
+        );
+        assert_eq!(last.settings, file(&scene));
+        assert!(!last.args.join(" ").contains("--s"), "{:?}", last.args);
+
+        rig.pick("a", Some(&video));
+        rig.apply().await;
+        let last = rig.last("a");
+        assert_eq!(last.settings, file(&video));
+        let (path, at) = (video.to_str().unwrap(), "--adapter");
+        let own = ["run-video", path, at, "", "--scale", "fit", "--speed", "2"];
+        assert_eq!(last.args, full(&own, 1));
+
+        // Without a look it gets an empty file, so that it doesn't take another.
+        rig.change(|c| c.forget_look(&video)).await;
+        let last = rig.last("a");
+        assert_eq!((rig.starts("a"), last.settings.as_str()), (3, "{}"));
+        assert_eq!(last.args, full(&own[..4], 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_look_starts_only_its_own_player_and_once() {
+        let rig = Rig::new(&["a", "b"]);
+        let (rain, snow) = (rig.file("rain.mp4"), rig.file("snow.mp4"));
+        rig.pick("a", Some(&rain));
+        rig.pick("b", Some(&snow));
+        *lock(&rig.host.starting) = secs(3);
+        rig.players.begin().await;
+        let hue = |hue: u32| {
+            let look = Look::from_json(&json!({"picture": {"hue": hue}}));
+            rig.set(|c| c.change_look(&rain, |l| *l = look));
+        };
+        // While the first one still starts.
+        for n in 1..=20 {
+            hue(n);
+            rig.players.apply().await;
+            sleep(ms(50)).await;
+        }
+        assert_eq!(rig.starts("a"), 0);
+        sleep(secs(20)).await;
+        assert_eq!((rig.starts("a"), rig.starts("b")), (2, 1));
+        assert!(rig.last("a").settings.contains(r#""hue":20"#));
+        // The same once more is no change.
+        hue(20);
+        rig.apply().await;
+        sleep(secs(20)).await;
+        assert_eq!((rig.starts("a"), rig.running()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_look_is_a_new_try_for_a_failed_one() {
+        let rig = Rig::new(&["a"]);
+        let rain = rig.file("rain.mp4");
+        rig.pick("a", Some(&rain));
+        rig.begin().await;
+        while rig.state("a") != "failed" {
+            rig.last("a").end(Some(1));
+            sleep(secs(11)).await;
+        }
+        let before = rig.starts("a");
+        rig.apply().await;
+        assert_eq!((rig.starts("a"), rig.state("a")), (before, "failed".into()));
+        let look = Look::from_json(&json!({"picture": {"hue": 5}}));
+        rig.change(|c| c.change_look(&rain, |l| *l = look)).await;
+        assert_eq!(
+            (rig.starts("a"), rig.state("a")),
+            (before + 1, "playing".into())
+        );
     }
 
     #[tokio::test(start_paused = true)]

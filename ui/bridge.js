@@ -75,7 +75,7 @@
   const titleBar = line(ask), keepPage = line(ask), brightness = line(tell), orientation = line(tell);
   const overlaySettings = line(tell), overlaySwitch = line(tell);
   // Looking at a picked wallpaper can take a while. The volume doesn't wait.
-  const wallpaper = line(tell), wallpaperSettings = line(tell);
+  const wallpaper = line(tell), wallpaperSettings = line(tell), wallpaperLook = line(tell);
 
   // ---- Events ----
   const listening = [];
@@ -176,6 +176,15 @@
       pick: (monitorId, path) => wallpaper('wallpapers_pick', { monitorId, path }),
       add: () => tell('wallpapers_add'),
       remove: (path) => wallpaper('wallpapers_remove', { path }),
+      // What can be changed of one wallpaper: { own: [{ key, label, kind, shown, and
+      // but for a heading: value, default }], fileSettings, picture, can }. `can` has
+      // the names of what `picture` has. All three answer with all of it.
+      look: (path) => wallpaperLook('wallpapers_look', { path }),
+      // The change: { own: { key: value }, picture: { name: value } }.
+      setLook: (path, change) => wallpaperLook('wallpapers_set_look', { path, change },
+        JSON.stringify([path, names(change && change.own), names(change && change.picture)])),
+      // Back to the start: 'own' or 'picture'.
+      resetLook: (path, what) => wallpaperLook('wallpapers_reset_look', { path, what }),
       onStatus: on('wallpapers-status'),
       onMonitors: on('wallpapers-monitors'),
       // A page of Steam's Workshop. The query: { search, sort, days, page, and lists

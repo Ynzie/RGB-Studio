@@ -154,6 +154,21 @@ function wallpapers() {
     found: null,  // the items the next scan finds, if they are others
     chosen: [],   // the files picked in the next dialog
     blank: ownFile('', '', 'video'), // what a new item is made of
+    // The settings that the makers gave them, by path, and what was changed. `when`
+    // names the switch that it needs.
+    made: {
+      [WORKSHOP + '1001']: { files: 0, own: [
+        { key: 'schemecolor', label: 'Scheme color', kind: 'color', default: '#336699' },
+        { key: 'rain', label: 'Rain', kind: 'switch', default: true },
+        { key: 'amount', label: 'Amount', kind: 'slider', default: 0.5, min: 0, max: 2, step: 0.01, when: 'rain' },
+      ] },
+      [WORKSHOP + '1003']: { files: 2, own: [
+        { key: 'looks', label: 'Looks', kind: 'heading' },
+        { key: 'style', label: 'Style', kind: 'list', default: '1', options: [{ label: 'Round', value: '1' }, { label: 'Digital', value: '2' }] },
+        { key: 'city', label: 'City', kind: 'text', default: '' },
+      ] },
+    },
+    looks: {},
   };
 }
 
@@ -342,10 +357,51 @@ function fakeTauri(d) {
     told();
   };
   app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };
-  const overview = () => { const { found, chosen, blank, ...all } = w; return { ok: true, ...all }; };
+  const overview = () => { const { found, chosen, blank, made, looks, ...all } = w; return { ok: true, ...all }; };
   const SETTINGS = { fps: (v) => [15, 30, 60].includes(v), volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
     muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
+  // What of the picture each kind can do, at first and at most.
+  const PICTURE = { brightness: [1, 0, 2], contrast: [1, 0, 2], saturation: [1, 0, 2], hue: [0, -180, 180], gamma: [1, 0.25, 2.5],
+    fit: ['fill', 'fit', 'stretch', 'center'], flipX: [false, true], flipY: [false, true], speed: [1, 0.25, 2] };
+  const can = ({ kind, path }) => Object.keys(PICTURE).filter((name) => (kind === 'live2d' ? name === 'fit'
+    : name === 'speed' ? kind === 'video' && !/\.gif$/i.test(path) : name !== 'fit' || kind !== 'web'));
+  const first = ({ kind }, name) => (kind === 'live2d' && name === 'fit' ? 'fit' : PICTURE[name][0]);
+  const possible = {
+    switch: (s, v) => typeof v === 'boolean', slider: (s, v) => typeof v === 'number' && v >= s.min && v <= s.max,
+    color: (s, v) => /^#[0-9a-f]{6}$/i.test(v), list: (s, v) => s.options.some((o) => o.value === v),
+    text: (s, v) => typeof v === 'string' && v.length <= 1000, heading: () => false,
+    picture: (name, v) => { const [a, min, max] = PICTURE[name]; return typeof a === 'number' ? typeof v === 'number' && v >= min && v <= max : PICTURE[name].includes(v); },
+  };
+  // Changes the look of a wallpaper, if there is a `change`, and tells all of it.
+  const lookOf = (path, change = () => {}) => {
+    const item = w.items.find((x) => same(x.path, path));
+    if (!item) return no("This wallpaper isn't in the list any more. Try Rescan.");
+    if (item.trouble) return no(item.trouble);
+    const { own, files } = w.made[item.path] || { own: [], files: 0 };
+    const look = structuredClone(w.looks[item.path] || { own: {}, picture: {} });
+    const bad = change(look, item, own);
+    if (bad) return no(bad);
+    w.looks[item.path] = look;
+    const now = Object.fromEntries(own.map((s) => [s.key, s.key in look.own ? look.own[s.key] : s.default]));
+    return { ok: true, fileSettings: files, can: can(item),
+      own: own.map(({ when, ...s }) => ({ ...s, ...(s.kind === 'heading' ? {} : { value: now[s.key] }), shown: !when || !!now[when] })),
+      picture: Object.fromEntries(can(item).map((name) => [name, name in look.picture ? look.picture[name] : first(item, name)])) };
+  };
   Object.assign(answers, {
+    wallpapers_look: ({ path }) => lookOf(path),
+    wallpapers_set_look: ({ path, change }) => lookOf(path, (look, item, own) => {
+      for (const [key, v] of Object.entries(change.own || {})) {
+        const setting = own.find((s) => s.key === key);
+        if (!setting || !possible[setting.kind](setting, v)) return `${key} can't be ${JSON.stringify(v)}.`;
+        look.own[key] = v;
+      }
+      for (const [name, v] of Object.entries(change.picture || {})) {
+        if (!can(item).includes(name) || !possible.picture(name, v)) return `${name} can't be ${JSON.stringify(v)}.`;
+        look.picture[name] = v;
+      }
+      return null;
+    }),
+    wallpapers_reset_look: ({ path, what }) => lookOf(path, (look) => { if (!look[what]) return `${what} can't be reset.`; look[what] = {}; return null; }),
     wallpapers_get: overview,
     wallpapers_scan: () => { w.age = 0; if (w.found) { w.items = w.found; w.found = null; } return overview(); },
     wallpapers_set: ({ partial }) => {

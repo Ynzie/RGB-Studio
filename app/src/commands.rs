@@ -84,10 +84,13 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             update_status,
             wallpapers_add,
             wallpapers_get,
+            wallpapers_look,
             wallpapers_pick,
             wallpapers_remove,
+            wallpapers_reset_look,
             wallpapers_scan,
             wallpapers_set,
+            wallpapers_set_look,
             window_hide,
             window_keep_page,
             window_minimize,
@@ -518,6 +521,21 @@ async fn wallpapers_add(app: AppHandle) -> Value {
 #[command]
 async fn wallpapers_remove(app: AppHandle, path: String) -> Value {
     ready(&app).await.wallpapers.remove(path).await
+}
+
+#[command]
+async fn wallpapers_look(app: AppHandle, path: String) -> Value {
+    ready(&app).await.wallpapers.look(path).await
+}
+
+#[command]
+async fn wallpapers_set_look(app: AppHandle, path: String, change: Value) -> Value {
+    ready(&app).await.wallpapers.set_look(path, change).await
+}
+
+#[command]
+async fn wallpapers_reset_look(app: AppHandle, path: String, what: String) -> Value {
+    ready(&app).await.wallpapers.reset_look(path, what).await
 }
 
 /// A page of Steam's Workshop.

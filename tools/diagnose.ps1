@@ -163,16 +163,6 @@ public static class Screens {
     if (-not $screens) { throw 'Windows tells of none' }
     foreach ($screen in $screens) { W ('monitor ' + $screen) }
 } catch { W ('monitors: unknown, ' + ($_.Exception.Message -replace '\s+', ' ')) }
-# The player also reads what frame-rust's own app has set, scenes' quality too.
-# It is run by who is signed in, which may be another account than this one.
-$roaming = $env:APPDATA
-$shell = Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($shell) {
-    $sid = (Invoke-CimMethod $shell GetOwnerSid -ErrorAction SilentlyContinue).Sid
-    $its = if ($sid) { (Get-ItemProperty "Registry::HKEY_USERS\$sid\Volatile Environment" -ErrorAction SilentlyContinue).APPDATA }
-    if ($its) { $roaming = $its }
-}
-W ('settings of frame-rust''s own app: ' + $(if (Test-Path -LiteralPath (Join-Path $roaming 'frame-rust\settings.json')) { 'THERE' } else { 'none' }))
 # The last start on each monitor, and which log it has. A Workshop item is told by
 # its number.
 $ud = Join-Path $env:APPDATA 'rgb-studio'
@@ -239,9 +229,16 @@ foreach ($f in @('app.log', 'app.log.old', 'install.log', 'settings.json', 'stat
     if (-not (Test-Path $src)) { continue }
     if ($f -notmatch '^(app|settings)\.') { Copy-Item $src (Join-Path $out $f); continue }
     # Without the paths of the user's own files. Other lines of app.log than those
-    # of wallpapers only have the app's.
+    # of wallpapers only have the app's. And without what the user has typed into a
+    # wallpaper's own settings, such as where they live.
+    $looks = $false
     $text = @(Get-Content -LiteralPath $src -Encoding UTF8 | ForEach-Object {
-        $(if ($f -eq 'settings.json' -or $_ -match 'wallpaper') { Hide-Names $_ } else { $_ }) -replace $ownName, '$1<user>'
+        $line = $_
+        if ($f -eq 'settings.json') {
+            if ($line -match '^    "looks": \{$') { $looks = $true } elseif ($line -match '^    \}') { $looks = $false }
+            if ($looks) { $line = $line -replace '^( {10}"(?:\\.|[^"\\])*": )"(?!(?:#[0-9a-f]{6}|[\d.]{1,3}|fill|fit|stretch|center)",?$)(?:\\.|[^"\\])*"', '$1"<text>"' }
+        }
+        $(if ($f -eq 'settings.json' -or $line -match 'wallpaper') { Hide-Names $line } else { $line }) -replace $ownName, '$1<user>'
     })
     [IO.File]::WriteAllLines((Join-Path $out $f), [string[]]$text)
 }

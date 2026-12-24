@@ -5,6 +5,7 @@ use crate::workshop::filters;
 use rgb_core::settings::Shared;
 use rgb_core::wallpapers::choice::Choice;
 use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
+use rgb_core::wallpapers::look::{self, Adjustable, Look};
 use rgb_core::wallpapers::players::{Host, Monitor, Players};
 use rgb_core::wallpapers::workshop::{self, Finished};
 use serde_json::{json, Value};
@@ -117,6 +118,17 @@ pub(crate) fn answered(done: Result<(), String>) -> Value {
     }
 }
 
+/// The same with more to say.
+fn answered_with(done: Result<Value, String>) -> Value {
+    match done {
+        Ok(mut answer) => {
+            answer["ok"] = json!(true);
+            answer
+        }
+        Err(e) => answered(Err(e)),
+    }
+}
+
 impl Wallpapers {
     pub fn on(shared: Arc<Shared>, pc: Arc<dyn Pc>) -> Wallpapers {
         Wallpapers(Arc::new(Inner {
@@ -179,7 +191,7 @@ impl Wallpapers {
             "installed": pc.installed(),
             "items": library.items.iter().map(for_page).collect::<Vec<_>>(),
             "monitors": monitors_for_page(&self.list_monitors().0),
-            "choice": Choice::saved(&self.0.shared).to_json(),
+            "choice": Choice::saved(&self.0.shared).for_page(),
             "status": players.status(),
             "filters": filters(),
         })
@@ -188,11 +200,21 @@ impl Wallpapers {
     /// Changes how they are played. The players follow a moment later, once
     /// there are no more changes.
     pub async fn set(&self, partial: &Value) -> Value {
+        let (shared, partial) = (self.0.shared.clone(), partial.clone());
+        let changed = self.follow_later(move || change_settings(&shared, &partial));
+        answered(changed.await)
+    }
+
+    /// Changes what the players show, and has them follow a moment later, once
+    /// there are no more changes.
+    async fn follow_later<T: Send + 'static>(
+        &self,
+        change: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         // Counted now already: saving it may take longer than the quiet, and the
         // players mustn't follow the change before meanwhile.
         self.0.settings_quiet.call();
-        let (shared, partial) = (self.0.shared.clone(), partial.clone());
-        let changed = blocking(move || change_settings(&shared, &partial)).await;
+        let changed = blocking(change).await;
         // Also if this one has failed: the one before is to be followed all the same.
         let (all, turn) = (self.clone(), self.0.settings_quiet.call());
         tokio::spawn(async move {
@@ -200,7 +222,75 @@ impl Wallpapers {
                 all.0.players.apply().await;
             }
         });
-        answered(changed.and_then(|changed| changed))
+        changed.and_then(|changed| changed)
+    }
+
+    /// What can be changed of a wallpaper of the library, and how it is now:
+    /// `{own, fileSettings, picture, can}`.
+    pub async fn look(&self, path: String) -> Value {
+        let all = self.clone();
+        let seen = match self.library(false).await {
+            Ok(library) => blocking(move || {
+                let (path, can) = all.adjustable(&library, &path)?;
+                let look = Choice::saved(&all.0.shared).look(&path);
+                Ok(can.for_page(&look))
+            }),
+            Err(e) => return answered(Err(e)),
+        };
+        answered_with(seen.await.and_then(|seen| seen))
+    }
+
+    /// Changes some of that: `{own: {key: value}, picture: {field: value}}`. All of
+    /// it, or nothing if one value is no good. The answer is that of `look`.
+    pub async fn set_look(&self, path: String, change: Value) -> Value {
+        self.change_look(path, move |can, look| can.change(look, &change))
+            .await
+    }
+
+    /// Back to the start: its `own` settings or its `picture`. The answer is that
+    /// of `look`.
+    pub async fn reset_look(&self, path: String, what: String) -> Value {
+        self.change_look(path, move |_, look| {
+            let done = look.reset(&what).then_some(());
+            done.ok_or_else(|| format!("{what} can't be reset."))
+        })
+        .await
+    }
+
+    async fn change_look(
+        &self,
+        path: String,
+        change: impl Fn(&Adjustable, &mut Look) -> Result<(), String> + Send + 'static,
+    ) -> Value {
+        let library = match self.library(false).await {
+            Ok(library) => library,
+            Err(e) => return answered(Err(e)),
+        };
+        let all = self.clone();
+        let changed = self.follow_later(move || {
+            let (path, can) = all.adjustable(&library, &path)?;
+            let shared = &all.0.shared;
+            let mut look = Choice::saved(shared).look(&path);
+            change(&can, &mut look)?;
+            Choice::change(shared, |choice| {
+                choice.change_look(&path, |now| {
+                    let _ = change(&can, now); // it has just worked
+                    look.clone_from(now);
+                });
+            })?;
+            Ok(can.for_page(&look))
+        });
+        answered_with(changed.await)
+    }
+
+    /// Goes by the library's own path, as `show` does, and gives that too.
+    fn adjustable(&self, library: &Library, path: &str) -> Result<(PathBuf, Adjustable), String> {
+        let item = library.find(Path::new(path)).ok_or(UNKNOWN)?;
+        let item = look_at(&item.path, self.0.pc.engine().as_deref());
+        match item.trouble {
+            Some(trouble) => Err(trouble),
+            None => Ok((item.path.clone(), look::read(&item))),
+        }
     }
 
     /// Shows a wallpaper of the library on a monitor, by its lasting id, or on
@@ -303,6 +393,7 @@ impl Wallpapers {
             }
             Choice::change(&shared, |choice| {
                 choice.own.retain(|own| !same_item(own, &path));
+                choice.forget_look(&path);
                 choice
                     .monitors
                     .retain(|_, picked| !same_item(picked, &path));
@@ -529,6 +620,15 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Puts them where the player looks for them. Anew before each start, so that
+/// nothing older is left in it. Nobody here ever reads that file.
+#[cfg(any(windows, test))]
+fn write_settings(app_data: &Path, settings: &str) -> std::io::Result<()> {
+    let folder = app_data.join("frame-rust");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("settings.json"), settings)
+}
+
 fn end_of(log: &Path) -> Option<String> {
     let mut file = File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
@@ -652,7 +752,7 @@ mod this_pc {
     use crate::job::Job;
     use crate::paths::Paths;
     use async_trait::async_trait;
-    use rgb_core::wallpapers::players::{HostError, Player, READY_EVENT};
+    use rgb_core::wallpapers::players::{HostError, Orders, Player, READY_EVENT};
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use tokio::sync::watch;
@@ -705,14 +805,10 @@ mod this_pc {
             library::engine(&self.steam())
         }
 
-        async fn start(
-            &self,
-            monitor: &str,
-            args: Vec<OsString>,
-        ) -> Result<Box<dyn Player>, HostError> {
+        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
             let (shared, paths, job) = (self.shared.clone(), self.paths.clone(), self.job.clone());
             let name = short_name(monitor);
-            let start = blocking(move || start(&name, &args, &shared, &paths, &job));
+            let start = blocking(move || start(&name, &orders, &shared, &paths, &job));
             match timeout(START_WITHIN, start).await {
                 Ok(started) => Ok(Box::new(started.map_err(HostError::Failed)??)),
                 Err(_) => Err(HostError::Failed(TOO_SLOW.into())),
@@ -781,7 +877,7 @@ mod this_pc {
 
     fn start(
         name: &str,
-        args: &[OsString],
+        Orders { args, settings }: &Orders,
         shared: &Shared,
         paths: &Paths,
         job: &Job,
@@ -789,11 +885,20 @@ mod this_pc {
         let player = paths.bundled(PLAYER);
         let player = player.ok_or(HostError::Failed(MISSING.into()))?;
         // Players with the same folder would share one browser, which ends with
-        // the player that has started it. The player makes the folder, so that it
-        // belongs to the user.
-        let browser = desktop_user::local_app_data()?.join("rgb-studio");
-        let browser = browser.join(format!("wallpaper-{name}"));
-        let env = [("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into())];
+        // the player that has started it. The settings of a frame-rust of the user's
+        // own are where all programs keep theirs, so ours gets another such place.
+        let files = desktop_user::local_app_data()?.join("rgb-studio");
+        let files = files.join(format!("wallpaper-{name}"));
+        let own = files.join("player");
+        // Made as the user, so that it belongs to them.
+        if let Err(e) = desktop_user::as_user(|| write_settings(&own, settings))? {
+            let line = format!("wallpaper player without its settings: {e}");
+            shared.store.log(&line);
+        }
+        let env = [
+            ("WEBVIEW2_USER_DATA_FOLDER".into(), files.into()),
+            ("APPDATA".into(), own.into()),
+        ];
         let log = shared.store.dir.join(format!("wallpaper-{name}.log"));
         let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
         if let Some(e) = &started.log_error {
@@ -1105,9 +1210,24 @@ mod this_pc {
             let dir = TestDir::new();
             let pc = pc(&dir);
             assert!(!pc.installed());
-            match pc.start("a", vec![]).await {
+            match pc.start("a", Orders::default()).await {
                 Err(HostError::Failed(why)) => assert_eq!(why, MISSING),
                 _ => panic!("it did start"),
+            }
+        }
+
+        fn files_of(monitor: &str) -> PathBuf {
+            let name = format!("wallpaper-{}", short_name(monitor));
+            crate::paths::local().join("rgb-studio").join(name)
+        }
+
+        /// Goes away with the test.
+        struct Files(PathBuf);
+
+        impl Drop for Files {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_dir(self.0.parent().unwrap()); // if it is empty
             }
         }
 
@@ -1121,9 +1241,13 @@ mod this_pc {
             std::fs::copy(crate::paths::system().join("cmd.exe"), player).unwrap();
             let say = "echo Target FPS   : 30& echo Monitor 1 render warning: no card& \
                        ping -n 300 127.0.0.1 >nul& rem";
-            let args = ["/d", "/c", say, READY_EVENT].map(OsString::from).into();
-            let mut player = pc.start("a", args).await.unwrap();
-            let name = format!("wallpaper-{}.log", short_name("a"));
+            let orders = Orders {
+                args: ["/d", "/c", say, READY_EVENT].map(OsString::from).into(),
+                ..Orders::default()
+            };
+            let mut player = pc.start("c", orders).await.unwrap();
+            let _files = Files(files_of("c"));
+            let name = format!("wallpaper-{}.log", short_name("c"));
             let log = pc.shared.store.dir.join(name);
             let begin = std::time::Instant::now();
             while drawing_trouble(&log).is_none() {
@@ -1148,24 +1272,28 @@ mod this_pc {
             let player = dir.file(&format!("app/resources/{PLAYER}"));
             std::fs::copy(crate::paths::system().join("cmd.exe"), player).unwrap();
             assert!(pc.installed());
-            let say = "echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
-            for monitor in ["a", "a", "b"] {
-                let args = ["/d", "/c", say].map(OsString::from).into();
-                let mut player = pc.start(monitor, args).await.unwrap();
+            let say = "cd /d %APPDATA%& type frame-rust\\settings.json& echo.& \
+                       echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
+            let _files = ["a", "b"].map(|monitor| Files(files_of(monitor)));
+            for (monitor, settings) in [("a", r#"{"longer": 1}"#), ("a", "{}"), ("b", "{}")] {
+                let orders = Orders {
+                    args: ["/d", "/c", say].map(OsString::from).into(),
+                    settings: settings.into(),
+                };
+                let mut player = pc.start(monitor, orders).await.unwrap();
                 let ended = timeout(Duration::from_secs(30), player.wait()).await;
                 assert_eq!(ended.unwrap(), Some(3));
                 let name = format!("wallpaper-{}", short_name(monitor));
                 let log = pc.shared.store.dir.join(format!("{name}.log"));
                 // Only of the last start.
                 let said = std::fs::read_to_string(&log).unwrap();
-                let folder = crate::paths::local().join("rgb-studio").join(&name);
-                let line = folder.display().to_string();
-                assert_eq!(said.trim(), format!("Error: {line}"));
+                let line = files_of(monitor).display().to_string();
+                let said: Vec<_> = said.lines().collect();
+                assert_eq!(said, [settings, &format!("Error: {line}")]);
                 assert_eq!(reason(&log), Some(line.clone()));
                 // Explorer has admin rights on GitHub's machines.
                 let why = player.why().unwrap();
                 assert!(why == LOWERED || why == line, "{why}");
-                assert!(!folder.exists(), "we made the user's folder");
             }
         }
     }
@@ -1177,8 +1305,7 @@ mod tests {
     use crate::testdir::TestDir;
     use async_trait::async_trait;
     use rgb_core::settings::UiEvent;
-    use rgb_core::wallpapers::players::{HostError, Player};
-    use std::ffi::OsString;
+    use rgb_core::wallpapers::players::{HostError, Orders, Player};
     use std::fs;
     use std::sync::atomic::AtomicU32;
     use tokio::sync::{broadcast, watch};
@@ -1193,6 +1320,8 @@ mod tests {
         monitors: Mutex<Vec<Monitor>>,
         /// The arguments of every start.
         starts: Mutex<Vec<(String, Vec<String>)>>,
+        /// The settings of the last one.
+        settings: Mutex<String>,
         broken: Mutex<bool>,
         shown: Mutex<Vec<PathBuf>>,
         /// `steam` is asked once for each scan.
@@ -1221,12 +1350,9 @@ mod tests {
             None
         }
 
-        async fn start(
-            &self,
-            monitor: &str,
-            args: Vec<OsString>,
-        ) -> Result<Box<dyn Player>, HostError> {
-            let args = args.iter().map(|a| a.to_string_lossy().into_owned());
+        async fn start(&self, monitor: &str, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+            *lock(&self.settings) = orders.settings;
+            let args = orders.args.iter().map(|a| a.to_string_lossy().into_owned());
             lock(&self.starts).push((monitor.into(), args.collect()));
             if *lock(&self.broken) {
                 return Err(HostError::Failed("It is broken.".into()));
@@ -1287,6 +1413,7 @@ mod tests {
                 steam: dir.0.join("Steam"),
                 monitors: Mutex::new(monitors.collect()),
                 starts: Mutex::default(),
+                settings: Mutex::default(),
                 broken: Mutex::default(),
                 shown: Mutex::default(),
                 scans: AtomicU32::default(),
@@ -1635,6 +1762,7 @@ mod tests {
             muted: false,
             pause: false,
             at_startup: false,
+            looks: Default::default(),
         };
         assert_eq!(rig.choice(), expected);
         result(&rig.all.set(&json!({})).await).unwrap();
@@ -1749,6 +1877,119 @@ mod tests {
         assert_eq!(rig.starts(), 2);
     }
 
+    const PAGE: &str = r#"{"title": "Clock", "type": "web", "file": "a.html",
+        "general": {"properties": {
+            "big": {"type": "bool", "text": "Big", "value": true, "order": 1},
+            "size": {"type": "slider", "text": "Size", "value": 5, "max": 10, "order": 2,
+                "condition": "big.value == true"},
+            "sound": {"type": "file", "text": "Sound"}}}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_look_of_a_wallpaper_is_changed_saved_and_followed_once() {
+        let rig = Rig::new(&["a"]);
+        let clock = rig.item("Steam", "1", PAGE, "a.html");
+        rig.begin().await;
+        rig.pick(None, Some(&clock)).await.unwrap();
+        let path = text_of(&clock);
+        let start = json!({"ok": true,
+            "own": [
+                {"key": "big", "label": "Big", "kind": "switch", "shown": true,
+                    "value": true, "default": true},
+                {"key": "size", "label": "Size", "kind": "slider", "shown": true,
+                    "value": 5, "default": 5, "min": 0, "max": 10, "step": 1},
+            ],
+            "fileSettings": 1,
+            "picture": {"brightness": 1, "contrast": 1, "saturation": 1, "hue": 0, "gamma": 1,
+                "flipX": false, "flipY": false},
+            "can": ["brightness", "contrast", "saturation", "hue", "gamma", "flipX", "flipY"],
+        });
+        assert_eq!(rig.all.look(path.clone()).await, start);
+
+        for size in 0..=9 {
+            let change = json!({"own": {"big": false, "size": size}, "picture": {"hue": 5}});
+            let now = rig.all.set_look(path.clone(), change).await;
+            let mut wanted = start.clone();
+            wanted["own"][0]["value"] = json!(false);
+            wanted["own"][1]["value"] = json!(size);
+            wanted["own"][1]["shown"] = json!(false);
+            wanted["picture"]["hue"] = json!(5);
+            assert_eq!(now, wanted);
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(rig.starts(), 1);
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.starts(), 2);
+        let settings = lock(&rig.pc.settings).clone();
+        let own = r#"{"big":false,"size":9}"#;
+        assert!(
+            settings.contains(own) && settings.contains(r#"{"hue":5}"#),
+            "{settings}"
+        );
+        let saved: Value =
+            serde_json::from_slice(&fs::read(rig.dir.0.join("data/settings.json")).unwrap())
+                .unwrap();
+        let look = json!({"own": {"big": false, "size": 9}, "picture": {"hue": 5}});
+        assert_eq!(saved["wallpapers"]["looks"], json!({ &path: look }));
+        assert_eq!(rig.all.get().await["choice"].get("looks"), None);
+
+        // One group goes back to the start, then the other.
+        let now = rig.all.reset_look(path.clone(), "own".into()).await;
+        assert_eq!(
+            (&now["own"], &now["picture"]["hue"]),
+            (&start["own"], &json!(5))
+        );
+        assert_eq!(
+            rig.all.reset_look(path.clone(), "picture".into()).await,
+            start
+        );
+        assert!(rig.choice().looks.is_empty());
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!((rig.starts(), lock(&rig.pc.settings).as_str()), (3, "{}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_takes_only_good_values_and_known_wallpapers() {
+        let rig = Rig::new(&[]);
+        let clock = text_of(&rig.item("Steam", "1", PAGE, "a.html"));
+        let game = text_of(&rig.item("Steam", "2", PROGRAM, "game.exe"));
+        // A project that the library doesn't have.
+        rig.put("elsewhere/a.html", "x");
+        let other = rig.put("elsewhere/project.json", PAGE);
+        let other = text_of(other.parent().unwrap());
+        for bad in [
+            json!({"own": {"big": 1}}),
+            json!({"own": {"big": false, "size": 11}}),
+            json!({"own": {"sound": "C:\\a.mp3"}}),
+            json!({"own": {"other": 1}}),
+            json!({"own": {"big": false}, "picture": {"fit": "fit"}}),
+            json!({"picture": {"speed": 2}}),
+            json!({"more": {"big": false}}),
+            json!([1]),
+            json!(null),
+        ] {
+            let answer = rig.all.set_look(clock.clone(), bad.clone()).await;
+            assert!(result(&answer).is_err(), "{bad}");
+        }
+        let good = json!({"picture": {"hue": 5}});
+        for (path, why) in [
+            (other, UNKNOWN),
+            (String::new(), UNKNOWN),
+            (game, "This one is a program. RGB Studio doesn't run those."),
+        ] {
+            let all = [
+                rig.all.look(path.clone()).await,
+                rig.all.set_look(path.clone(), good.clone()).await,
+                rig.all.reset_look(path.clone(), "own".into()).await,
+            ];
+            for answer in all {
+                assert_eq!(result(&answer), Err(why.into()), "{path}");
+            }
+        }
+        let odd = rig.all.reset_look(clock, "all".into()).await;
+        assert!(result(&odd).is_err());
+        assert!(rig.choice().looks.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn own_files_come_and_go() {
         let rig = Rig::new(&["a", "b"]);
@@ -1774,6 +2015,10 @@ mod tests {
 
         rig.pick(Some("a"), Some(&sea)).await.unwrap();
         rig.pick(Some("b"), Some(&rain)).await.unwrap();
+        for path in [&sea, &rain] {
+            let fast = json!({"picture": {"speed": 2}});
+            result(&rig.all.set_look(text_of(path), fast).await).unwrap();
+        }
         for not_own in [rain.to_str().unwrap(), "films/Sea.mp4", ""] {
             let refused = rig.all.remove(not_own.into()).await;
             assert_eq!(result(&refused), Err(NOT_OWN.into()));
@@ -1792,6 +2037,7 @@ mod tests {
             (0, vec!["b: 1".to_string()])
         );
         assert_eq!(rig.playing().await, ["b"]);
+        assert!(rig.choice().looks.keys().eq([&rain]));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1870,6 +2116,20 @@ mod tests {
         for name in names {
             assert!(name.len() == 16 && name.bytes().all(|b| b.is_ascii_alphanumeric()));
         }
+    }
+
+    #[test]
+    fn a_player_finds_only_its_newest_settings() {
+        let dir = TestDir::new();
+        let own = dir.0.join("wallpaper-1/player");
+        for settings in [r#"{"a": "longer than the next one"}"#, "{}"] {
+            write_settings(&own, settings).unwrap();
+            let file = fs::read_to_string(own.join("frame-rust/settings.json"));
+            assert_eq!(file.unwrap(), settings);
+        }
+        dir.file("file");
+        fs::write(dir.0.join("file"), "x").unwrap();
+        assert!(write_settings(&dir.0.join("file"), "{}").is_err());
     }
 
     #[test]

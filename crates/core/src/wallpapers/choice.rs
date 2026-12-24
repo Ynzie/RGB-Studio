@@ -1,6 +1,8 @@
 //! What the user has picked: which wallpaper for which monitor, and how it is
 //! played. Saved in settings.json.
 
+use super::library::same_item;
+use super::look::Look;
 use crate::settings::{Settings, Shared};
 use crate::store::SETTINGS;
 use serde_json::{json, Map, Value};
@@ -26,6 +28,8 @@ pub struct Choice {
     pub pause: bool,
     /// Whether they are shown again when the app starts.
     pub at_startup: bool,
+    /// What was changed of the wallpapers themselves, by their paths.
+    pub looks: BTreeMap<PathBuf, Look>,
 }
 
 impl Choice {
@@ -65,6 +69,8 @@ impl Choice {
         let own = field("own").and_then(Value::as_array);
         let monitors = field("monitors").and_then(Value::as_object);
         let monitors = monitors.into_iter().flatten();
+        let looks = field("looks").and_then(Value::as_object);
+        let looks = looks.into_iter().flatten();
         Choice {
             own: own.into_iter().flatten().filter_map(path).collect(),
             monitors: monitors
@@ -83,14 +89,53 @@ impl Choice {
             muted: flag("muted"),
             pause: flag("pause"),
             at_startup: flag("atStartup"),
+            looks: looks
+                .filter_map(|(name, saved)| Some((path(&json!(name))?, Look::from_json(saved))))
+                .filter(|(_, look)| !look.is_empty())
+                .collect(),
         }
     }
 
-    /// As it is saved, and as the page gets it.
-    pub fn to_json(&self) -> Value {
+    /// What was changed of this wallpaper.
+    pub fn look(&self, path: &Path) -> Look {
+        let mut looks = self.looks.iter();
+        let exact = self.looks.get(path);
+        let look = exact.or_else(|| looks.find(|(of, _)| same_item(of, path)).map(|(_, l)| l));
+        look.cloned().unwrap_or_default()
+    }
+
+    pub fn change_look(&mut self, path: &Path, change: impl FnOnce(&mut Look)) {
+        let mut look = self.look(path);
+        change(&mut look);
+        self.forget_look(path);
+        if !look.is_empty() {
+            self.looks.insert(path.into(), look);
+        }
+    }
+
+    pub fn forget_look(&mut self, path: &Path) {
+        self.looks.retain(|of, _| !same_item(of, path));
+    }
+
+    /// As the page gets it: without what was changed of single wallpapers. It asks
+    /// for that when it shows one.
+    pub fn for_page(&self) -> Value {
+        let mut all = self.to_json();
+        if let Some(all) = all.as_object_mut() {
+            all.shift_remove("looks");
+        }
+        all
+    }
+
+    /// As it is saved.
+    fn to_json(&self) -> Value {
         let text = |path: &Path| json!(path.to_string_lossy());
         let monitors = self.monitors.iter();
         let monitors: Map<_, _> = monitors.map(|(id, p)| (id.clone(), text(p))).collect();
+        let looks = self.looks.iter();
+        let looks: Map<_, _> = looks
+            .map(|(p, look)| (p.to_string_lossy().into_owned(), look.to_json()))
+            .collect();
         json!({
             "own": self.own.iter().map(|p| text(p)).collect::<Vec<_>>(),
             "monitors": monitors,
@@ -99,6 +144,7 @@ impl Choice {
             "muted": self.muted,
             "pause": self.pause,
             "atStartup": self.at_startup,
+            "looks": looks,
         })
     }
 }
@@ -174,6 +220,7 @@ mod tests {
             muted: true,
             pause: true,
             at_startup: true,
+            looks: BTreeMap::new(),
         };
         let d = TestDir::new();
         assert_eq!(Choice::saved(&Shared::new(d.0.dir.clone())), defaults);
@@ -183,8 +230,10 @@ mod tests {
 
         let good = json!({
             "own": ["a.mp4", "b.png"], "monitors": {"m": "a.mp4"}, "fps": 60,
-            "volume": 0, "muted": false, "pause": false, "atStartup": false
+            "volume": 0, "muted": false, "pause": false, "atStartup": false,
+            "looks": {"a.mp4": {"own": {}, "picture": {"hue": 5}}}
         });
+        let look = Look::from_json(&good["looks"]["a.mp4"]);
         let choice = Choice {
             own: vec!["a.mp4".into(), "b.png".into()],
             monitors: [("m".to_string(), "a.mp4".into())].into(),
@@ -193,9 +242,14 @@ mod tests {
             muted: false,
             pause: false,
             at_startup: false,
+            looks: [("a.mp4".into(), look)].into(),
         };
         assert_eq!(saved_as(good.clone()), choice);
         assert_eq!(choice.to_json(), good);
+        // The page asks for these one by one.
+        let mut without = good.clone();
+        without.as_object_mut().unwrap().shift_remove("looks");
+        assert_eq!(choice.for_page(), without);
 
         // Only the bad one falls back.
         let with = |key: &str, value: &Value| {
@@ -236,6 +290,40 @@ mod tests {
         let some = with("monitors", &json!({"": "x", "a": "", "b": 3, "m": "a.mp4"}));
         assert_eq!(some, choice);
         assert!(with("monitors", &json!(["a.mp4"])).monitors.is_empty());
+        let empty = json!({"own": {}, "picture": {}});
+        let look = good["looks"]["a.mp4"].clone();
+        let some = json!({"": look, " ": look, "b": 1, "c": empty, "d": {"own": 5}, "a.mp4": look});
+        assert_eq!(with("looks", &some), choice);
+        for bad in [json!(["a.mp4"]), json!("x"), json!(null)] {
+            assert!(with("looks", &bad).looks.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_look_stays_with_its_wallpaper() {
+        let look = |hue: u32| Look::from_json(&json!({"picture": {"hue": hue}}));
+        let mut choice = saved_as(json!({}));
+        let (rain, snow) = (Path::new("D:/rain.mp4"), Path::new("D:/snow.mp4"));
+        choice.change_look(rain, |now| *now = look(5));
+        assert_eq!(choice.look(rain), look(5));
+        assert_eq!(choice.look(snow), Look::default());
+        choice.change_look(rain, |now| {
+            assert_eq!(*now, look(5));
+            assert!(now.reset("picture"));
+        });
+        assert!(choice.looks.is_empty());
+
+        // The same item may be in another library later.
+        let item = |library: &str| {
+            let folder = Path::new(library).join("steamapps/workshop/content/431960");
+            folder.join("12")
+        };
+        choice.change_look(&item("a"), |now| *now = look(6));
+        assert_eq!(choice.look(&item("b")), look(6));
+        choice.change_look(&item("b"), |now| assert_eq!(*now, look(6)));
+        assert_eq!(choice.looks.keys().collect::<Vec<_>>(), [&item("b")]);
+        choice.forget_look(&item("a"));
+        assert!(choice.looks.is_empty());
     }
 
     #[test]
@@ -246,7 +334,18 @@ mod tests {
             r#"{"theme":"light","wallpapers":{"later":{"b":1},"fps":60,"volume":"loud"}}"#,
         );
         let shared = Shared::new(d.0.dir.clone());
-        Choice::change(&shared, |c| c.muted = false).unwrap();
+        let hue = Look::from_json(&json!({"picture": {"hue": 5}}));
+        Choice::change(&shared, |c| c.change_look(Path::new("a"), |l| *l = hue)).unwrap();
+        assert_eq!(
+            d.0.read(SETTINGS)["wallpapers"]["looks"]["a"]["picture"]["hue"],
+            5
+        );
+        Choice::change(&shared, |c| {
+            c.muted = false;
+            c.forget_look(Path::new("a"));
+        })
+        .unwrap();
+        assert_eq!(d.0.read(SETTINGS)["wallpapers"]["looks"], json!({}));
         let file = d.0.read(SETTINGS);
         assert_eq!(file["theme"], "light");
         assert_eq!(file["wallpapers"]["later"], json!({"b": 1}));

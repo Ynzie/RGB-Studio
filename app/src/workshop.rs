@@ -558,9 +558,8 @@ mod tests {
     use crate::wallpapers::Pc;
     use rgb_core::settings::UiEvent;
     use rgb_core::updater::Body;
-    use rgb_core::wallpapers::players::{Host, HostError, Monitor, Player};
+    use rgb_core::wallpapers::players::{Host, HostError, Monitor, Orders, Player};
     use std::collections::VecDeque;
-    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use tokio::sync::broadcast;
@@ -700,7 +699,7 @@ mod tests {
             None
         }
 
-        async fn start(&self, _: &str, _: Vec<OsString>) -> Result<Box<dyn Player>, HostError> {
+        async fn start(&self, _: &str, _: Orders) -> Result<Box<dyn Player>, HostError> {
             Err(HostError::NotYet)
         }
     }
