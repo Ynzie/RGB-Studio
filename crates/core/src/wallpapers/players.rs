@@ -143,6 +143,10 @@ pub trait Player: Send {
     fn stage(&self) -> Option<watch::Receiver<Stage>> {
         None
     }
+    /// From `Stage::Loaded` on: it has no sounds, whatever it was told.
+    fn is_silent(&self) -> bool {
+        false
+    }
     /// After its end: it had all the time it could need and showed nothing, so
     /// that another try is no use.
     fn hopeless(&self) -> bool {
@@ -660,6 +664,12 @@ impl Keeper {
         old.map(|old| old.place.browser)
     }
 
+    /// The old one can't wait for the next one's picture.
+    fn must_end_old(&self, wish: &Wish) -> bool {
+        let moved = |taken: &Taken| Some(&taken.device) != wish.device.as_ref();
+        self.taken.as_ref().is_some_and(moved) || self.is_too_loud(wish)
+    }
+
     /// The old one is heard and must not be any more: nothing is, or another monitor
     /// has its sound now.
     fn is_too_loud(&self, wish: &Wish) -> bool {
@@ -671,8 +681,7 @@ impl Keeper {
     /// One step towards the wish. Returns when it is time for a new look at
     /// everything, always without a player but an old one.
     async fn follow(&mut self, wish: Wish) {
-        let moved = |taken: &Taken| Some(&taken.device) != wish.device.as_ref();
-        if self.taken.as_ref().is_some_and(moved) || self.is_too_loud(&wish) {
+        if self.must_end_old(&wish) {
             self.clear().await;
         }
         if self.retries != wish.retries {
@@ -797,15 +806,46 @@ impl Keeper {
         }
     }
 
+    /// Starts a player. That can take half a minute. The old one goes on meanwhile, but
+    /// ends at once if it must; everything else waits for the start.
+    async fn start(&mut self, place: Place, orders: Orders) -> Result<Box<dyn Player>, HostError> {
+        let (players, id) = (self.players.clone(), self.id.clone());
+        let mut start = pin!(players.0.host.start(&id, place, orders));
+        let mut news = false;
+        let started = loop {
+            if self.old.is_none() {
+                break start.await;
+            }
+            tokio::select! {
+                biased;
+                started = &mut start => break started,
+                changed = self.wish.changed() => {
+                    news = true;
+                    let wish = self.wish.borrow().clone();
+                    let wish = wish.filter(|_| changed.is_ok());
+                    if wish.is_none_or(|wish| self.must_end_old(&wish)) {
+                        self.end_old().await;
+                    }
+                }
+            }
+        };
+        if news {
+            self.wish.mark_changed(); // it is still to be followed
+        }
+        started
+    }
+
     /// Starts the attempt's player on the device and stays with it until it has
     /// ended, or is the old one. The one before ends with its first picture, or with
-    /// itself if there won't be one.
+    /// itself if there won't be one. Then nothing is said yet: two may be too much for
+    /// the graphics card, and each makes the other slower. It is tried once more alone,
+    /// and only what happens then counts.
     async fn play(&mut self, wish: &Wish, device: &str, place: Place, seen: &Seen) {
         let (players, item) = (self.players.clone(), &seen.item);
         let orders = wish.orders(seen, device);
         let orders = orders.unwrap_or_default(); // it was just looked at
-        let started = players.0.host.start(&self.id, place, orders.clone()).await;
-        let mut player = match started {
+        let beside = self.old.is_some();
+        let mut player = match self.start(place, orders.clone()).await {
             Ok(player) => player,
             Err(e) => {
                 match e {
@@ -813,7 +853,9 @@ impl Keeper {
                     HostError::Failed(why) => {
                         let line = format!("wallpaper player on {device} didn't start: {why}");
                         players.log(&line);
-                        self.attempt.ended(Duration::ZERO, || why);
+                        if !beside {
+                            self.attempt.ended(Duration::ZERO, || why);
+                        }
                     }
                 }
                 return self.clear().await;
@@ -843,7 +885,7 @@ impl Keeper {
             self.end_old().await;
             self.show(wish, State::Playing);
         }
-        let heard = wish.is_heard(item);
+        let mut heard = wish.is_heard(item);
 
         let by_itself = loop {
             // Two are not to be heard at once, and it may be before its picture.
@@ -866,6 +908,10 @@ impl Keeper {
                     }
                 }
                 () = reaches(enough, &mut stage) => {
+                    if enough == Stage::Loaded && player.is_silent() {
+                        heard = false;
+                        continue;
+                    }
                     self.end_old().await;
                     if enough == Stage::Shown {
                         stage = None;
@@ -874,12 +920,19 @@ impl Keeper {
                 }
             }
         };
+        // The picture may have come just as it ended.
+        let unseen = stage.is_some_and(|stage| *stage.borrow() != Stage::Shown);
+        if let (true, true, Some(code)) = (beside, unseen, by_itself) {
+            self.has_ended(place, code, "ended by itself");
+            let why = player.why().unwrap_or_else(|| stopped(code));
+            let line = "is tried again without the old one";
+            players.log(&format!("wallpaper on {device} {line}: {why}"));
+            return self.clear().await;
+        }
         let hopeless = by_itself.is_some() && player.hopeless();
         if hopeless {
             self.attempt.quick = TRIES - 1;
         }
-        // The picture may have come just as it ended.
-        let unseen = stage.is_some_and(|stage| *stage.borrow() != Stage::Shown);
         // Without a picture, the time it took doesn't make it one that works.
         let ran = if unseen {
             Duration::ZERO
@@ -899,20 +952,18 @@ impl Keeper {
             // `follow` ends it if nothing can take its place.
             self.end_old().await;
             self.old = Some(Old {
+                heard: heard && !player.is_silent(),
                 player,
                 place,
                 path: wish.path.clone(),
-                heard,
                 has_browser: has_browser(item),
             });
             return;
         };
         self.has_ended(place, code, "ended by itself");
         self.show(wish, State::Waiting); // also if that was the last try
-        self.attempt.ended(ran, || {
-            let stopped = || format!("The wallpaper player stopped ({}).", code_text(code));
-            player.why().unwrap_or_else(stopped)
-        });
+        self.attempt
+            .ended(ran, || player.why().unwrap_or_else(|| stopped(code)));
         self.clear().await;
     }
 
@@ -996,6 +1047,10 @@ impl Attempt {
 
 fn code_text(code: Option<i32>) -> String {
     code.map_or("no code".into(), |code| format!("code {code}"))
+}
+
+fn stopped(code: Option<i32>) -> String {
+    format!("The wallpaper player stopped ({}).", code_text(code))
 }
 
 /// Those that a browser shows. Two of them can't use the same folder at a time.
@@ -1158,6 +1213,7 @@ mod tests {
         /// How long it takes to end when it is killed.
         dying: Duration,
         stage: watch::Sender<Stage>,
+        silent: bool,
         hopeless: bool,
     }
 
@@ -1225,6 +1281,11 @@ mod tests {
             (!already).then_some(stage)
         }
 
+        fn is_silent(&self) -> bool {
+            assert!(*self.life.stage.borrow() != Stage::Loading, "too early");
+            self.life.silent
+        }
+
         fn hopeless(&self) -> bool {
             self.life.hopeless
         }
@@ -1256,6 +1317,7 @@ mod tests {
         dying: Mutex<Duration>,
         /// The next ones take their time until there is something to see.
         slow: Mutex<bool>,
+        silent: Mutex<bool>,
         hopeless: Mutex<bool>,
         /// What must never happen.
         wrong: Mutex<Vec<String>>,
@@ -1353,6 +1415,7 @@ mod tests {
                 } else {
                     Stage::Shown
                 }),
+                silent: *lock(&self.silent),
                 hopeless: *lock(&self.hopeless),
             });
             lock(&self.lives).push(life.clone());
@@ -3374,7 +3437,8 @@ mod tests {
                 _ => {}
             }
             rig.pick("a", Some(if how == "no program" { &game } else { &next }));
-            rig.apply().await;
+            rig.players.apply().await;
+            sleep(ms(300)).await;
             if matches!(how, "ended" | "given up") {
                 // However long it took.
                 sleep(secs(100)).await;
@@ -3384,7 +3448,6 @@ mod tests {
             }
             assert_eq!(rig.running(), 0, "{how}");
             match how {
-                "given up" => assert_eq!(rig.error("a"), "Can't draw it."),
                 "gone" => assert!(rig.error("a").contains("is gone")),
                 "no program" => assert!(rig.error("a").contains("is a program")),
                 _ => {
@@ -3396,6 +3459,217 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two may be too much for a graphics card, and each makes the other slower.
+    #[tokio::test(start_paused = true)]
+    async fn what_came_to_nothing_beside_the_old_one_is_tried_alone() {
+        let hows = ["refused", "given up", "ended"];
+        for (how, works) in hows.iter().flat_map(|how| [(*how, true), (*how, false)]) {
+            let case = format!("{how}, works alone: {works}");
+            let rig = Rig::new(&["a"]);
+            let scene = rig.item("1", "scene", "scene.pkg");
+            let next = rig.item("2", "scene", "scene.pkg");
+            *lock(&rig.host.why) = Some("Can't draw it.".into());
+            let refuse = |times: usize| {
+                let error = || HostError::Failed("Can't draw it.".into());
+                lock(&rig.host.refusals).extend((0..times).map(|_| error()));
+            };
+            rig.pick("a", Some(&scene));
+            rig.begin().await;
+            let old = rig.last("a");
+            (*lock(&rig.host.slow), *lock(&rig.host.hopeless)) = (true, how == "given up");
+            if how == "refused" {
+                refuse(if works { 1 } else { 4 });
+            }
+            rig.pick("a", Some(&next));
+            rig.players.apply().await;
+            sleep(ms(100)).await;
+            if how != "refused" {
+                sleep(secs(200)).await;
+                assert!(old.runs() && rig.running() == 2, "{case}");
+                rig.last("a").end(Some(7));
+                sleep(ms(100)).await;
+            }
+            assert_eq!(
+                (rig.running(), rig.state("a").as_str()),
+                (0, "waiting"),
+                "{case}"
+            );
+            assert!(!old.runs(), "{case}");
+            if works {
+                *lock(&rig.host.hopeless) = false;
+            }
+            sleep(ms(500)).await;
+            if works || how != "refused" {
+                // Not later, as nothing has gone wrong yet.
+                let alone = rig.last("a");
+                assert!(alone.runs() && rig.running() == 1, "{case}");
+                let gap = alone.started - lock(&old.ended_at).unwrap();
+                assert_eq!((gap.as_millis() / 10, alone.place), (50, FIRST), "{case}");
+                assert_eq!(rig.state("a"), "waiting", "{case}");
+            }
+            if works {
+                rig.last("a").stage.send_replace(Stage::Shown);
+                sleep(secs(1)).await;
+                assert_eq!(rig.state("a"), "playing", "{case}");
+                // The next change is one like any other.
+                let old = rig.last("a");
+                rig.change(|c| c.fps = 15).await;
+                assert!(old.runs() && rig.last("a").runs() && rig.running() == 2);
+                rig.last("a").stage.send_replace(Stage::Shown);
+                sleep(secs(1)).await;
+                assert_eq!((rig.running(), rig.state("a").as_str()), (1, "playing"));
+                continue;
+            }
+            // As for one that was alone from the start.
+            match how {
+                "refused" => {
+                    sleep(secs(20)).await;
+                    let tries = lock(&rig.host.refused).clone();
+                    let gaps: Vec<_> = tries.windows(2).map(|t| (t[1] - t[0]).as_secs()).collect();
+                    assert_eq!(gaps, [0, 2, 10], "{case}");
+                }
+                "given up" => assert_eq!(rig.comes_back("a", 7).await, None),
+                _ => {
+                    assert_eq!(rig.comes_back("a", 7).await, Some(2));
+                    assert_eq!(rig.comes_back("a", 7).await, Some(10));
+                    assert_eq!(rig.comes_back("a", 7).await, None);
+                }
+            }
+            assert_eq!(rig.error("a"), "Can't draw it.", "{case}");
+            let starts = rig.starts("a");
+            sleep(HOUR).await;
+            assert_eq!((rig.running(), rig.starts("a")), (0, starts), "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_or_a_change_may_come_before_it_is_tried_alone() {
+        // While the old one ends, before the next start, and while that one loads.
+        for after in [100, 500, 2000] {
+            for how in ["stop", "unpicked", "changed"] {
+                let case = format!("{how} after {after} ms");
+                let rig = Rig::new(&["a"]);
+                (*lock(&rig.host.dying), *lock(&rig.host.hopeless)) = (ms(300), true);
+                let scene = rig.item("1", "scene", "scene.pkg");
+                let next = rig.item("2", "scene", "scene.pkg");
+                let [old, new] = rig.replace("a", &scene, &next).await;
+                assert!(old.runs());
+                new.end(Some(7));
+                sleep(ms(after)).await;
+                assert_eq!(old.runs(), after == 100, "{case}");
+                assert_eq!(rig.starts("a"), if after == 2000 { 3 } else { 2 }, "{case}");
+                match how {
+                    "stop" => rig.players.stop().await,
+                    "unpicked" => rig.pick("a", None),
+                    _ => rig.pick("a", Some(&rig.item("3", "scene", "scene.pkg"))),
+                }
+                rig.players.apply().await;
+                sleep(secs(2)).await;
+                if how != "changed" {
+                    let starts = rig.starts("a");
+                    sleep(HOUR).await;
+                    assert_eq!((rig.running(), rig.starts("a")), (0, starts), "{case}");
+                    assert_eq!(rig.state("a"), "none", "{case}");
+                    continue;
+                }
+                // It is alone from the start, so what happens to it counts.
+                assert!(rig.last("a").runs() && rig.running() == 1, "{case}");
+                assert_eq!(rig.comes_back("a", 7).await, None, "{case}");
+                assert_eq!(rig.state("a"), "failed", "{case}");
+            }
+        }
+    }
+
+    /// A start can take half a minute.
+    #[tokio::test(start_paused = true)]
+    async fn mute_and_stop_do_not_wait_for_a_start() {
+        let kinds = [
+            "mute",
+            "volume 0",
+            "stop",
+            "unpicked",
+            "unplugged",
+            "device",
+            "volume",
+            "another",
+        ];
+        for how in kinds {
+            let rig = Rig::new(&["a"]);
+            rig.pick("a", Some(&rig.item("1", "scene", "scene.pkg")));
+            rig.set(|c| (c.muted, c.volume) = (false, 40));
+            rig.begin().await;
+            let old = rig.last("a");
+            *lock(&rig.host.starting) = secs(20);
+            rig.pick("a", Some(&rig.item("2", "web", "a.html")));
+            rig.apply().await;
+            assert!(old.runs() && rig.running() == 1);
+            let mut stop = None;
+            match how {
+                "mute" => rig.set(|c| c.muted = true),
+                "volume 0" => rig.set(|c| c.volume = 0),
+                "stop" => {
+                    let players = rig.players.clone();
+                    stop = Some(tokio::spawn(async move { players.stop().await }));
+                }
+                "unpicked" => rig.pick("a", None),
+                "unplugged" => lock(&rig.host.monitors).clear(),
+                "device" => *lock(&rig.host.monitors) = vec![monitor("a", 3)],
+                "volume" => rig.set(|c| c.volume = 70),
+                _ => rig.pick("a", Some(&rig.file("sea.png"))),
+            }
+            if stop.is_none() {
+                rig.players.apply().await;
+            }
+            sleep(ms(10)).await;
+            let stays = matches!(how, "volume" | "another");
+            assert_eq!(old.runs(), stays, "{how}");
+            sleep(secs(60)).await;
+            assert!(!old.runs(), "{how}");
+            let (running, state) = match how {
+                "stop" | "unpicked" => (0, "none"),
+                "unplugged" => (0, "waiting"),
+                _ => (1, "playing"),
+            };
+            assert_eq!(
+                (rig.running(), rig.state("a").as_str()),
+                (running, state),
+                "{how}"
+            );
+            let last = rig.last("a");
+            let has = |what: &str| last.args.iter().any(|arg| arg.ends_with(what));
+            match how {
+                "mute" | "volume 0" => assert!(has("--mute")),
+                "device" => assert!(has("DISPLAY3")),
+                "another" => assert!(has("sea.png")),
+                _ => {}
+            }
+            if let Some(stop) = stop {
+                stop.await.unwrap();
+            }
+        }
+    }
+
+    /// The keeper gets both at the same time.
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_that_comes_with_a_change_or_an_end_has_been_there() {
+        let rig = Rig::new(&["a"]);
+        let cat = |id: &str| rig.item(id, "live2d", "cat.model3.json");
+        let [old, new] = rig.replace("a", &cat("1"), &cat("2")).await;
+        rig.pick("a", Some(&cat("3")));
+        rig.players.apply().await;
+        new.stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        // So it is the one that stays.
+        assert!(!old.runs() && new.runs() && rig.last("a").runs());
+        assert_eq!((rig.running(), rig.state("a").as_str()), (2, "waiting"));
+
+        // What ends then has worked: it isn't tried anew at once.
+        let last = rig.last("a");
+        last.stage.send_replace(Stage::Shown);
+        assert_eq!(rig.comes_back("a", 7).await, Some(2));
+        assert_eq!(rig.running(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3622,6 +3896,12 @@ mod tests {
             let mut last = [0, 0];
             for _ in 0..25 {
                 *lock(&rig.host.slow) = dice(4) > 0;
+                *lock(&rig.host.silent) = dice(2) > 0;
+                *lock(&rig.host.hopeless) = dice(3) == 0;
+                if dice(12) == 0 {
+                    let error = HostError::Failed("No.".into());
+                    lock(&rig.host.refusals).push_back(error);
+                }
                 let n = dice(2) as usize;
                 let id = ["a", "b"][n];
                 let lives = lock(&rig.host.lives).clone();
@@ -3645,7 +3925,8 @@ mod tests {
             }
             rig.pick("a", Some(&items[last[0]]));
             rig.pick("b", Some(&items[last[1]]));
-            *lock(&rig.host.slow) = false;
+            (*lock(&rig.host.slow), *lock(&rig.host.hopeless)) = (false, false);
+            lock(&rig.host.refusals).clear();
             for id in ["a", "b"] {
                 rig.players.retry(id).await;
             }
@@ -3731,6 +4012,32 @@ mod tests {
                 ("playing", 2),
                 "{n}"
             );
+        }
+    }
+
+    /// Most scenes have no sounds.
+    #[tokio::test(start_paused = true)]
+    async fn a_scene_without_sounds_is_not_heard() {
+        for (old_is_silent, new_is_silent) in [(true, false), (false, true), (true, true)] {
+            let rig = Rig::new(&["a"]);
+            let scene = |id: &str| rig.item(id, "scene", "scene.pkg");
+            rig.set(|c| (c.muted, c.volume) = (false, 40));
+            rig.pick("a", Some(&scene("1")));
+            *lock(&rig.host.silent) = old_is_silent;
+            rig.begin().await;
+            let old = rig.last("a");
+            *lock(&rig.host.silent) = new_is_silent;
+            *lock(&rig.host.slow) = true;
+            rig.pick("a", Some(&scene("2")));
+            rig.apply().await;
+            let new = rig.last("a");
+            new.stage.send_replace(Stage::Loaded);
+            sleep(secs(1)).await;
+            let case = format!("{old_is_silent} {new_is_silent}");
+            assert!(old.runs() && new.runs() && rig.running() == 2, "{case}");
+            // Mute is only for one that is heard.
+            rig.change(|c| c.muted = true).await;
+            assert_eq!(old.runs(), old_is_silent, "{case}");
         }
     }
 

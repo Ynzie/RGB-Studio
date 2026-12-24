@@ -804,6 +804,13 @@ fn has_loaded(log: &Path) -> bool {
         .any(|line| last.iter().any(|last| line.starts_with(last)))
 }
 
+/// Whether it is a scene that has none. The player says so before it has loaded.
+fn has_no_sounds(log: &Path) -> bool {
+    let said = end_of(log).unwrap_or_default();
+    let mut stats = said.lines().filter(|line| line.starts_with("Scene Stats "));
+    stats.any(|line| line.contains(" sounds=0,"))
+}
+
 /// The last thing that went wrong with drawing. It says so for each picture.
 fn drawing_trouble(log: &Path) -> Option<String> {
     let said = end_of(log)?;
@@ -965,6 +972,7 @@ mod this_pc {
         /// None once there is one, and for those that show their window at once.
         first: Option<FirstPicture>,
         stage: watch::Sender<Stage>,
+        silent: bool,
         given_up: bool,
         why: Option<String>,
     }
@@ -1013,6 +1021,7 @@ mod this_pc {
             look: Some(Instant::now() + VIDEO_WITHIN),
             first: hidden.then(FirstPicture::default),
             stage: watch::Sender::new(Stage::Loading),
+            silent: false,
             given_up: false,
             why: None,
         })
@@ -1044,6 +1053,7 @@ mod this_pc {
                 let visible = blocking(move || shows_wallpaper(id)).await == Ok(true);
                 let loaded = before || self.read_log(has_loaded).await == Some(true);
                 if loaded && !before {
+                    self.silent = self.read_log(has_no_sounds).await == Some(true);
                     self.stage.send_replace(Stage::Loaded);
                 }
                 let Some(first) = &mut self.first else { break };
@@ -1106,6 +1116,10 @@ mod this_pc {
 
         fn stage(&self) -> Option<watch::Receiver<Stage>> {
             self.first.is_some().then(|| self.stage.subscribe())
+        }
+
+        fn is_silent(&self) -> bool {
+            self.silent
         }
 
         fn hopeless(&self) -> bool {
@@ -2346,6 +2360,14 @@ mod tests {
         let trouble = |what| format!("Monitor \\\\.\\DISPLAY1 render warning: {what}\n");
         fs::write(&log, begin + &trouble("first") + &trouble("last") + "bye").unwrap();
         assert_eq!(drawing_trouble(&log).as_deref(), Some("last"));
+        // Its sounds are known by then, also of one whose name looks like that.
+        for (sounds, silent) in [(0, true), (2, false), (10, false)] {
+            let stats = format!("Scene Stats  : layers=3, scripts=0, sounds={sounds}, lights=0\n");
+            fs::write(&log, format!("Scene        : C:\\sounds=0, \n{stats}")).unwrap();
+            assert_eq!(has_no_sounds(&log), silent, "{sounds}");
+        }
+        fs::write(&log, "Scene        : C:\\sounds=0, \n").unwrap();
+        assert!(!has_no_sounds(&log));
         // A page may be heard from here on, long before its window is shown.
         let page = "frame-rust Phase 3 web wallpaper running (1 monitor(s), title=\"x\")";
         fs::write(&log, page).unwrap();
