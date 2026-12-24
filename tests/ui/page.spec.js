@@ -1229,6 +1229,7 @@ describe('wallpapers', () => {
   const LEFT = monitor(1, 'DELL U2720Q', true), RIGHT = monitor(2, 'DELL U2720Q');
   const RAIN = workshop('1001', 'Forest Rain', 'scene').path, NEON = workshop('1002', 'Neon Street', 'video').path;
   const OWN = 'C:\\Videos\\Holiday & sea.mp4';
+  const FREE = "Scenes only: after a pause the wallpaper takes a moment to come back. With battery saver on, Windows' own picture shows meanwhile.";
   const two = (d) => { d.wallpapers.monitors = [monitor(1, 'DELL U2720Q', true), monitor(2, 'DELL U2720Q')]; };
   // Opens the tab and waits for its list.
   async function tab(t, change, { waits = true, ...more } = {}) {
@@ -1312,6 +1313,7 @@ describe('wallpapers', () => {
     await card(page, 'Forest Rain').locator('.wp-play').focus();
     await page.keyboard.press('Enter');
     await nowIs(page, ['Forest Rain | Starting\u2026']);
+    await page.keyboard.press('Tab'); // its Edit
     await page.keyboard.press('Tab');
     await page.keyboard.press('Space');
     await nowIs(page, ['Holiday & sea | Starting\u2026']);
@@ -1566,31 +1568,48 @@ describe('wallpapers', () => {
     assert.match(await text(page, '#wpNoPlayer'), /wallpaper player is missing.*install RGB Studio again/is);
   });
 
-  test('volume, mute, frame rate, pause and startup are sent', async (t) => {
+  test('volume, mute, frame rate, startup, pause and graphics memory are sent', async (t) => {
     const page = await tab(t);
     // All in one bar, below everything else, and each with its full meaning.
     const bar = await page.locator('#wpSettings').boundingBox();
-    assert.ok(bar.height <= 60, `${bar.height} high`);
+    assert.ok(bar.height <= 82, `${bar.height} high`);
     assert.deepEqual(await page.locator('#wpSettings label[for]').evaluateAll((all) => all.map((l) => [l.textContent, l.title])), [['Volume', ''], ['Mute', ''],
-      ['Pause when covered', 'Pause while an app is fullscreen or maximized'], ['Show at startup', 'Show again when RGB Studio starts']]);
-    const shown = () => page.evaluate(() => [wpVolume.value, wpVolumeText.textContent, wpMuted.checked, document.querySelector('#wpFps .on').textContent, wpPause.checked, wpStartup.checked]);
-    assert.deepEqual(await shown(), ['50', '50%', true, '30', true, true]);
+      ['Show at startup', 'Show again when RGB Studio starts'], ['Pause when covered', 'Pause while an app is fullscreen or maximized'], ['Free graphics memory while paused', FREE]]);
+    const shown = () => page.evaluate(() => [wpVolume.value, wpVolumeText.textContent, wpMuted.checked, document.querySelector('#wpFps .on').textContent, wpPause.checked, wpStartup.checked, wpFree.checked]);
+    assert.deepEqual(await shown(), ['50', '50%', true, '30', true, true, false]);
+    await flip(page, '#wpFree');
     await slide(page, '#wpVolume', [51, 60, 72]);
     await until(page, () => app.data.wallpapers.choice.volume === 72);
     await flip(page, '#wpMuted');
     await page.click('#wpFps button[data-v="60"]');
     await flip(page, '#wpPause');
     await flip(page, '#wpStartup');
-    await until(page, () => app.count('wallpapers_set') >= 5);
+    await until(page, () => app.count('wallpapers_set') >= 6);
     const sent = (await calls(page, 'wallpapers_set')).map((a) => a.partial);
     assert.deepEqual(sent.filter((p) => 'volume' in p).at(-1), { volume: 72 });
-    assert.deepEqual(sent.filter((p) => !('volume' in p)), [{ muted: false }, { fps: 60 }, { pause: false }, { atStartup: false }]);
-    assert.deepEqual(await shown(), ['72', '72%', false, '60', false, false]);
+    assert.deepEqual(sent.filter((p) => !('volume' in p)), [{ freeMemory: true }, { muted: false }, { fps: 60 }, { pause: false }, { atStartup: false }]);
+    assert.deepEqual(await shown(), ['72', '72%', false, '60', false, false, true]);
     assert.equal(await count(page, 'settings_set'), 0);
     await page.reload();
     await go(page, 'wallpapers');
     await page.waitForSelector('.wp-card');
-    assert.deepEqual(await shown(), ['50', '50%', true, '30', true, true]); // the stand-in is new as well
+    assert.deepEqual(await shown(), ['50', '50%', true, '30', true, true, false]); // the stand-in is new as well
+  });
+
+  test('that the graphics memory is freed belongs to the pause', async (t) => {
+    const page = await tab(t, (w) => Object.assign(w.choice, { pause: false, freeMemory: true }));
+    const free = () => page.evaluate(() => { const one = wpFree.closest('.one'); return [wpFree.checked, wpFree.disabled, one.classList.contains('off'), wpFree.title, getComputedStyle(one).opacity < 1]; });
+    // Still to be seen as it is, but it does next to nothing.
+    assert.deepEqual(await free(), [true, false, true, 'This needs \u201cPause when covered\u201d. ' + FREE, true]);
+    await flip(page, '#wpPause');
+    assert.deepEqual(await free(), [true, false, false, FREE, false]);
+  });
+
+  test('the volume can be set exactly in a narrow window too', async (t) => {
+    const page = await tab(t, null, { viewport: { width: 760, height: 800 } });
+    const [slider, bar] = [await page.locator('#wpVolume').boundingBox(), await page.locator('#wpSettings').boundingBox()];
+    assert.ok(slider.width >= 220, `${slider.width} wide`);
+    assert.ok(bar.height <= 125, `${bar.height} high`);
   });
 
   test('an answer does not move a slider that is being dragged, and a refused value goes back', async (t) => {
@@ -2010,6 +2029,19 @@ describe('wallpapers', () => {
     await page.click('#wpRescan');
     await page.waitForSelector('.wp-card');
     assert.equal(await text(page, '#wpMsg'), '');
+  });
+
+  test('the filters can be used although the wallpapers can not be read', async (t) => {
+    const page = await tab(t, (w, d) => { w.unreadable = 'It broke.'; d.settings.wallpaperFilters = { browse: { types: ['Scene'] } }; }, { waits: false });
+    await until(page, () => $('#wpMsg').textContent === 'Could not look for wallpapers: It broke.');
+    assert.deepEqual(await ticked(page, '#wpSide', 'types'), ['Scene', 'Video', 'Web', 'Other']);
+    await page.click('#wpView button[data-v="browse"]');
+    assert.deepEqual(await ticked(page, '#wbSide', 'types'), ['Scene']);
+    assert.equal(await text(page, '#wbFold'), 'Filters 2 changed');
+    await until(page, () => { const all = app.sent('workshop_browse'); return all.length && (all.at(-1).query.types || []).join() === 'Scene'; });
+    await page.click('#wbSide .wf-reset');
+    await until(page, () => !app.sent('workshop_browse').at(-1).query.types);
+    assert.deepEqual(await ticked(page, '#wbSide', 'types'), ['Scene', 'Video', 'Web']);
   });
 
   test('own files are added and taken out again', async (t) => {
@@ -2903,8 +2935,16 @@ describe('wallpapers', () => {
       await page.keyboard.press('Escape');
       await page.click('nav button[data-page="wallpapers"]');
       assert.deepEqual((await state())[0], [true, false, false]);
+      // What has to do with the other one only leaves this one alone.
+      await page.evaluate(() => Object.keys(wfViews).forEach(wfShow));
+      assert.deepEqual((await state())[0], [true, false, false]);
+      assert.ok(await page.isVisible('#wpBrowse .wf-cover'));
       await page.keyboard.press('Escape');
       assert.deepEqual(await state(), [[false, false, true], 'wbSearch']);
+      await page.click('#wbFold');
+      await page.evaluate(() => { document.querySelector('#other').hidden = true; wpLayOver(document.querySelector('#other'), false); });
+      assert.deepEqual((await state())[0], [false, true, false]);
+      assert.ok(await page.isVisible('#wpBrowse .wf-cover'));
     });
 
     test('a click opens Steam, and what has arrived plays with the next one', async (t) => {
@@ -3572,6 +3612,571 @@ describe('wallpapers', () => {
       }
       const heights = await page.locator('#wbGrid .wp-card').evaluateAll((all) => [...new Set(all.map((c) => c.offsetHeight))]);
       assert.equal(heights.length, 1);
+    });
+  });
+
+  describe('editing a wallpaper', () => {
+    const PANEL = '#wpEdit';
+    const view = (page, v) => page.click(`#wpView button[data-v="${v}"]`);
+    const CLOCK = workshop('1003', '', 'web').path;
+    // The settings that a maker gave to one of them: the first ones, unless told.
+    const made = (own, { files = 0, path = RAIN } = {}) => (w) => { w.made[path] = { files, own }; };
+    const plays = (path) => (w) => {
+      for (const m of w.monitors) { w.choice.monitors[m.id] = path; w.status.monitors[m.id] = { path, state: 'playing', error: null }; }
+    };
+    const ONE_OF_EACH = [
+      { key: 'head', label: 'Weather', kind: 'heading' },
+      { key: 'sky', label: 'Sky', kind: 'color', default: '#336699' },
+      { key: 'rain', label: 'Rain', kind: 'switch', default: true },
+      { key: 'amount', label: 'Amount', kind: 'slider', default: 0.5, min: 0, max: 2, step: 0.01, when: 'rain' },
+      { key: 'style', label: 'Style', kind: 'list', default: '1', options: [{ label: 'Soft', value: '1' }, { label: 'Hard', value: '2' }] },
+      { key: 'text', label: 'Greeting', kind: 'text', default: 'Hello' },
+    ];
+    const button = (page, title) => card(page, title).locator('.we-open');
+    const NOW = '#wpNowRows .we-open';
+    const field = (page, name) => page.locator(PANEL).getByLabel(name, { exact: true });
+    const said = (page) => text(page, '#weSaid');
+    const saidIs = (page, wanted) => until(page, (w) => document.querySelector('#weSaid').textContent === w, wanted);
+    const titleIs = (page, wanted) => until(page, (w) => !document.querySelector('#wpEdit').hidden && document.querySelector('#weTitle').textContent === w, wanted);
+    const changes = (page) => calls(page, 'wallpapers_set_look');
+    // All that is to be seen in the panel: the labels, without what is hidden.
+    const seen = (page) => page.locator(`${PANEL} .we-one, ${PANEL} .we-heading, ${PANEL} .we-none`)
+      .evaluateAll((all) => all.filter((x) => x.offsetParent).map((x) => (x.querySelector('label') || x).textContent));
+    const drawn = (page) => page.waitForSelector(`${PANEL} .we-part`);
+    // Opens it from the wallpaper's card.
+    async function edit(t, change, more = {}, title = 'Forest Rain') {
+      const page = await tab(t, change, more);
+      await button(page, title).click();
+      await drawn(page);
+      return page;
+    }
+    const PICTURE = ['Brightness', 'Contrast', 'Saturation', 'Hue', 'Gamma', 'Fit', 'Mirrored', 'Upside down'];
+
+    test('it opens from what plays and from a card, and closes again', async (t) => {
+      const page = await tab(t, plays(NEON));
+      assert.ok(!await page.isVisible(PANEL));
+      assert.equal(await page.locator(NOW).getAttribute('aria-expanded'), 'false');
+      const before = await page.evaluate(() => wpGrid.clientWidth);
+      await page.click(NOW);
+      await titleIs(page, 'Neon Street');
+      await drawn(page);
+      assert.deepEqual(await calls(page, 'wallpapers_look'), [{ path: NEON }]);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wpEdit');
+      assert.equal(await page.locator(NOW).getAttribute('aria-expanded'), 'true');
+      assert.equal(await button(page, 'Neon Street').getAttribute('aria-expanded'), 'true');
+      assert.equal(await page.locator(NOW).getAttribute('aria-label'), 'Edit Neon Street');
+      // It stands beside the cards, on the right.
+      const [grid, panel] = [await page.locator('#wpGrid').boundingBox(), await page.locator(PANEL).boundingBox()];
+      assert.ok(panel.x >= grid.x + grid.width - 10 && panel.width >= 280, JSON.stringify([grid, panel]));
+      assert.ok(await page.evaluate(() => wpGrid.clientWidth) < before);
+      // Another card takes its place, and so does another click close it.
+      await button(page, 'Star Clock').click();
+      await titleIs(page, 'Star Clock');
+      await drawn(page);
+      assert.deepEqual([await page.locator(NOW).getAttribute('aria-expanded'), await button(page, 'Star Clock').getAttribute('aria-expanded')], ['false', 'true']);
+      await button(page, 'Star Clock').click();
+      assert.ok(!await page.isVisible(PANEL));
+      assert.equal(await page.evaluate(() => wpGrid.clientWidth), before);
+      // The picture itself still plays it.
+      assert.equal(await count(page, 'wallpapers_pick'), 0);
+      await play(page, 'Star Clock');
+      await until(page, () => app.count('wallpapers_pick') === 1);
+      // There is nothing to edit of what can't be played.
+      for (const title of ['Chess Game', 'Lost Harbor']) assert.equal(await button(page, title).count(), 0);
+    });
+
+    test('one that plays and is not in the list any more can not be edited', async (t) => {
+      const page = await tab(t, plays(workshop('77', '', 'scene').path));
+      assert.equal((await now(page)).length, 1);
+      assert.equal(await page.locator(NOW).count(), 0);
+    });
+
+    test('every kind of control shows its value and sends a new one', async (t) => {
+      const page = await edit(t, (w) => { made(ONE_OF_EACH)(w); w.looks[RAIN] = { own: { style: '2', amount: 1.25 }, picture: { hue: -30 } }; });
+      assert.deepEqual(await seen(page), ['Weather', 'Sky', 'Rain', 'Amount', 'Style', 'Greeting', ...PICTURE]);
+      assert.equal(await page.locator(`${PANEL} h4`).textContent(), 'Weather');
+      const value = async (name) => field(page, name).evaluate((i) => (i.type === 'checkbox' ? i.checked : i.value));
+      const all = async (names) => { const now = []; for (const name of names) now.push(await value(name)); return now; };
+      assert.deepEqual(await all(['Sky', 'Rain', 'Amount', 'Style', 'Greeting', ...PICTURE]),
+        ['#336699', true, '1.25', '2', 'Hello', '1', '1', '1', '-30', '1', 'fill', false, false]);
+      assert.deepEqual(await page.locator(`${PANEL} output`).allTextContents(), ['1.25', '100%', '100%', '100%', '-30\u00b0', '1']);
+      assert.deepEqual(await field(page, 'Fit').locator('option').allTextContents(), ['Fill', 'Fit', 'Stretch', 'Center']);
+      const set = (name, v) => field(page, name).evaluate((i, x) => { i.value = x; for (const e of ['input', 'change']) i.dispatchEvent(new Event(e, { bubbles: true })); }, v);
+      const steps = [
+        [() => set('Sky', '#ff0000'), { own: { sky: '#ff0000' } }],
+        [() => field(page, 'Rain').locator('+ span').click(), { own: { rain: false } }],
+        [() => set('Amount', '2'), { own: { amount: 2 } }],
+        [() => field(page, 'Style').selectOption({ label: 'Soft' }), { own: { style: '1' } }],
+        [async () => { await field(page, 'Greeting').fill('Good "night" <b>'); await page.keyboard.press('Enter'); }, { own: { text: 'Good "night" <b>' } }],
+        [() => set('Brightness', '0.5'), { picture: { brightness: 0.5 } }],
+        [() => set('Hue', '180'), { picture: { hue: 180 } }],
+        [() => set('Gamma', '2.5'), { picture: { gamma: 2.5 } }],
+        [() => field(page, 'Fit').selectOption('center'), { picture: { fit: 'center' } }],
+        [() => field(page, 'Mirrored').locator('+ span').click(), { picture: { flipX: true } }],
+        [() => field(page, 'Upside down').locator('+ span').click(), { picture: { flipY: true } }],
+      ];
+      for (const [i, [act, change]] of steps.entries()) {
+        await act();
+        await until(page, (n) => app.count('wallpapers_set_look') === n, i + 1);
+        assert.deepEqual((await changes(page)).at(-1), { path: RAIN, change });
+      }
+      await page.waitForTimeout(50);
+      assert.deepEqual(await all(['Sky', 'Rain', 'Style', 'Greeting', ...PICTURE]), ['#ff0000', false, '1', 'Good "night" <b>', '0.5', '1', '1', '180', '2.5', 'center', true, true]);
+      assert.equal((await page.locator(`${PANEL} output`).allTextContents()).at(-2), '180\u00b0');
+      assert.equal(await said(page), 'Not playing now. What you change is there when it plays.');
+    });
+
+    test('what a wallpaper can not do is not shown', async (t) => {
+      const page = await tab(t, (w) => {
+        const [LIVE, GIF_FILE] = ['C:\\Models\\cat.model3.json', 'C:\\Videos\\loop.gif'];
+        w.items.push(ownFile(LIVE, 'Cat', 'live2d'), ownFile(GIF_FILE, 'Loop', 'video'));
+        w.made[CLOCK].own = [];
+        w.made[NEON] = { own: [], files: 1 };
+        w.made[RAIN].files = 1;
+        w.items.find((x) => x.path === NEON).customizable = true;
+      });
+      const none = 'This wallpaper has no settings of its own.';
+      for (const [title, wanted] of [
+        ['Neon Street', ['It has 1 setting, which needs a file and can\u2019t be changed here.', ...PICTURE, 'Speed']],
+        ['Star Clock', ['It has 2 settings, which need a file and can\u2019t be changed here.', ...PICTURE.filter((x) => x !== 'Fit')]],
+        ['Cat', [none, 'Fit']],
+        ['Loop', [none, ...PICTURE]],
+        ['Holiday & sea', [none, ...PICTURE, 'Speed']],
+        ['Forest Rain', ['Scheme color', 'Rain', 'Amount', '1 more setting needs a file and can\u2019t be changed here.', ...PICTURE]],
+      ]) {
+        await button(page, title).click();
+        await titleIs(page, title);
+        await drawn(page);
+        assert.deepEqual(await seen(page), wanted, title);
+      }
+      await button(page, 'Cat').click();
+      await drawn(page);
+      assert.equal(await field(page, 'Fit').inputValue(), 'fit');
+      assert.equal(await page.locator(`${PANEL} .we-reset`).count(), 1); // nothing of its own to reset
+      assert.equal(await page.locator(`${PANEL} .we-reset`).getAttribute('aria-disabled'), 'true');
+    });
+
+    test('a setting that depends on another one comes and goes', async (t) => {
+      const page = await edit(t);
+      assert.deepEqual((await seen(page)).slice(0, 3), ['Scheme color', 'Rain', 'Amount']);
+      await field(page, 'Rain').focus();
+      await page.keyboard.press('Space');
+      await until(page, () => !document.querySelector('#wpEdit input[type=range][max="2"][step="0.01"]').offsetParent);
+      assert.deepEqual((await seen(page)).slice(0, 3), ['Scheme color', 'Rain', 'Brightness']);
+      assert.ok(await field(page, 'Rain').evaluate((i) => i === document.activeElement));
+      // Whoever was in it meanwhile isn't left nowhere.
+      await page.keyboard.press('Space');
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      await field(page, 'Amount').waitFor();
+      await page.evaluate(() => app.delay('wallpapers_set_look'));
+      await field(page, 'Rain').locator('+ span').click();
+      await field(page, 'Amount').focus();
+      await page.evaluate(() => app.arrive('wallpapers_set_look'));
+      await until(page, () => document.activeElement.id === 'wpEdit');
+    });
+
+    test('a dragged slider sends its last value, and nothing moves it meanwhile', async (t) => {
+      const page = await edit(t, plays(RAIN));
+      await page.evaluate(() => app.delay('wallpapers_set_look'));
+      const at = await field(page, 'Brightness').boundingBox();
+      const x = (part) => at.x + at.width * part, y = at.y + at.height / 2;
+      await page.mouse.move(x(0.5), y);
+      await page.mouse.down();
+      await page.mouse.move(x(0.2), y, { steps: 6 });
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      const held = await field(page, 'Brightness').inputValue();
+      assert.ok(+held < 0.6, held);
+      // The answer to the first step says what that one was.
+      await page.evaluate(() => { app.arrive('wallpapers_set_look'); app.hold('wallpapers_set_look'); });
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      await page.waitForTimeout(50);
+      assert.equal(await field(page, 'Brightness').inputValue(), held);
+      await page.mouse.move(x(0.75), y, { steps: 6 });
+      await page.mouse.up();
+      const last = await field(page, 'Brightness').inputValue();
+      assert.ok(+last > 1.4, last);
+      await page.evaluate(() => app.release('wallpapers_set_look'));
+      await until(page, (v) => app.data.wallpapers.looks[Object.keys(app.data.wallpapers.looks)[0]].picture.brightness === +v, last);
+      await page.waitForTimeout(50);
+      assert.equal(await field(page, 'Brightness').inputValue(), last);
+      assert.equal((await page.locator(`${PANEL} output`).allTextContents())[1], Math.round(last * 100) + '%');
+      const sent = (await changes(page)).map((c) => c.change);
+      assert.ok(sent.length <= 4 && sent.every((c) => Object.keys(c).join() === 'picture'), JSON.stringify(sent));
+    });
+
+    test('several settings at once are all kept, in order', async (t) => {
+      const page = await edit(t, made(ONE_OF_EACH));
+      await page.evaluate(() => app.hold('wallpapers_set_look'));
+      const nudge = (name, v) => field(page, name).evaluate((i, x) => { i.value = x; i.dispatchEvent(new Event('input', { bubbles: true })); }, v);
+      for (const v of [0.6, 0.7, 0.8]) { await nudge('Amount', v); await nudge('Contrast', v); }
+      await nudge('Sky', '#00ff00');
+      await page.evaluate(() => app.release('wallpapers_set_look'));
+      await until(page, () => Object.values(app.data.wallpapers.looks)[0] && Object.values(app.data.wallpapers.looks)[0].own.sky);
+      assert.deepEqual((await changes(page)).map((c) => c.change), [{ own: { amount: 0.6 } }, { own: { amount: 0.8 } }, { picture: { contrast: 0.8 } }, { own: { sky: '#00ff00' } }]);
+      await page.waitForTimeout(50);
+      assert.deepEqual([await field(page, 'Amount').inputValue(), await field(page, 'Contrast').inputValue(), await field(page, 'Sky').inputValue()], ['0.8', '0.8', '#00ff00']);
+    });
+
+    test('a typed text goes out when the typing is over, and is never lost', async (t) => {
+      const page = await edit(t, made(ONE_OF_EACH));
+      const texts = async () => (await changes(page)).map((c) => c.change.own.text);
+      await field(page, 'Greeting').fill('');
+      await field(page, 'Greeting').pressSequentially('Good morning', { delay: 10 });
+      // Something else is answered meanwhile. What is typed stays.
+      await field(page, 'Rain').evaluate((i) => i.click());
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      await page.waitForTimeout(50);
+      assert.equal(await field(page, 'Greeting').inputValue(), 'Good morning');
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      assert.deepEqual((await texts()).slice(1), ['Good morning']);
+      // The panel goes, or shows another one, before that.
+      await field(page, 'Greeting').fill('Good evening');
+      await page.click('#weClose');
+      await until(page, () => app.count('wallpapers_set_look') === 3);
+      await button(page, 'Forest Rain').click();
+      await drawn(page);
+      assert.equal(await field(page, 'Greeting').inputValue(), 'Good evening');
+      await field(page, 'Greeting').fill('Good night');
+      await button(page, 'Neon Street').click();
+      await titleIs(page, 'Neon Street');
+      await until(page, () => app.count('wallpapers_set_look') === 4);
+      assert.deepEqual((await changes(page)).at(-1), { path: RAIN, change: { own: { text: 'Good night' } } });
+      await page.waitForTimeout(900);
+      assert.equal(await count(page, 'wallpapers_set_look'), 4);
+      // The same with Escape, and when it goes along with what plays by itself.
+      await button(page, 'Forest Rain').click();
+      await drawn(page);
+      await field(page, 'Greeting').fill('Once');
+      await page.keyboard.press('Escape');
+      await until(page, () => app.count('wallpapers_set_look') === 5);
+      await play(page, 'Forest Rain');
+      await page.click(NOW);
+      await drawn(page);
+      await field(page, 'Greeting').fill('Twice');
+      await page.evaluate((path) => {
+        const w = app.data.wallpapers;
+        for (const id of Object.keys(w.choice.monitors)) { w.choice.monitors[id] = path; w.status.monitors[id].path = path; }
+        app.emit('wallpapers-status', w.status);
+      }, NEON);
+      await titleIs(page, 'Neon Street');
+      await until(page, () => app.count('wallpapers_set_look') === 6);
+      assert.deepEqual((await changes(page)).slice(4), ['Once', 'Twice'].map((text) => ({ path: RAIN, change: { own: { text } } })));
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wpEdit');
+    });
+
+    test('each group goes back to its start', async (t) => {
+      const page = await edit(t, (w) => { made(ONE_OF_EACH)(w); w.looks[RAIN] = { own: { sky: '#111111', rain: false }, picture: { gamma: 2, flipX: true } }; });
+      const reset = (n) => page.locator(`${PANEL} .we-reset`).nth(n);
+      assert.deepEqual([await reset(0).getAttribute('aria-disabled'), await reset(1).getAttribute('aria-disabled')], [null, null]);
+      assert.deepEqual(await page.locator(`${PANEL} .we-reset`).evaluateAll((all) => all.map((b) => [b.textContent, b.getAttribute('aria-label')])),
+        [['Reset to default', 'Reset to default: its own settings'], ['Reset to default', 'Reset to default: picture']]);
+      // What was still being typed is reset too.
+      await field(page, 'Greeting').fill('Bye');
+      await reset(0).focus();
+      await page.keyboard.press('Enter');
+      await until(page, () => app.count('wallpapers_reset_look') === 1);
+      await until(page, () => document.querySelector('.we-reset').getAttribute('aria-disabled') === 'true');
+      assert.deepEqual(await calls(page, 'wallpapers_reset_look'), [{ path: RAIN, what: 'own' }]);
+      assert.deepEqual([await field(page, 'Sky').inputValue(), await field(page, 'Rain').isChecked(), await field(page, 'Greeting').inputValue(), await field(page, 'Gamma').inputValue()], ['#336699', true, 'Hello', '2']);
+      assert.ok((await seen(page)).includes('Amount'));
+      assert.ok(await reset(0).evaluate((b) => b === document.activeElement)); // the keyboard keeps its place
+      await page.keyboard.press('Enter');
+      await reset(1).click();
+      await until(page, () => app.count('wallpapers_reset_look') === 2);
+      await until(page, () => document.querySelectorAll('.we-reset[aria-disabled]').length === 2);
+      assert.deepEqual([await field(page, 'Gamma').inputValue(), await field(page, 'Mirrored').isChecked()], ['1', false]);
+      await page.waitForTimeout(800);
+      assert.deepEqual(await page.evaluate(() => Object.values(app.data.wallpapers.looks)), [{ own: {}, picture: {} }]);
+    });
+
+    test('labels, lists and texts of strangers are text, whatever their names are', async (t) => {
+      const evil = '"><img src=x onerror="window.hit=1"><b>', long = 'W'.repeat(200), KEY = '__proto__" \'] #\n\u202e';
+      const own = [
+        { key: 'h', label: evil, kind: 'heading' }, { key: 'h2', label: long, kind: 'heading' },
+        { key: 'constructor', label: evil + 1, kind: 'switch', default: false },
+        { key: KEY, label: evil + 2, kind: 'slider', default: 5, min: -1e9, max: 1e9, step: 0.000001 },
+        { key: '', label: evil + 3, kind: 'text', default: evil },
+        { key: 'list', label: long, kind: 'list', default: evil, options: [{ label: evil, value: evil }, { label: long, value: long }] },
+        { key: 'on', label: long + ' ', kind: 'switch', default: true }, { key: 'color', label: long + '.', kind: 'color', default: '#000000' },
+        { key: 'one', label: 'Only one', kind: 'slider', default: 3, min: 3, max: 3, step: 1 },
+        ...Array.from({ length: 191 }, (_, i) => ({ key: 'n' + i, label: 'Setting ' + i, kind: 'switch', default: false })),
+      ];
+      const page = await edit(t, (w) => { made(own)(w); w.items.find((x) => x.path === RAIN).title = evil + long; plays(RAIN)(w); }, {}, '.*WWW');
+      assert.deepEqual((await seen(page)).slice(0, 5), [evil, long, evil + 1, evil + 2, evil + 3]);
+      assert.equal(await text(page, '#weTitle'), evil + long);
+      assert.equal(await field(page, evil + 3).inputValue(), evil);
+      assert.deepEqual(await page.locator(`${PANEL} option`).evaluateAll((all) => all.slice(0, 2).map((o) => o.textContent)), [evil, long]);
+      await field(page, evil + 1).locator('+ span').click();
+      await field(page, evil + 2).evaluate((i) => { i.value = 7; i.dispatchEvent(new Event('input', { bubbles: true })); });
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      assert.deepEqual((await changes(page)).map((c) => c.change.own), [{ constructor: true }, { [KEY]: 7 }]);
+      assert.equal(await page.evaluate(() => window.hit), undefined);
+      assert.equal(await page.locator(`${PANEL} img, ${PANEL} b b`).count(), 0);
+      for (const width of [1920, 1280, 1241, 1240, 760]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.waitForTimeout(50);
+        assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#page-wallpapers, #page-wallpapers .card, #wpEdit, #wpEdit div:not(.we-name)')]
+          .filter((x) => x.offsetParent && x.scrollWidth > x.clientWidth + 1).map((x) => x.className + x.id)), [], String(width));
+      }
+    });
+
+    test('what the app refuses is said, and the control goes back', async (t) => {
+      const page = await edit(t);
+      await page.evaluate(() => { app.rejects.wallpapers_set_look = 'The disk is full.'; });
+      await field(page, 'Brightness').evaluate((i) => { i.value = 0.4; for (const e of ['input', 'change']) i.dispatchEvent(new Event(e, { bubbles: true })); });
+      await saidIs(page, 'The disk is full.');
+      assert.ok(await page.evaluate(() => weSaid.classList.contains('err')));
+      await until(page, () => app.count('wallpapers_look') === 2);
+      await page.waitForTimeout(50);
+      assert.equal(await field(page, 'Brightness').inputValue(), '1');
+      assert.equal(await said(page), 'The disk is full.');
+      // Not out of the user's hand, though.
+      const at = await field(page, 'Brightness').boundingBox(), y = at.y + at.height / 2;
+      await page.mouse.move(at.x + at.width / 2, y);
+      await page.mouse.down();
+      await page.mouse.move(at.x + at.width * 0.8, y, { steps: 3 });
+      const held = await field(page, 'Brightness').inputValue();
+      await until(page, () => app.count('wallpapers_look') > 2);
+      await page.waitForTimeout(100);
+      assert.ok(+held > 1.4, held);
+      assert.equal(await field(page, 'Brightness').inputValue(), held);
+      await page.mouse.up();
+      await page.waitForTimeout(100);
+      assert.equal(await field(page, 'Brightness').inputValue(), '1');
+      // It is gone with the next change that works.
+      await page.evaluate(() => { delete app.rejects.wallpapers_set_look; });
+      await field(page, 'Rain').locator('+ span').click();
+      await saidIs(page, 'Not playing now. What you change is there when it plays.');
+      assert.ok(!await page.evaluate(() => weSaid.classList.contains('err')));
+      // Said at the top if the panel is closed by then.
+      await page.evaluate(() => { app.rejects.wallpapers_set_look = 'The disk is full.'; app.hold('wallpapers_set_look'); });
+      await field(page, 'Rain').locator('+ span').click();
+      await page.click('#weClose');
+      await page.evaluate(() => app.release('wallpapers_set_look'));
+      await until(page, () => $('#wpMsg').textContent === 'Forest Rain: The disk is full.');
+    });
+
+    test('settings that can not be read are said', async (t) => {
+      const page = await tab(t);
+      await page.evaluate(() => { app.rejects.wallpapers_look = 'It broke.'; });
+      await button(page, 'Forest Rain').click();
+      await saidIs(page, 'It broke.');
+      assert.equal(await page.locator(`${PANEL} .we-one`).count(), 0);
+      // An old answer isn't taken for that of the next one.
+      await page.evaluate(() => { delete app.rejects.wallpapers_look; app.delay('wallpapers_look'); });
+      await button(page, 'Star Clock').click();
+      await button(page, 'Neon Street').click();
+      await page.evaluate(() => { app.hold('wallpapers_look'); app.arrive('wallpapers_look'); });
+      await until(page, () => app.count('wallpapers_look') === 3);
+      await page.waitForTimeout(50);
+      assert.equal(await text(page, '#weParts'), 'Loading\u2026');
+      await page.evaluate(() => app.release('wallpapers_look'));
+      await drawn(page);
+      await until(page, () => app.count('wallpapers_look') === 3);
+      await page.waitForTimeout(50);
+      assert.ok((await seen(page)).includes('Speed'));
+      assert.ok(!(await seen(page)).includes('Style'));
+    });
+
+    test('it shows that the wallpaper starts again, and says if it could not', async (t) => {
+      const page = await edit(t, plays(RAIN));
+      assert.equal(await said(page), 'Playing');
+      const APPLIES = 'Starting it with your change\u2026';
+      await field(page, 'Rain').locator('+ span').click();
+      await saidIs(page, APPLIES);
+      const dot = () => page.evaluate(() => ['#weSaid', '#wpNowRows'].map((x) => getComputedStyle(document.querySelector(x + ' .status-dot')).backgroundColor));
+      await until(page, () => app.data.wallpapers.status.monitors[Object.keys(app.data.wallpapers.status.monitors)[0]].state === 'waiting');
+      assert.equal((await dot())[0], (await dot())[1]);
+      // More can be changed all the while.
+      await field(page, 'Mirrored').locator('+ span').click();
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      assert.equal(await field(page, 'Mirrored').isChecked(), true);
+      await page.waitForTimeout(1700); // the scene is a large one
+      assert.equal(await said(page), APPLIES);
+      await state(page, 'playing');
+      await saidIs(page, 'Playing');
+      // The player ends with the next one.
+      await field(page, 'Fit').selectOption('stretch');
+      await saidIs(page, APPLIES);
+      await until(page, () => app.count('wallpapers_set_look') === 3);
+      await page.waitForTimeout(50);
+      await state(page, 'failed', 'The wallpaper player stopped (code 7).');
+      await saidIs(page, 'It couldn\u2019t be started with this change: The wallpaper player stopped (code 7).');
+      assert.ok(await page.evaluate(() => weSaid.classList.contains('err')));
+      await page.locator(`${PANEL} .we-reset`).nth(1).click();
+      await saidIs(page, APPLIES);
+      await until(page, () => app.count('wallpapers_reset_look') === 1);
+      await page.waitForTimeout(50);
+      await state(page, 'playing');
+      await saidIs(page, 'Playing');
+      // A value that is the same after all starts nothing.
+      await field(page, 'Mirrored').evaluate((i) => i.dispatchEvent(new Event('change', { bubbles: true })));
+      await saidIs(page, APPLIES);
+      await saidIs(page, 'Playing');
+      // One that fails by itself isn't blamed on a change.
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, 'Failed: It broke.');
+    });
+
+    test('it goes along with the wallpaper that plays', async (t) => {
+      const page = await withTwo(t, plays(RAIN));
+      await page.click(NOW);
+      await titleIs(page, 'Forest Rain');
+      await play(page, 'Star Clock');
+      await titleIs(page, 'Star Clock');
+      await drawn(page);
+      assert.ok((await seen(page)).includes('City'));
+      assert.ok(await card(page, 'Star Clock').locator('.wp-play').evaluate((b) => b === document.activeElement)); // the focus isn't taken away
+      // Only on one of two: it still plays.
+      await chip(page, 1);
+      await play(page, 'Neon Street');
+      await until(page, () => app.count('wallpapers_pick') === 2);
+      assert.equal(await text(page, '#weTitle'), 'Star Clock');
+      await chip(page, 2);
+      await play(page, 'Forest Rain');
+      await titleIs(page, 'Forest Rain'); // where Star Clock was
+      // Nothing plays: it stays, for what comes then.
+      await chip(page, 0);
+      await page.click('#wpStop');
+      await saidIs(page, 'Not playing now. What you change is there when it plays.');
+      assert.equal(await text(page, '#weTitle'), 'Forest Rain');
+      await play(page, 'Holiday & sea');
+      await titleIs(page, 'Holiday & sea');
+      // It is taken out of the list.
+      await card(page, 'Holiday & sea').locator('.wp-remove').click();
+      await until(page, () => document.querySelector('#wpEdit').hidden);
+      // One that doesn't play has nothing to do with what does.
+      await button(page, 'Neon Street').click();
+      await play(page, 'Forest Rain');
+      await nowIs(page, ['Forest Rain | All monitors \u00b7 Starting\u2026']);
+      await page.waitForTimeout(50);
+      assert.equal(await text(page, '#weTitle'), 'Neon Street');
+    });
+
+    test('a pick that the app refuses brings the panel back', async (t) => {
+      const page = await edit(t, plays(RAIN));
+      await page.evaluate(() => { app.rejects.wallpapers_pick = 'This one is gone, or its drive is.'; app.hold('wallpapers_pick'); });
+      await play(page, 'Star Clock');
+      await titleIs(page, 'Star Clock');
+      await page.evaluate(() => app.release('wallpapers_pick'));
+      await titleIs(page, 'Forest Rain');
+    });
+
+    test('one that is gone from the disk closes the panel', async (t) => {
+      const page = await edit(t);
+      await page.evaluate(() => { const w = app.data.wallpapers; w.found = w.items.filter((x) => x.title !== 'Forest Rain'); });
+      await field(page, 'Hue').focus();
+      await page.evaluate(() => wpRescan.click());
+      await until(page, () => document.querySelector('#wpEdit').hidden);
+      assert.notEqual(await page.evaluate(() => document.activeElement.tagName), 'BODY');
+    });
+
+    test('the keyboard goes in, through, and back out', async (t) => {
+      const page = await tab(t, (w) => { made(ONE_OF_EACH)(w); plays(RAIN)(w); });
+      const active = () => page.evaluate(() => { const a = document.activeElement; return a.getAttribute('aria-label') || (a.labels && a.labels[0].textContent) || a.id; });
+      await page.focus(NOW);
+      await page.keyboard.press('Enter');
+      await drawn(page);
+      const names = [];
+      for (let i = 0; i < 17; i++) { await page.keyboard.press('Tab'); names.push(await active()); }
+      assert.deepEqual(names, ['Close', 'Reset to default: its own settings', 'Sky', 'Rain', 'Amount', 'Style', 'Greeting', 'Reset to default: picture', ...PICTURE, 'Volume']);
+      // The arrow keys move a slider step by step.
+      await field(page, 'Hue').focus();
+      for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowRight');
+      await until(page, () => { const all = app.sent('wallpapers_set_look'); return all.length && all.at(-1).change.picture.hue === 3; });
+      assert.equal(await field(page, 'Hue').getAttribute('aria-valuetext'), '3\u00b0');
+      // The row above is made anew meanwhile. Escape still finds its button.
+      await state(page, 'playing');
+      await page.keyboard.press('Escape');
+      assert.ok(!await page.isVisible(PANEL));
+      assert.equal(await page.evaluate(() => document.activeElement.closest('#wpNowRows') && document.activeElement.getAttribute('aria-label')), 'Edit Forest Rain');
+      // And its button keeps the focus when the row changes by itself.
+      await state(page, 'failed', 'It broke.');
+      assert.equal(await active(), 'Edit Forest Rain');
+      // Back to the card it came from, also by the button.
+      await button(page, 'Star Clock').focus();
+      await page.keyboard.press('Enter');
+      await drawn(page);
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Enter');
+      assert.ok(await button(page, 'Star Clock').evaluate((b) => b === document.activeElement));
+      // Escape after a click on nothing in particular closes it, but not from the cards.
+      await page.keyboard.press('Enter');
+      await page.click('#weTitle');
+      await page.focus('#wpSearch');
+      await page.keyboard.press('Escape');
+      assert.ok(await page.isVisible(PANEL));
+      await page.click('#wpEdit h3 >> nth=0');
+      await page.keyboard.press('Escape');
+      assert.ok(!await page.isVisible(PANEL));
+    });
+
+    test('in a narrow window it lies over the cards, and only it can be reached', async (t) => {
+      const page = await edit(t, plays(RAIN), { viewport: { width: 760, height: 800 } });
+      const [split, panel] = [await page.locator('#wpMine .wf-split').boundingBox(), await page.locator(PANEL).boundingBox()];
+      assert.ok(panel.x > split.x && panel.x + panel.width <= 760 && panel.width >= 280 && panel.height > 250, JSON.stringify([split, panel]));
+      const reach = () => page.evaluate(() => [wpEdit, wpSide, wpGrid].map((x) => !x.hidden && !x.closest('[inert]')));
+      assert.deepEqual(await reach(), [true, false, false]);
+      assert.ok(await page.isVisible('#wpMine .wf-cover'));
+      // Whatever happens on the page meanwhile.
+      await state(page, 'playing');
+      await page.evaluate(() => wpAsk());
+      assert.deepEqual(await reach(), [true, false, false]);
+      // The filters take its place, and it takes theirs.
+      await page.click('#wpFold');
+      assert.deepEqual(await reach(), [false, true, false]);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wpFold');
+      await page.click(NOW);
+      await drawn(page);
+      assert.deepEqual(await reach(), [true, false, false]);
+      assert.equal(await page.getAttribute('#wpFold', 'aria-expanded'), 'false');
+      // Escape from anywhere, and a click beside it.
+      await page.click('#weTitle');
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await reach(), [false, false, true]);
+      assert.ok(await page.evaluate(() => !!document.activeElement.closest('#wpNowRows')));
+      await button(page, 'Star Clock').click();
+      await page.mouse.click(split.x + 20, split.y + 100);
+      assert.deepEqual(await reach(), [false, false, true]);
+      assert.ok(await button(page, 'Star Clock').evaluate((b) => b === document.activeElement));
+      assert.equal(await count(page, 'wallpapers_pick'), 0);
+      // Wider, it stands beside them, and is there again when it is narrow.
+      await button(page, 'Star Clock').click();
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await until(page, () => !wpGrid.closest('[inert]'));
+      assert.deepEqual(await reach(), [true, true, true]);
+      await page.focus('#wpGrid .wp-play');
+      await page.setViewportSize({ width: 1100, height: 800 });
+      await until(page, () => wpGrid.closest('[inert]'));
+      assert.deepEqual(await reach(), [true, false, false]);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wpEdit');
+    });
+
+    test('it is there in Browse too, and closes with the view', async (t) => {
+      const page = await tab(t, plays(RAIN), { viewport: { width: 760, height: 800 } });
+      await page.click(NOW);
+      await view(page, 'browse');
+      assert.ok(!await page.isVisible(PANEL));
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.v), 'browse');
+      await page.waitForSelector('#wbGrid .wp-card');
+      const open = () => page.evaluate(() => [wbGrid, wpGrid].map((x) => !!x.closest('[inert]')));
+      assert.deepEqual(await open(), [false, false]);
+      await page.click(NOW);
+      await drawn(page);
+      assert.ok(await page.isVisible('#wpBrowse #wpEdit'));
+      assert.deepEqual(await open(), [true, false]);
+      await field(page, 'Mirrored').locator('+ span').click();
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      await view(page, 'mine');
+      assert.ok(!await page.isVisible(PANEL));
+      assert.deepEqual(await open(), [false, false]);
+      assert.equal(await count(page, 'workshop_open'), 0);
+      // Escape elsewhere does nothing here.
+      await page.click(NOW);
+      await go(page, 'devices');
+      await page.keyboard.press('Escape');
+      await go(page, 'wallpapers');
+      assert.ok(await page.isVisible(PANEL));
     });
   });
 });

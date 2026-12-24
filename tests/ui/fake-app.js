@@ -151,6 +151,7 @@ function wallpapers() {
     choice: { own: [own], monitors: {}, fps: 30, volume: 50, muted: true, pause: true, freeMemory: false, atStartup: true },
     status: { monitors: {} },
     filters: filters(),
+    unreadable: null, // why the items can't be read
     found: null,  // the items the next scan finds, if they are others
     chosen: [],   // the files picked in the next dialog
     blank: ownFile('', '', 'video'), // what a new item is made of
@@ -332,6 +333,7 @@ function fakeTauri(d) {
   const told = () => app.emit('wallpapers-status', w.status);
   // The players follow after the answer. With app.slow, not before app.follow().
   let behind = null;
+  const anew = new Set(); // monitors whose player starts again, as the look has changed
   const applied = (again = []) => {
     behind = [...(behind || []), ...again];
     if (!app.slow) setTimeout(app.follow);
@@ -343,9 +345,10 @@ function fakeTauri(d) {
     const now = {};
     for (const [id, path] of Object.entries(w.choice.monitors)) {
       const was = w.status.monitors[id];
-      const stays = there(id) && was && was.path === path && !(was.state === 'failed' && again.includes(id));
+      const stays = there(id) && was && was.path === path && !anew.has(id) && !(was.state === 'failed' && again.includes(id));
       now[id] = stays ? was : { path, state: 'waiting', error: null }; // also without its monitor
     }
+    anew.clear();
     if (JSON.stringify(now) === JSON.stringify(w.status.monitors)) return;
     w.status.monitors = now;
     told();
@@ -357,7 +360,10 @@ function fakeTauri(d) {
     told();
   };
   app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };
-  const overview = () => { const { found, chosen, blank, made, looks, ...all } = w; return { ok: true, ...all }; };
+  const overview = () => {
+    const { found, chosen, blank, made, looks, unreadable, ...all } = w;
+    return unreadable ? { ...no(unreadable), filters: w.filters } : { ok: true, ...all };
+  };
   const SETTINGS = { fps: (v) => [15, 30, 60].includes(v), volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
     muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', freeMemory: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
   // What of the picture each kind can do, at first and at most.
@@ -378,11 +384,18 @@ function fakeTauri(d) {
     if (!item) return no("This wallpaper isn't in the list any more. Try Rescan.");
     if (item.trouble) return no(item.trouble);
     const { own, files } = w.made[item.path] || { own: [], files: 0 };
-    const look = structuredClone(w.looks[item.path] || { own: {}, picture: {} });
+    const was = w.looks[item.path] || { own: {}, picture: {} }, look = structuredClone(was);
     const bad = change(look, item, own);
     if (bad) return no(bad);
+    // Only what isn't as at first is kept.
+    for (const s of own) if (look.own[s.key] === s.default) delete look.own[s.key];
+    for (const name of can(item)) if (look.picture[name] === first(item, name)) delete look.picture[name];
     w.looks[item.path] = look;
-    const now = Object.fromEntries(own.map((s) => [s.key, s.key in look.own ? look.own[s.key] : s.default]));
+    if (JSON.stringify(look) !== JSON.stringify(was)) {
+      for (const [id, picked] of Object.entries(w.choice.monitors)) if (same(picked, item.path)) anew.add(id);
+      applied();
+    }
+    const now = Object.fromEntries(own.map((s) => [s.key, Object.hasOwn(look.own, s.key) ? look.own[s.key] : s.default]));
     return { ok: true, fileSettings: files, can: can(item),
       own: own.map(({ when, ...s }) => ({ ...s, ...(s.kind === 'heading' ? {} : { value: now[s.key] }), shown: !when || !!now[when] })),
       picture: Object.fromEntries(can(item).map((name) => [name, name in look.picture ? look.picture[name] : first(item, name)])) };

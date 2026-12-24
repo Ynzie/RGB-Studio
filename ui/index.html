@@ -456,8 +456,8 @@
   .wp-now-rows:focus { outline: none; }
   .wp-said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
   .wp-state .status-dot { width: 8px; height: 8px; }
-  .wp-state .waiting { background: #ffb547; box-shadow: 0 0 8px #ffb547; }
-  .wp-state .away { background: var(--faint); box-shadow: none; }
+  .wp-state .waiting, .we-said .waiting { background: #ffb547; box-shadow: 0 0 8px #ffb547; }
+  .wp-state .away, .we-said .away { background: var(--faint); box-shadow: none; }
   .wp-nothing { color: var(--muted); }
   .wp-lib { flex: 1 0 375px !important; min-height: 0; display: flex; flex-direction: column; padding-bottom: 6px; }
   .wp-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -502,6 +502,36 @@
   .wf-hint { margin: 0 4px 6px; font-size: 12px; line-height: 1.4; }
   .wf-sub { display: flex; align-items: center; margin: 6px 0 2px 4px; }
   .wf-sub b { flex: 1; font-size: 12px; font-weight: 650; }
+  .wf-cover { position: absolute; inset: -4px -10px 0; z-index: 2; border-radius: 12px; background: color-mix(in srgb, var(--bg) 62%, transparent); }
+  /* On the other side of them: what can be changed of one wallpaper */
+  .we-panel { position: relative; flex: none; width: 300px; overflow-y: auto; padding: 0 14px 12px; border-radius: 12px; background: var(--panel2); border: 1px solid var(--border); font-size: 13px; }
+  .we-panel:focus { outline: none; }
+  .we-panel :focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+  .we-top { position: sticky; top: 0; z-index: 1; margin: 0 -14px; padding: 10px 14px 9px; background: var(--panel2); border-bottom: 1px solid var(--border); }
+  .we-name { display: flex; align-items: center; gap: 10px; }
+  .we-name span { flex: 1; min-width: 0; }
+  .we-name small { display: block; color: var(--muted); font-size: 11.5px; font-weight: 600; line-height: 1.2; }
+  .we-name b { display: block; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .we-close { flex: none; width: 26px; height: 26px; padding: 0; border: 1px solid transparent; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; font: 700 16px/1 'Segoe UI', sans-serif; }
+  .we-close:hover { color: var(--text); background: var(--panel3); }
+  .we-said { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .we-said.err { color: #ff8a8f; }
+  .we-said .status-dot { width: 8px; height: 8px; }
+  .we-part + .we-part { margin-top: 14px; border-top: 1px solid var(--border); }
+  .we-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 9px 0 5px; }
+  .we-head h3 { font-size: 13.5px; font-weight: 650; }
+  .we-reset { padding: 2px 6px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--accent); cursor: pointer; font: 600 12px 'Segoe UI Variable Text', 'Segoe UI', sans-serif; }
+  .we-reset:hover { background: var(--accent-soft); }
+  .we-reset[aria-disabled] { color: var(--faint); background: transparent; cursor: default; }
+  .we-none, .we-one { color: var(--muted); line-height: 1.35; overflow-wrap: anywhere; }
+  .we-none { margin: 4px 0 8px; font-size: 12.5px; }
+  .we-one { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 12px; padding: 5px 0; }
+  .we-one > label:first-child { flex: 1; min-width: 0; }
+  .we-one output { max-width: 50%; color: var(--text); font-variant-numeric: tabular-nums; }
+  .we-one input[type=range], .we-one input[type=text], .we-one select { flex: 1 0 100%; width: 100%; min-width: 0; }
+  .we-one input[type=text], .we-one select { margin-top: 3px; text-overflow: ellipsis; }
+  .we-heading { margin: 12px 0 3px; color: var(--text); font-size: 13px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+  .we-head + .we-heading { margin-top: 4px; }
   .wp-empty { margin: auto; padding: 24px; max-width: 520px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
   .wp-empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
   .wp-grid { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; margin: 0 -10px; padding: 4px 10px 12px;
@@ -514,6 +544,9 @@
   .wp-card.on .wp-play { background: var(--glass-sheen), var(--accent-soft); box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 0 0 2px var(--accent), 0 6px 20px var(--accent-soft); }
   .wp-pic { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 3 / 2; overflow: hidden; background: rgba(0,0,0,.3); color: var(--faint); font-size: 12px; font-weight: 700; flex: none; }
   .wp-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: var(--panel); }
+  .wp-card .we-open { position: absolute; right: 5px; bottom: 8px; padding: 1px 8px; border-radius: 7px; cursor: pointer; color: var(--accent); background: transparent; border: 1px solid transparent; font: 600 12px 'Segoe UI Variable Text', 'Segoe UI', sans-serif; }
+  .wp-card .we-open:hover, .wp-card .we-open[aria-expanded=true] { background: var(--accent-soft); border-color: var(--accent-glow); }
+  .wp-card:has(.we-open) .wp-kind { padding-right: 40px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wp-text { display: block; padding: 8px 10px 9px; min-width: 0; }
   .wp-title { display: block; font-weight: 650; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wp-kind { display: block; color: var(--muted); font-size: 12px; }
@@ -540,6 +573,11 @@
   .wp-set .one { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
   .wp-set .volume { flex: 1; min-width: 180px; }
   .wp-set .volume output { width: 36px; text-align: right; color: var(--muted); }
+  .wp-set .pair { display: flex; align-items: center; gap: 8px 22px; } /* one is nothing without the other */
+  .wp-set .off { opacity: .5; }
+  @media (max-width: 1240px) { /* as in the script */
+    .we-panel { position: absolute; right: -8px; top: -4px; bottom: 6px; z-index: 3; width: 330px; max-width: calc(100% + 16px); border-color: var(--glass-top); box-shadow: 0 12px 40px rgba(0,0,0,.6); }
+  }
   @media (max-width: 1000px) { /* as in the script */
     .wp-lib { flex-basis: 480px !important; }
     .wp-tools input[type=text] { min-width: 260px; }
@@ -548,9 +586,10 @@
       background: var(--panel); border: 1px solid var(--glass-top); box-shadow: 0 12px 40px rgba(0,0,0,.6); }
     .wf-head { padding-top: 9px; }
     .wp-set { gap: 8px 14px; }
-    .wp-set .volume { min-width: 150px; }
+    .wp-set .volume { flex-basis: 100%; }
+    .wp-set .pair { gap: 14px; }
+    .wp-set .pair .one:last-child { white-space: normal; line-height: 1.25; }
     .wp-set .seg button { padding: 5px 9px; }
-    .wf-cover { position: absolute; inset: -4px -10px 0; z-index: 2; border-radius: 12px; background: color-mix(in srgb, var(--bg) 62%, transparent); }
   }
   @media (max-width: 700px) { .wp-now { flex-wrap: wrap; } .wp-now-rows { flex-basis: 100%; } }
 </style>
@@ -781,6 +820,13 @@
           <div class="wf-cover" hidden></div>
           <div class="wp-empty" id="wpEmpty">Looking for your wallpapers&hellip;</div>
           <div class="wp-grid" id="wpGrid" hidden></div>
+          <aside class="we-panel" id="wpEdit" tabindex="-1" aria-labelledby="weName" hidden>
+            <div class="we-top">
+              <div class="we-name"><span id="weName"><small>Edit </small><b id="weTitle"></b></span><button class="we-close" id="weClose" aria-label="Close">&times;</button></div>
+              <div class="we-said" id="weSaid" role="status"></div>
+            </div>
+            <div id="weParts"></div>
+          </aside>
         </div>
       </div>
       <div class="wp-view" id="wpBrowse" hidden>
@@ -814,8 +860,11 @@
       <span class="one volume"><label for="wpVolume">Volume</label><input type="range" id="wpVolume" min="0" max="100" value="50"><output id="wpVolumeText" for="wpVolume"></output></span>
       <span class="one"><label class="toggle"><input type="checkbox" id="wpMuted"><span></span></label><label for="wpMuted">Mute</label></span>
       <span class="one" title="Frame rate">FPS <span class="seg" id="wpFps" role="group" aria-label="Frame rate"><button data-v="15">15</button><button data-v="30">30</button><button data-v="60">60</button></span></span>
-      <span class="one"><label class="toggle"><input type="checkbox" id="wpPause" title="Pause while an app is fullscreen or maximized"><span></span></label><label for="wpPause" title="Pause while an app is fullscreen or maximized">Pause when covered</label></span>
       <span class="one"><label class="toggle"><input type="checkbox" id="wpStartup" title="Show again when RGB Studio starts"><span></span></label><label for="wpStartup" title="Show again when RGB Studio starts">Show at startup</label></span>
+      <span class="pair">
+        <span class="one"><label class="toggle"><input type="checkbox" id="wpPause" title="Pause while an app is fullscreen or maximized"><span></span></label><label for="wpPause" title="Pause while an app is fullscreen or maximized">Pause when covered</label></span>
+        <span class="one"><label class="toggle"><input type="checkbox" id="wpFree"><span></span></label><label for="wpFree">Free graphics memory while paused</label></span>
+      </span>
     </div>
   </section>
 
@@ -3412,6 +3461,7 @@ const wpNews = {};                 // when each part last changed; Infinity: on 
 async function wpAsk(anew, quietly) {
   const asked = ++wpTime, began = performance.now();
   const r = anew ? await window.rgb.wallpapers.scan() : await window.rgb.wallpapers.get();
+  if (r.filters) wfLearn(r.filters); // they are there also if the wallpapers can't be read
   if (!r.ok) {
     if (quietly || (!anew && asked < wpShown)) return; // a newer one has answered
     wpSay('Could not look for wallpapers: ' + r.error, true);
@@ -3429,7 +3479,6 @@ async function wpAsk(anew, quietly) {
     // Files were added or removed meanwhile. The app has put both together.
     if (wpNews.library > asked) return wpAsk();
   }
-  wfLearn(r.filters);
   const stays = (part) => asked < wpShown || wpNews[part] > asked;
   if (anew || !stays('library')) {
     // Whether Steam is done with one is only for Browse. A card here stays as it is.
@@ -3442,7 +3491,7 @@ async function wpAsk(anew, quietly) {
   if (!stays('status')) wpTakeStatus(r.status.monitors);
   if (!stays('own')) wpChoice.own = r.choice.own;
   if (!stays('picks')) wpChoice.monitors = r.choice.monitors;
-  for (const key of ['fps', 'volume', 'muted', 'pause', 'atStartup']) if (!stays(key)) wpChoice[key] = r.choice[key];
+  for (const key of ['fps', 'volume', 'muted', 'pause', 'freeMemory', 'atStartup']) if (!stays(key)) wpChoice[key] = r.choice[key];
   wpShown = Math.max(wpShown, asked);
   wpShow();
   wpShowSettings();
@@ -3509,10 +3558,13 @@ function wpStateOf(id, path) {
   return wpRetried.has(id) ? { state: 'waiting' } : now;
 }
 
+// What is on each monitor, with what was clicked: { id: path }.
+const wpPicked = () => wpPicks.reduce(wpWith, wpChoice.monitors);
+
 // What plays on the chosen monitor, or on all of them: in one row if it is the
 // same everywhere.
 function wpRows() {
-  const picked = wpPicks.reduce(wpWith, wpChoice.monitors), at = wpAt(), names = wpMonitorNames();
+  const picked = wpPicked(), at = wpAt(), names = wpMonitorNames();
   const row = (id) => {
     const { state, error } = wpStateOf(id, picked[id]);
     return { monitor: id, name: names[id], path: picked[id], state, error };
@@ -3582,6 +3634,7 @@ function wpShow() {
   wpShowList();
   wpMark(rows);
   wbMark(rows);
+  weFollow();
 }
 
 function wpShowMonitors() {
@@ -3604,15 +3657,17 @@ function wpShowMonitors() {
 
 let wpAgains = new Map();          // each "Try again" -> its monitor
 let wpTrying = false;              // while the user's click on one is carried out
+let wpEdits = new Map();           // each "Edit" there -> [its monitor, its path]
 function wpShowNow(rows) {
   const box = $('#wpNowRows'), focus = document.activeElement;
-  const held = wpAgains.get(focus), lost = held !== undefined || focus === $('#wpStop');
+  const held = wpAgains.get(focus), edited = wpEdits.get(focus), lost = held !== undefined || edited || focus === $('#wpStop');
   $('#wpNow').hidden = false;
   $('#wpStop').hidden = !rows.length;
   $('#wpStop').textContent = rows.length > 1 ? 'Stop all' : 'Stop'; // it is beside one of them
   const shown = rows.map((r) => ({ ...r, item: wpLibrary.items.find((x) => wpKey(x.path) === wpKey(r.path)) }));
   if (!wpChanged('now', [shown, wpAt(), !wpLibrary.items.length])) return;
   wpAgains = new Map();
+  wpEdits = new Map();
   box.replaceChildren(...shown.map((r) => {
     const row = wpEl('div', 'wp-now-row');
     const pic = wpFrame(r.item);
@@ -3636,6 +3691,11 @@ function wpShowNow(rows) {
       wpAgains.set(again, r.monitor);
       row.append(again);
     }
+    if (r.item && !r.item.trouble) {
+      const edit = weButton(r.item, 'now', 'btn secondary we-open');
+      wpEdits.set(edit, [r.monitor, wpKey(r.path)]);
+      row.append(edit);
+    }
     return row;
   }));
   if (!shown.length) box.append(wpEl('div', 'wp-nothing', `Nothing plays ${wpAt() ? 'on this monitor' : 'right now'}.${wpLibrary.items.length ? ' Click a wallpaper to start it.' : ''}`));
@@ -3643,6 +3703,10 @@ function wpShowNow(rows) {
   // the same monitor (null is all of them), or beside it. Not on Stop when this
   // came by itself: the next Enter would stop everything.
   if (!lost || (focus === $('#wpStop') && shown.length)) return;
+  if (edited) {
+    const alike = [...wpEdits].filter(([, [, key]]) => key === edited[1]);
+    return (alike.find(([, [id]]) => id === edited[0]) || alike[0] || [box])[0].focus();
+  }
   const same = [...wpAgains].find(([, id]) => held !== undefined && (held === null || id === null || id === held));
   (same ? same[0] : wpTrying ? $('#wpStop') : box).focus();
 }
@@ -3690,6 +3754,7 @@ function wpCard(item, own) {
   } else play.onclick = () => wpPick(wpAt(), item.path, title);
   play.append(pic, text);
   el.append(play);
+  if (!item.trouble) el.append(weButton(item, 'card', 'we-open'));
   if (own) {
     const remove = wpEl('button', 'wp-remove', '\u00d7');
     remove.title = 'Remove from the list. The file stays on your disk.';
@@ -3813,14 +3878,273 @@ function wpLayOver(panel, open, shut) {
     wpOver.shut();
     at.focus({ preventScroll: true });
   }
+  if (!open && wpOver && wpOver.panel !== panel) return; // what lies there is another one
   if (open) wpOver = { panel, shut }; else if (wpOver && wpOver.panel === panel) wpOver = null;
   for (const el of panel.parentNode.children) {
     if (el.matches('.wf-cover')) el.hidden = !open; else if (el !== panel) el.inert = open;
   }
 }
 for (const cover of document.querySelectorAll('.wf-cover')) cover.onclick = () => wpOver && wpOver.shut();
-// On the document, as the focus is nowhere after a click on text.
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && wpOver && wpOpen()) wpOver.shut(); });
+// On the document, as the focus is nowhere after a click on text. What stands beside
+// the cards is in nobody's way: Escape closes only the edit panel there, and only for
+// who is in it or nowhere.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !wpOpen()) return;
+  const at = document.activeElement;
+  if (wpOver) wpOver.shut(); else if (at === document.body || $('#wpEdit').contains(at)) weShut();
+});
+
+// ---- Editing a wallpaper ----
+// The panel beside the cards has what the maker of a wallpaper lets others change,
+// and its picture. The app says what there is, checks each change, saves it and
+// starts the wallpaper anew where it plays, once nothing more has changed for a
+// moment. Labels, lists and texts are the maker's: only ever text.
+const WE_PICTURE = {
+  brightness: { label: 'Brightness', kind: 'slider', default: 1, min: 0, max: 2, step: 0.01, unit: '%' },
+  contrast: { label: 'Contrast', kind: 'slider', default: 1, min: 0, max: 2, step: 0.01, unit: '%' },
+  saturation: { label: 'Saturation', kind: 'slider', default: 1, min: 0, max: 2, step: 0.01, unit: '%' },
+  hue: { label: 'Hue', kind: 'slider', default: 0, min: -180, max: 180, step: 1, unit: '\u00b0' },
+  gamma: { label: 'Gamma', kind: 'slider', default: 1, min: 0.25, max: 2.5, step: 0.05 },
+  fit: { label: 'Fit', kind: 'list', default: 'fill', options: ['Fill', 'Fit', 'Stretch', 'Center'].map((label) => ({ label, value: label.toLowerCase() })) },
+  flipX: { label: 'Mirrored', kind: 'switch', default: false },
+  flipY: { label: 'Upside down', kind: 'switch', default: false },
+  speed: { label: 'Speed', kind: 'slider', default: 1, min: 0.25, max: 2, step: 0.05, unit: '\u00d7' },
+};
+const WE_TYPING = 700;             // ms after the last letter
+const WE_STARTS = 1500;            // ms after an answer by which the app has started it anew
+// The wallpaper in the panel, null while that is closed: { path, title, kind, from:
+// 'now' or 'card', where its button was, on: the monitors where it was last, look:
+// the app's last answer, made: what the controls were made of, controls, busy:
+// changes on their way, until: when it should have begun to start anew, changed:
+// since it played, error }. Another one opened is another object.
+let we = null;
+const weNarrow = matchMedia('(max-width: 1240px)'); // as in the styles: it lies over the cards
+
+const weSame = (a, b) => wpKey(a) === wpKey(b);
+const weOn = (path) => Object.entries(wpPicked()).filter(([, picked]) => weSame(picked, path)).map(([id]) => id);
+const weItem = (path) => wpLibrary.items.find((x) => weSame(x.path, path) && !x.trouble);
+const weNumber = (v, unit) => (unit === '%' ? Math.round(v * 100) : String(+(+v).toFixed(6))) + (unit || '');
+
+function weButton(item, from, className) {
+  const b = wpEl('button', className, 'Edit');
+  b.setAttribute('aria-label', 'Edit ' + (item.title || wpName(item.path)));
+  b.setAttribute('aria-controls', 'wpEdit');
+  b.dataset.path = item.path;
+  b.onclick = () => {
+    if (we && weSame(we.path, item.path)) return weShut();
+    weOpen(item, from);
+    $('#wpEdit').focus();
+  };
+  return b;
+}
+function weMark() {
+  for (const b of document.querySelectorAll('.we-open')) b.setAttribute('aria-expanded', !!we && weSame(we.path, b.dataset.path));
+}
+
+function weOpen(item, from) {
+  weFlush();
+  const panel = $('#wpEdit'), split = $(wbBrowsing ? '#wpBrowse' : '#wpMine').querySelector('.wf-split');
+  we = { path: item.path, title: item.title || wpName(item.path), kind: item.kind, from, on: weOn(item.path), look: null, made: null,
+    controls: { own: [], picture: [] }, busy: 0, until: 0, changed: false, error: '' };
+  if (panel.parentNode !== split) split.append(panel);
+  $('#weTitle').textContent = $('#weTitle').title = we.title;
+  $('#weParts').replaceChildren(wpEl('p', 'we-none', 'Loading\u2026'));
+  panel.hidden = false;
+  panel.scrollTop = 0;
+  weLay();
+  weMark();
+  weSay();
+  weLoad();
+}
+// `quietly`: the keyboard is somewhere else already.
+function weShut(quietly) {
+  if (!we) return;
+  weFlush();
+  const panel = $('#wpEdit'), { path, from } = we, stays = quietly === true && !panel.contains(document.activeElement);
+  we = null;
+  panel.hidden = true;
+  weLay();
+  weMark();
+  if (stays) return;
+  // Where it was opened there may be another button by now, or none.
+  const buttons = (box) => [...$(box).querySelectorAll('.we-open')].filter((b) => weSame(b.dataset.path, path) && b.offsetParent);
+  const back = [...(from === 'now' ? buttons('#wpNowRows') : []), ...buttons('#wpGrid'), ...buttons('#wpNowRows')];
+  (back[0] || $('#wpNowRows')).focus();
+}
+function weLay() { wpLayOver($('#wpEdit'), !!we && weNarrow.matches, weShut); }
+weNarrow.addEventListener('change', () => {
+  const panel = $('#wpEdit'), at = document.activeElement, covered = !!we && weNarrow.matches && panel !== at && panel.parentNode.contains(at) && !panel.contains(at);
+  weLay();
+  if (covered) panel.focus();
+});
+$('#weClose').onclick = () => weShut();
+
+// Something plays, is stopped or is gone. Who edits what plays wants to go on with
+// what plays there now.
+function weFollow() {
+  if (we) {
+    const on = weOn(we.path), picked = wpPicked(), inside = $('#wpEdit').contains(document.activeElement);
+    const next = !on.length && we.on.map((id) => picked[id] && weItem(picked[id])).find(Boolean);
+    if (on.length) we.on = on;
+    if (next) {
+      weOpen(next, we.from);
+      if (inside) $('#wpEdit').focus();
+    } else if (!weItem(we.path)) weShut(true);
+  }
+  weMark();
+  weSay();
+}
+
+// What becomes of it. `busy` and `until` bridge the time until the app says so.
+function weSay() {
+  if (!we) return;
+  const states = weOn(we.path).map((id) => wpStateOf(id, we.path)).filter(({ state }) => state !== 'away');
+  const failed = states.find(({ state }) => state === 'failed'), waits = states.some(({ state }) => state === 'waiting');
+  const starts = waits || we.busy > 0 || performance.now() < we.until;
+  let [state, text] = ['playing', WP_STATES.playing];
+  if (!states.length) [state, text] = ['away', 'Not playing now. What you change is there when it plays.'];
+  else if (starts) [state, text] = ['waiting', we.changed ? 'Starting it with your change\u2026' : WP_STATES.waiting];
+  else if (failed) [state, text] = ['failed', (we.changed ? 'It couldn\u2019t be started with this change' : WP_STATES.failed) + (failed.error ? ': ' + failed.error : '.')];
+  else we.changed = false;
+  if (we.error) [state, text] = ['failed', we.error];
+  const box = $('#weSaid');
+  if (box.textContent === text && box.dataset.state === state) return; // a screen reader says each new one
+  box.dataset.state = state;
+  box.classList.toggle('err', state === 'failed');
+  box.replaceChildren(wpEl('span', 'status-dot ' + (state === 'playing' ? 'on' : state)), wpEl('span', '', text));
+}
+
+async function weLoad() {
+  const me = we, r = await window.rgb.wallpapers.look(me.path);
+  if (me !== we) return;
+  if (r.ok) return weDraw(r);
+  me.error = r.error;
+  if (!me.look) $('#weParts').replaceChildren();
+  weSay();
+}
+
+// Sends a change of these controls. Until the last answer about one is here, no
+// answer moves it: an older one doesn't know yet where it is.
+async function weTell(controls, ask) {
+  const me = we;
+  me.busy++;
+  me.changed = true;
+  me.error = '';
+  controls.forEach((c) => c.sends++);
+  weSay();
+  const r = await ask(me.path);
+  me.busy--;
+  controls.forEach((c) => c.sends--);
+  if (me !== we) {
+    if (!r.ok) wpSay(`${me.title}: ${r.error}`, true);
+    return;
+  }
+  me.until = performance.now() + WE_STARTS;
+  setTimeout(weSay, WE_STARTS + 10);
+  if (r.ok) return weDraw(r);
+  me.error = r.error;
+  weSay();
+  weLoad(); // back to what it is
+}
+const weChange = (part, c, value) => weTell([c], (path) => window.rgb.wallpapers.setLook(path, { [part]: { [c.key]: value } }));
+const weReset = (part) => weTell(we.controls[part], (path) => window.rgb.wallpapers.resetLook(path, part));
+// A text that is still being typed.
+function weFlush() {
+  if (we) we.controls.own.forEach((c) => c.typing && c.send());
+}
+
+function weDraw(look) {
+  we.look = look;
+  // Only what the maker wrote. Values come and go.
+  const made = JSON.stringify([look.own.map(({ value, shown, ...s }) => s), look.fileSettings, look.can]);
+  if (we.made !== made) {
+    we.made = made;
+    weBuild();
+  }
+  const lost = $('#wpEdit').contains(document.activeElement) && document.activeElement;
+  look.own.forEach((s, i) => { we.controls.own[i].el.hidden = !s.shown; });
+  if (lost && lost.closest('[hidden]')) $('#wpEdit').focus();
+  weShow();
+  weSay();
+}
+// Puts each control on its value.
+function weShow() {
+  const { own, picture } = we.look;
+  we.controls.own.forEach((c, i) => c.show(own[i].value));
+  we.controls.picture.forEach((c) => c.show(picture[c.key]));
+  for (const part of ['own', 'picture']) {
+    const reset = $('#weParts').querySelector(`.we-reset[data-part=${part}]`);
+    const values = part === 'own' ? own.map((s) => s.value) : we.controls.picture.map((c) => picture[c.key]);
+    if (!reset) continue;
+    if (we.controls[part].some((c, i) => c.default !== values[i])) reset.removeAttribute('aria-disabled'); else reset.setAttribute('aria-disabled', 'true');
+  }
+  fillRanges();
+}
+
+function weBuild() {
+  const { own, fileSettings: files, can } = we.look;
+  const part = (name, title, settings, ...more) => {
+    const el = wpEl('section', 'we-part'), head = wpEl('div', 'we-head');
+    we.controls[name] = settings.map((s, i) => weControl(name, s, `we-${name}-${i}`));
+    head.append(wpEl('h3', '', title));
+    if (settings.some((s) => s.kind !== 'heading')) {
+      const reset = wpEl('button', 'we-reset', 'Reset to default');
+      reset.dataset.part = name;
+      reset.setAttribute('aria-label', 'Reset to default: ' + title.toLowerCase());
+      // Not `disabled`, or the keyboard would lose its place.
+      reset.onclick = () => { if (!reset.hasAttribute('aria-disabled')) weReset(name); };
+      head.append(reset);
+    }
+    el.append(head, ...we.controls[name].map((c) => c.el), ...more);
+    return el;
+  };
+  const some = own.some((s) => s.kind !== 'heading'), many = files > 1;
+  const said = files ? `${some ? files + ' more' : 'It has ' + files} setting${many ? 's' : ''}${some ? '' : ', which'} need${many ? '' : 's'} a file and can\u2019t be changed here.`
+    : some ? '' : 'This wallpaper has no settings of its own.';
+  const picture = can.filter((name) => WE_PICTURE[name]).map((name) => ({ key: name, ...WE_PICTURE[name], ...(we.kind === 'live2d' && { default: 'fit' }) }));
+  $('#weParts').replaceChildren(part('own', 'Its own settings', own, ...(said ? [wpEl('p', 'we-none', said)] : [])), part('picture', 'Picture', picture));
+}
+
+// One setting. show(value) puts it there, unless the user is at it.
+function weControl(part, s, id) {
+  if (s.kind === 'heading') return { el: wpEl('h4', 'we-heading', s.label), show() {}, sends: 0 };
+  const el = wpEl('div', 'we-one'), label = wpEl('label', '', s.label);
+  const input = wpEl(s.kind === 'list' ? 'select' : 'input', '');
+  const c = { key: s.key, default: s.default, el, sends: 0, typing: null, show(v) { if (!c.sends && input.value !== String(v)) input.value = v; } };
+  label.htmlFor = input.id = id;
+  el.append(label, input);
+  if (s.kind === 'switch') {
+    const toggle = wpEl('label', 'toggle');
+    input.type = 'checkbox';
+    toggle.append(input, wpEl('span', ''));
+    el.append(toggle);
+    c.show = (v) => { if (!c.sends) input.checked = v; };
+    input.onchange = () => weChange(part, c, input.checked);
+  } else if (s.kind === 'slider') {
+    const out = wpEl('output', '');
+    const say = (v) => { out.textContent = weNumber(v, s.unit); input.setAttribute('aria-valuetext', out.textContent); };
+    Object.assign(input, { type: 'range', min: s.min, max: s.max, step: s.step, disabled: s.min === s.max });
+    out.htmlFor = id;
+    label.after(out);
+    c.show = (v) => { if (!c.sends && !input.matches(':active')) { input.value = v; say(v); } }; // not out of the user's hand
+    input.oninput = () => { say(input.value); weChange(part, c, +input.value); };
+    input.onchange = () => setTimeout(() => { if (we && we.look && input.isConnected) weShow(); }); // the hand is off it
+  } else if (s.kind === 'color') {
+    input.type = 'color';
+    input.oninput = () => weChange(part, c, input.value);
+  } else if (s.kind === 'list') {
+    input.append(...s.options.map((o) => new Option(o.label, o.value)));
+    input.onchange = () => weChange(part, c, input.value);
+  } else {
+    Object.assign(input, { type: 'text', maxLength: 1000, spellcheck: false, autocomplete: 'off' });
+    // Each start takes a while, so not one for every letter.
+    c.send = () => { clearTimeout(c.typing); c.typing = null; weChange(part, c, input.value); };
+    c.show = (v) => { if (!c.sends && !c.typing && input.value !== v) input.value = v; };
+    input.oninput = () => { clearTimeout(c.typing); c.typing = setTimeout(c.send, WE_TYPING); };
+    input.onchange = () => { if (c.typing) c.send(); };
+  }
+  return c;
+}
 
 // ---- The filters beside both lists ----
 // The app says what there is to choose from, and the page adds what only it can
@@ -4060,6 +4384,7 @@ async function wpRemove(path, title) {
 }
 
 // ---- How they are played ----
+const WP_FREE = "Scenes only: after a pause the wallpaper takes a moment to come back. With battery saver on, Windows' own picture shows meanwhile.";
 const wpSends = {};
 async function wpSet(key, value) {
   wpChoice[key] = value;
@@ -4078,6 +4403,9 @@ function wpShowSettings() {
   $('#wpVolumeText').textContent = $('#wpVolume').value + '%';
   $('#wpMuted').checked = wpChoice.muted;
   $('#wpPause').checked = wpChoice.pause;
+  $('#wpFree').checked = wpChoice.freeMemory;
+  $('#wpFree').closest('.one').classList.toggle('off', !wpChoice.pause);
+  $('#wpFree').title = $('label[for=wpFree]').title = (wpChoice.pause ? '' : 'This needs \u201cPause when covered\u201d. ') + WP_FREE;
   $('#wpStartup').checked = wpChoice.atStartup;
   document.querySelectorAll('#wpFps button').forEach((b) => {
     b.classList.toggle('on', +b.dataset.v === wpChoice.fps);
@@ -4087,7 +4415,7 @@ function wpShowSettings() {
 }
 $('#wpVolume').oninput = (e) => wpSet('volume', +e.target.value);
 $('#wpVolume').onchange = () => setTimeout(wpShowSettings); // the hand is off it
-for (const [id, key] of [['#wpMuted', 'muted'], ['#wpPause', 'pause'], ['#wpStartup', 'atStartup']]) $(id).onchange = (e) => wpSet(key, e.target.checked);
+for (const [id, key] of [['#wpMuted', 'muted'], ['#wpPause', 'pause'], ['#wpFree', 'freeMemory'], ['#wpStartup', 'atStartup']]) $(id).onchange = (e) => wpSet(key, e.target.checked);
 document.querySelectorAll('#wpFps button').forEach((b) => { b.onclick = () => wpSet('fps', +b.dataset.v); });
 
 // ---- Browse Workshop ----
@@ -4408,6 +4736,7 @@ function wbVisit() {
   if (wbQuery) wbMore(); else wbAnew();
 }
 wpSeg('#wpView', 'mine', (v) => {
+  weShut(true);
   wbBrowsing = v === 'browse';
   wfClose();
   $('#wpMine').hidden = wbBrowsing;

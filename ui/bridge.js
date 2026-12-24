@@ -168,7 +168,8 @@
 
     wallpapers: {
       // The answers of both have all filters too: { only, types, categories,
-      // ratings, resolutions: [{ name, tags: [{ tag, label }] }], genres }.
+      // ratings, resolutions: [{ name, tags: [{ tag, label }] }], genres }, also if
+      // the wallpapers can't be read.
       get: () => tell('wallpapers_get'),
       scan: () => tell('wallpapers_scan'),
       set: (partial) => wallpaperSettings('wallpapers_set', { partial }, names(partial).join()),
