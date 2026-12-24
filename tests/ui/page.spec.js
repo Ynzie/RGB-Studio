@@ -3786,6 +3786,9 @@ describe('wallpapers', () => {
       await until(page, () => app.count('wallpapers_set_look') === 1);
       const held = await field(page, 'Brightness').inputValue();
       assert.ok(+held < 0.6, held);
+      // The number beside it goes along.
+      const number = () => field(page, 'Brightness').evaluate((i) => [i.parentNode.querySelector('output').textContent, i.getAttribute('aria-valuetext')]);
+      assert.deepEqual(await number(), Array(2).fill(Math.round(held * 100) + '%'));
       // The answer to the first step says what that one was.
       await page.evaluate(() => { app.arrive('wallpapers_set_look'); app.hold('wallpapers_set_look'); });
       await until(page, () => app.count('wallpapers_set_look') === 2);
@@ -3802,6 +3805,45 @@ describe('wallpapers', () => {
       assert.equal((await page.locator(`${PANEL} output`).allTextContents())[1], Math.round(last * 100) + '%');
       const sent = (await changes(page)).map((c) => c.change);
       assert.ok(sent.length <= 4 && sent.every((c) => Object.keys(c).join() === 'picture'), JSON.stringify(sent));
+    });
+
+    test('a late answer moves nothing back', async (t) => {
+      const page = await edit(t, made(ONE_OF_EACH));
+      const put = (name, v) => field(page, name).evaluate((i, x) => {
+        if (i.type === 'checkbox') i.checked = x; else i.value = x;
+        for (const e of ['input', 'change']) i.dispatchEvent(new Event(e, { bubbles: true }));
+      }, v);
+      const value = (name) => field(page, name).evaluate((i) => (i.type === 'checkbox' ? i.checked : i.value));
+      let sent = 0;
+      for (const [name, first, last] of [['Rain', false, true], ['Mirrored', true, false], ['Sky', '#ff0000', '#00ff00'], ['Style', '2', '1'], ['Fit', 'center', 'fit'], ['Greeting', 'One', 'Two'], ['Amount', '1', '2']]) {
+        await page.evaluate(() => app.delay('wallpapers_set_look'));
+        await put(name, first);
+        await until(page, (n) => app.count('wallpapers_set_look') === n, ++sent);
+        await put(name, last);
+        // Only now it is told what the first one did.
+        await page.evaluate(() => { app.hold('wallpapers_set_look'); app.arrive('wallpapers_set_look'); });
+        await until(page, (n) => app.count('wallpapers_set_look') === n, ++sent);
+        await page.waitForTimeout(30);
+        assert.equal(await value(name), last, `${name} before the last answer`);
+        await page.evaluate(() => app.release('wallpapers_set_look'));
+        await page.waitForTimeout(30);
+        assert.equal(await value(name), last, `${name} at the end`);
+      }
+      // Nor does that of a reset.
+      for (const [n, name, v] of [[0, 'Rain', false], [0, 'Sky', '#0000ff'], [0, 'Style', '2'], [0, 'Greeting', 'Three'], [1, 'Mirrored', true]]) {
+        await put(name, v);
+        await until(page, (m) => app.count('wallpapers_set_look') === m, ++sent);
+        await page.evaluate(() => app.delay('wallpapers_reset_look'));
+        await page.locator(`${PANEL} .we-reset`).nth(n).click();
+        await put(name, v);
+        await page.evaluate(() => { app.hold('wallpapers_set_look'); app.arrive('wallpapers_reset_look'); });
+        await until(page, (m) => app.count('wallpapers_set_look') === m, ++sent);
+        await page.waitForTimeout(30);
+        assert.equal(await value(name), v, `${name} after a reset`);
+        await page.evaluate(() => app.release('wallpapers_set_look'));
+        await page.waitForTimeout(30);
+        assert.equal(await value(name), v, `${name} at last`);
+      }
     });
 
     test('several settings at once are all kept, in order', async (t) => {
@@ -3889,6 +3931,62 @@ describe('wallpapers', () => {
       assert.deepEqual(await page.evaluate(() => Object.values(app.data.wallpapers.looks)), [{ own: {}, picture: {} }]);
     });
 
+    test('a reset right after a change counts', async (t) => {
+      const page = await edit(t, made(ONE_OF_EACH));
+      const reset = (n) => page.locator(`${PANEL} .we-reset`).nth(n), off = (n) => reset(n).getAttribute('aria-disabled');
+      assert.equal(await off(1), 'true');
+      await page.evaluate(() => app.hold('wallpapers_set_look'));
+      await field(page, 'Mirrored').locator('+ span').click();
+      assert.deepEqual([await off(0), await off(1)], ['true', null]);
+      await reset(1).click();
+      await page.evaluate(() => app.release('wallpapers_set_look'));
+      await until(page, () => app.count('wallpapers_reset_look') === 1);
+      await until(page, () => document.querySelectorAll('.we-reset[aria-disabled]').length === 2);
+      assert.equal(await field(page, 'Mirrored').isChecked(), false);
+      // The same while a text is typed.
+      await field(page, 'Greeting').pressSequentially('!');
+      assert.equal(await off(0), null);
+      await reset(0).click();
+      await until(page, () => app.count('wallpapers_reset_look') === 2);
+      await until(page, () => document.querySelectorAll('.we-reset[aria-disabled]').length === 2);
+      assert.equal(await field(page, 'Greeting').inputValue(), 'Hello');
+    });
+
+    test('the colored part of a slider goes back with it', async (t) => {
+      // Without the look at all sliders now and then that finds it some time later.
+      const page = await edit(t, (w) => { w.looks[RAIN] = { own: { amount: 1.5 }, picture: {} }; }, { early: () => { window.setInterval = () => 0; } });
+      const fill = () => field(page, 'Amount').evaluate((i) => i.style.getPropertyValue('--fill'));
+      assert.equal(await fill(), '75%');
+      await page.locator(`${PANEL} .we-reset`).first().click();
+      await until(page, () => document.querySelector('.we-reset').getAttribute('aria-disabled') === 'true');
+      assert.equal(await fill(), '25%');
+    });
+
+    test('the sliders of the picture go as far as the app lets them', async (t) => {
+      const page = await edit(t, null, {}, 'Neon Street');
+      const names = ['Brightness', 'Contrast', 'Saturation', 'Hue', 'Gamma', 'Speed'], ends = [];
+      for (const name of names) ends.push(await field(page, name).evaluate((i) => [+i.min, +i.max]));
+      assert.deepEqual(ends, [[0, 2], [0, 2], [0, 2], [-180, 180], [0.25, 2.5], [0.25, 2]]);
+      let sent = 0;
+      for (const name of names) for (const key of ['Home', 'End']) {
+        await field(page, name).press(key);
+        await until(page, (n) => app.count('wallpapers_set_look') === n, ++sent);
+      }
+      await page.waitForTimeout(50);
+      assert.equal(await page.evaluate(() => weSaid.classList.contains('err')), false);
+      assert.deepEqual(await page.evaluate(() => Object.values(app.data.wallpapers.looks)[0].picture), { brightness: 2, contrast: 2, saturation: 2, hue: 180, gamma: 2.5, speed: 2 });
+    });
+
+    test('a text of several lines keeps them', async (t) => {
+      const page = await edit(t, made([{ key: 'poem', label: 'Poem', kind: 'text', default: 'one\r\ntwo' }, { key: 'name', label: 'Name', kind: 'text', default: 'Ann' }]));
+      assert.deepEqual([await field(page, 'Poem').inputValue(), await field(page, 'Name').evaluate((i) => i.type)], ['one\ntwo', 'text']);
+      await field(page, 'Poem').press('Control+End');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type('three');
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      assert.deepEqual((await changes(page))[0].change, { own: { poem: 'one\ntwo\nthree' } });
+    });
+
     test('labels, lists and texts of strangers are text, whatever their names are', async (t) => {
       const evil = '"><img src=x onerror="window.hit=1"><b>', long = 'W'.repeat(200), KEY = '__proto__" \'] #\n\u202e';
       const own = [
@@ -3956,6 +4054,52 @@ describe('wallpapers', () => {
       await until(page, () => $('#wpMsg').textContent === 'Forest Rain: The disk is full.');
     });
 
+    test('a refused value goes back also if the settings can not be read any more', async (t) => {
+      const page = await edit(t, made(ONE_OF_EACH));
+      await page.evaluate(() => { app.rejects.wallpapers_set_look = app.rejects.wallpapers_look = 'It is gone.'; });
+      await field(page, 'Rain').locator('+ span').click();
+      await field(page, 'Style').selectOption('2');
+      await field(page, 'Sky').evaluate((i) => { i.value = '#ff0000'; i.dispatchEvent(new Event('input', { bubbles: true })); });
+      await until(page, () => app.count('wallpapers_look') === 4);
+      await page.waitForTimeout(50);
+      assert.deepEqual([await field(page, 'Rain').isChecked(), await field(page, 'Style').inputValue(), await field(page, 'Sky').inputValue()], [true, '1', '#336699']);
+      assert.equal(await said(page), 'It is gone.');
+    });
+
+    test('a control sends to its own wallpaper, whatever is in the panel', async (t) => {
+      const page = await edit(t);
+      await page.evaluate(() => { window.old = document.querySelector('#wpEdit input[type=color]'); window.late = (v) => { old.value = v; old.dispatchEvent(new Event('input')); }; });
+      await button(page, 'Star Clock').click();
+      await titleIs(page, 'Star Clock');
+      await page.evaluate(() => late('#ff0000'));
+      await page.click('#weClose');
+      await page.evaluate(() => late('#00ff00'));
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      assert.deepEqual(await changes(page), ['#ff0000', '#00ff00'].map((schemecolor) => ({ path: RAIN, change: { own: { schemecolor } } })));
+    });
+
+    test('taking one out of the list says nothing of a change that came too late', async (t) => {
+      const page = await edit(t, null, {}, 'Holiday & sea');
+      await page.evaluate(() => app.hold('wallpapers_set_look'));
+      await field(page, 'Mirrored').locator('+ span').click();
+      await card(page, 'Holiday & sea').locator('.wp-remove').click();
+      const good = 'Holiday & sea is off the list. The file is still on your disk.';
+      await until(page, (w) => $('#wpMsg').textContent === w, good);
+      await page.evaluate(() => app.release('wallpapers_set_look'));
+      await page.waitForTimeout(100);
+      assert.equal(await text(page, '#wpMsg'), good);
+    });
+
+    test('a long reason leaves room for the settings', async (t) => {
+      const page = await edit(t, plays(RAIN), { viewport: { width: 760, height: 600 } });
+      const why = 'It broke badly. '.repeat(18).trim();
+      await state(page, 'failed', why);
+      await saidIs(page, 'Failed: ' + why);
+      const [top, panel] = [await page.locator('.we-top').boundingBox(), await page.locator(PANEL).boundingBox()];
+      assert.ok(top.height <= 125, `${top.height} of ${panel.height}`);
+      assert.equal(await page.getAttribute('#weSaid', 'title'), 'Failed: ' + why);
+    });
+
     test('settings that can not be read are said', async (t) => {
       const page = await tab(t);
       await page.evaluate(() => { app.rejects.wallpapers_look = 'It broke.'; });
@@ -4011,11 +4155,69 @@ describe('wallpapers', () => {
       await saidIs(page, 'Playing');
       // A value that is the same after all starts nothing.
       await field(page, 'Mirrored').evaluate((i) => i.dispatchEvent(new Event('change', { bubbles: true })));
-      await saidIs(page, APPLIES);
+      await until(page, () => app.count('wallpapers_set_look') === 4);
       await saidIs(page, 'Playing');
       // One that fails by itself isn't blamed on a change.
       await state(page, 'failed', 'It broke.');
       await saidIs(page, 'Failed: It broke.');
+    });
+
+    test('a failure is put down to the change however late the app starts it', async (t) => {
+      const page = await edit(t, plays(RAIN));
+      await page.evaluate(() => { app.slow = true; });
+      await field(page, 'Fit').selectOption('stretch');
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      await saidIs(page, 'Playing'); // nothing more was heard of it
+      await page.evaluate(() => app.follow());
+      await saidIs(page, 'Starting it with your change\u2026');
+      await page.waitForTimeout(1700);
+      assert.equal(await said(page), 'Starting it with your change\u2026');
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, 'It couldn\u2019t be started with this change: It broke.');
+      // Back to what played before is a change as well.
+      await field(page, 'Fit').selectOption('fill');
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      await page.waitForTimeout(1700);
+      await page.evaluate(() => app.follow());
+      await saidIs(page, 'Starting it with your change\u2026');
+      await state(page, 'playing');
+      await saidIs(page, 'Playing');
+      await state(page, 'waiting');
+      await saidIs(page, 'Starting\u2026');
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, 'Failed: It broke.');
+    });
+
+    test('with two monitors it says which one failed', async (t) => {
+      const page = await withTwo(t, plays(RAIN));
+      await page.click(NOW);
+      await drawn(page);
+      await field(page, 'Mirrored').locator('+ span').click();
+      await until(page, () => app.count('wallpapers_set_look') === 1);
+      await page.waitForTimeout(50);
+      await state(page, 'playing', null, LEFT.id);
+      await state(page, 'failed', 'It broke.', RIGHT.id);
+      await saidIs(page, 'On DELL U2720Q 2 it couldn\u2019t be started with this change: It broke.');
+      await state(page, 'failed', 'It broke.', LEFT.id);
+      await saidIs(page, 'It couldn\u2019t be started with this change: It broke.');
+      await state(page, 'playing', null, RIGHT.id);
+      await saidIs(page, 'On DELL U2720Q 1 it couldn\u2019t be started with this change: It broke.');
+      await state(page, 'playing');
+      await saidIs(page, 'Playing');
+      await state(page, 'failed', 'It broke.', RIGHT.id);
+      await saidIs(page, 'Failed on DELL U2720Q 2: It broke.');
+    });
+
+    test('a monitor that is not connected says nothing of how it is', async (t) => {
+      const page = await edit(t, (w) => {
+        w.choice.monitors[RIGHT.id] = RAIN;
+        w.status.monitors[RIGHT.id] = { path: RAIN, state: 'waiting', error: null };
+      });
+      assert.equal(await said(page), 'Not playing now. What you change is there when it plays.');
+      await play(page, 'Forest Rain');
+      await saidIs(page, 'Starting\u2026');
+      await state(page, 'playing', null, LEFT.id);
+      await saidIs(page, 'Playing');
     });
 
     test('it goes along with the wallpaper that plays', async (t) => {
@@ -4151,6 +4353,46 @@ describe('wallpapers', () => {
       assert.deepEqual(await reach(), [true, false, false]);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'wpEdit');
     });
+
+    test('it lies over the cards exactly where they are out of reach', async (t) => {
+      const page = await edit(t, null, { viewport: { width: 1241, height: 800 } });
+      for (const [width, over] of [[1241, false], [1240, true], [1001, true], [1000, true], [1241, false]]) {
+        await page.setViewportSize({ width, height: 800 });
+        await until(page, (o) => !!wpGrid.closest('[inert]') === o, over);
+        assert.equal(await page.evaluate(() => getComputedStyle(wpEdit).position === 'absolute'), over, String(width));
+      }
+    });
+
+    for (const [which, id] of [['mine', '#wp'], ['browse', '#wb']]) {
+      test(`"Filters" takes the place of the panel that lies over them: ${which}`, async (t) => {
+        const page = await tab(t, plays(RAIN), { viewport: { width: 1100, height: 800 } });
+        if (which === 'browse') await view(page, which);
+        const now = () => page.evaluate((x) => {
+          const [side, fold] = ['Side', 'Fold'].map((name) => document.querySelector(x + name));
+          return [!wpEdit.hidden, !side.hidden && !side.closest('[inert]'), fold.getAttribute('aria-expanded'), document.activeElement === fold];
+        }, id);
+        const open = async () => { await page.click(NOW); await drawn(page); };
+        assert.deepEqual(await now(), [false, true, 'true', false]);
+        await open();
+        assert.deepEqual(await now(), [true, false, 'false', false]);
+        await page.click(`${id}Fold`);
+        assert.deepEqual(await now(), [false, true, 'true', true]);
+        assert.equal(await count(page, 'settings_set'), 0); // they were never folded
+        await box(page, `${id}Side`, 'types', 'Video').click();
+        assert.ok(!(await ticked(page, `${id}Side`, 'types')).includes('Video'));
+        // Also if they were folded away before.
+        await page.click(`${id}Fold`);
+        assert.deepEqual(await now(), [false, false, 'false', true]);
+        await open();
+        await page.click(`${id}Fold`);
+        assert.deepEqual(await now(), [false, true, 'true', true]);
+        assert.ok(!JSON.stringify((await saved(page)).at(-1)).includes('folded'));
+        // Without a click there they are back when the panel goes.
+        await open();
+        await page.keyboard.press('Escape');
+        assert.deepEqual((await now()).slice(0, 3), [false, true, 'true']);
+      });
+    }
 
     test('it is there in Browse too, and closes with the view', async (t) => {
       const page = await tab(t, plays(RAIN), { viewport: { width: 760, height: 800 } });
