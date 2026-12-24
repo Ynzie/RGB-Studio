@@ -6,6 +6,8 @@ use rgb_core::settings::Shared;
 use rgb_core::wallpapers::choice::Choice;
 use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
 use rgb_core::wallpapers::look::{self, Adjustable, Look};
+#[cfg(any(windows, test))]
+use rgb_core::wallpapers::players::Place;
 use rgb_core::wallpapers::players::{Host, Monitor, Players};
 use rgb_core::wallpapers::workshop::{self, Finished};
 use serde_json::{json, Value};
@@ -626,26 +628,31 @@ fn short_name(id: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// The name of a player's log, and for the first place that of the monitor's folder.
-fn files_name(monitor: &str, place: usize) -> String {
-    let second = if place == 0 { "" } else { "-2" };
+/// The name of a monitor's first or second log, and also of its first or second folder
+/// for browsers.
+fn files_name(monitor: &str, which: usize) -> String {
+    let second = if which == 0 { "" } else { "-2" };
     format!("wallpaper-{}{second}", short_name(monitor))
 }
 
-/// Where the browser of a monitor's players keeps what web pages have stored, the
-/// same for both places, and where the player of this place has its settings.
+/// Where the player's browser keeps its files, and where the player has its settings.
+/// Those of both players are in the first folder.
 #[cfg(any(windows, test))]
-fn folders(all: &Path, monitor: &str, place: usize) -> (PathBuf, PathBuf) {
-    let browser = all.join(files_name(monitor, 0));
-    let own = browser.join(if place == 0 { "player" } else { "player-2" });
-    (browser, own)
+fn folders(all: &Path, monitor: &str, place: Place) -> (PathBuf, PathBuf) {
+    let own = if place.files == 0 {
+        "player"
+    } else {
+        "player-2"
+    };
+    let browser = all.join(files_name(monitor, place.browser));
+    (browser, all.join(files_name(monitor, 0)).join(own))
 }
 
 #[cfg(any(windows, test))]
-fn make_ready(all: &Path, monitor: &str, place: usize, settings: &str) -> std::io::Result<()> {
-    // Some builds, none of them released, had a second folder for browsers.
-    let _ = std::fs::remove_dir_all(all.join(files_name(monitor, 1)));
-    write_settings(&folders(all, monitor, place).1, settings)
+fn make_ready(all: &Path, monitor: &str, place: Place, settings: &str) -> std::io::Result<()> {
+    let (browser, own) = folders(all, monitor, place);
+    write_settings(&own, settings)?;
+    std::fs::create_dir_all(browser)
 }
 
 /// Puts them where the player looks for them. Anew before each start, so that
@@ -842,7 +849,7 @@ mod this_pc {
         async fn start(
             &self,
             monitor: &str,
-            place: usize,
+            place: Place,
             orders: Orders,
         ) -> Result<Box<dyn Player>, HostError> {
             let (shared, paths, job) = (self.shared.clone(), self.paths.clone(), self.job.clone());
@@ -917,7 +924,7 @@ mod this_pc {
 
     fn start(
         monitor: &str,
-        place: usize,
+        place: Place,
         Orders { args, settings }: &Orders,
         shared: &Shared,
         paths: &Paths,
@@ -926,8 +933,7 @@ mod this_pc {
         let player = paths.bundled(PLAYER);
         let player = player.ok_or(HostError::Failed(MISSING.into()))?;
         // Players with the same folder would share one browser, which ends with
-        // the player that has started it. A monitor's players have one folder, but
-        // never two browsers at a time. The settings of a frame-rust of the user's
+        // the player that has started it. The settings of a frame-rust of the user's
         // own are where all programs keep theirs, so ours gets another such place.
         let all = desktop_user::local_app_data()?.join("rgb-studio");
         let (browser, own) = folders(&all, monitor, place);
@@ -940,7 +946,7 @@ mod this_pc {
             ("WEBVIEW2_USER_DATA_FOLDER".into(), browser.into()),
             ("APPDATA".into(), own.into()),
         ];
-        let name = files_name(monitor, place);
+        let name = files_name(monitor, place.files);
         let log = shared.store.dir.join(format!("{name}.log"));
         let started = desktop_user::start(&player, args, &env, Some(&log), job)?;
         if let Some(e) = &started.log_error {
@@ -1255,14 +1261,15 @@ mod this_pc {
             let dir = TestDir::new();
             let pc = pc(&dir);
             assert!(!pc.installed());
-            match pc.start("a", 0, Orders::default()).await {
+            match pc.start("a", Place::default(), Orders::default()).await {
                 Err(HostError::Failed(why)) => assert_eq!(why, MISSING),
                 _ => panic!("it did start"),
             }
         }
 
-        fn files_of(monitor: &str) -> PathBuf {
-            folders(&crate::paths::local().join("rgb-studio"), monitor, 0).0
+        fn files_of(monitor: &str, which: usize) -> PathBuf {
+            let all = crate::paths::local().join("rgb-studio");
+            all.join(files_name(monitor, which))
         }
 
         /// Goes away with the test.
@@ -1289,8 +1296,8 @@ mod this_pc {
                 args: ["/d", "/c", say, READY_EVENT].map(OsString::from).into(),
                 ..Orders::default()
             };
-            let mut player = pc.start("c", 0, orders).await.unwrap();
-            let _files = Files(files_of("c"));
+            let mut player = pc.start("c", Place::default(), orders).await.unwrap();
+            let _files = Files(files_of("c", 0));
             let name = format!("{}.log", files_name("c", 0));
             let log = pc.shared.store.dir.join(name);
             let begin = std::time::Instant::now();
@@ -1318,25 +1325,31 @@ mod this_pc {
             assert!(pc.installed());
             let say = "cd /d %APPDATA%& type frame-rust\\settings.json& echo.& \
                        echo Error: %WEBVIEW2_USER_DATA_FOLDER%& exit 3";
-            let _files = ["a", "b"].map(|monitor| Files(files_of(monitor)));
-            for (monitor, place, settings) in [
-                ("a", 0, r#"{"longer": 1}"#),
-                ("a", 0, "{}"),
-                ("a", 1, "{}"),
-                ("b", 0, "{}"),
+            let _files =
+                [("a", 0), ("a", 1), ("b", 0)].map(|(id, which)| Files(files_of(id, which)));
+            for (monitor, (files, browser), settings) in [
+                ("a", (0, 0), r#"{"longer": 1}"#),
+                ("a", (0, 0), "{}"),
+                ("a", (1, 0), "{}"),
+                ("a", (0, 1), "{}"),
+                ("a", (1, 1), "{}"),
+                ("b", (0, 0), "{}"),
             ] {
                 let orders = Orders {
                     args: ["/d", "/c", say].map(OsString::from).into(),
                     settings: settings.into(),
                 };
-                let mut player = pc.start(monitor, place, orders).await.unwrap();
+                let mut player = pc
+                    .start(monitor, Place { files, browser }, orders)
+                    .await
+                    .unwrap();
                 let ended = timeout(Duration::from_secs(30), player.wait()).await;
                 assert_eq!(ended.unwrap(), Some(3));
-                let name = files_name(monitor, place);
+                let name = files_name(monitor, files);
                 let log = pc.shared.store.dir.join(format!("{name}.log"));
                 // Only of the last start.
                 let said = std::fs::read_to_string(&log).unwrap();
-                let line = files_of(monitor).display().to_string();
+                let line = files_of(monitor, browser).display().to_string();
                 let said: Vec<_> = said.lines().collect();
                 assert_eq!(said, [settings, &format!("Error: {line}")]);
                 assert_eq!(reason(&log), Some(line.clone()));
@@ -1404,7 +1417,7 @@ mod tests {
         async fn start(
             &self,
             monitor: &str,
-            _place: usize,
+            _place: Place,
             orders: Orders,
         ) -> Result<Box<dyn Player>, HostError> {
             *lock(&self.settings) = orders.settings;
@@ -2295,34 +2308,34 @@ mod tests {
     }
 
     #[test]
-    fn two_players_of_a_monitor_share_only_what_pages_have_stored() {
+    fn a_monitor_has_two_folders_for_browsers_and_two_for_settings() {
         let dir = TestDir::new();
         // What pages have stored up to 1.4 is there.
-        let first = format!("wallpaper-{}", short_name("a"));
-        assert_eq!(files_name("a", 0), first);
-        assert_eq!(files_name("a", 1), format!("{first}-2"));
-        let (browser, own) = folders(&dir.0, "a", 0);
-        assert_eq!(
-            (&browser, &own),
-            (&dir.0.join(&first), &browser.join("player"))
-        );
-        let (same, other) = folders(&dir.0, "a", 1);
-        assert_eq!((&same, &other), (&browser, &browser.join("player-2")));
-        assert_ne!(folders(&dir.0, "b", 0).0, browser);
+        let first = dir.0.join(format!("wallpaper-{}", short_name("a")));
+        let second = dir.0.join(format!("wallpaper-{}-2", short_name("a")));
+        let at = |files, browser| folders(&dir.0, "a", Place { files, browser });
+        assert_eq!(at(0, 0), (first.clone(), first.join("player")));
+        assert_eq!(at(1, 0), (first.clone(), first.join("player-2")));
+        assert_eq!(at(0, 1), (second.clone(), first.join("player")));
+        assert_eq!(at(1, 1), (second.clone(), first.join("player-2")));
+        assert_ne!(folders(&dir.0, "b", Place::default()).0, first);
 
-        // An unreleased build had another folder for the second one.
-        dir.file(&format!("{first}/EBWebView/stored"));
-        dir.file(&format!("{first}-2/EBWebView/stored"));
-        dir.file(&format!("{}-2/stored", files_name("b", 0)));
-        for (place, settings) in [(0, "{}"), (1, r#"{"a": 1}"#)] {
-            make_ready(&dir.0, "a", place, settings).unwrap();
+        // The second one is only made if it is used, and what is in both stays.
+        let ready = |files, browser, settings: &str| {
+            make_ready(&dir.0, "a", Place { files, browser }, settings).unwrap();
+            let own = at(files, browser).1.join("frame-rust/settings.json");
+            assert_eq!(fs::read_to_string(own).unwrap(), settings);
+        };
+        ready(1, 0, "{}");
+        assert!(first.exists() && !second.exists());
+        ready(0, 1, r#"{"a": 1}"#);
+        assert!(second.exists());
+        for folder in [&first, &second] {
+            fs::write(folder.join("stored"), "x").unwrap();
         }
-        let read = |own: &Path| fs::read_to_string(own.join("frame-rust/settings.json"));
-        assert_eq!(read(&own).unwrap(), "{}");
-        assert_eq!(read(&other).unwrap(), r#"{"a": 1}"#);
-        assert!(browser.join("EBWebView/stored").exists());
-        assert!(!dir.0.join(format!("{first}-2")).exists());
-        assert!(dir.0.join(format!("{}-2", files_name("b", 0))).exists());
+        ready(0, 0, "{}");
+        ready(1, 1, "{}");
+        assert!(first.join("stored").exists() && second.join("stored").exists());
     }
 
     #[test]

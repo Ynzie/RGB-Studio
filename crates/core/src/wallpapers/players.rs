@@ -5,7 +5,7 @@
 //! the keepers what is wanted; each starts and ends its player by itself, so that
 //! none is ever forgotten or doubled. There are two on a monitor only while one
 //! replaces another: the old one goes on until the next one's first picture, unless
-//! both need the monitor's browser or it is to be silent.
+//! a web page needs the folder of its browser or it is to be silent.
 
 use super::choice::{self, Choice};
 use super::library::{is_gif, look_at, same_item, Kind, Wallpaper, UNSUPPORTED};
@@ -80,16 +80,25 @@ pub trait Host: Send + Sync {
     fn monitors(&self) -> Vec<Monitor>;
     /// Wallpaper Engine's `assets`, asked before each start.
     fn engine(&self) -> Option<PathBuf>;
-    /// `monitor`: its lasting id. `place`: 0 or 1. While one player replaces another,
-    /// both run, each at a place of its own, but never two with a browser. The host
-    /// keeps a log and settings for each place, and one folder for the browsers of a
-    /// monitor. Never dropped halfway, so it has to return at some time.
+    /// `monitor`: its lasting id. Never dropped halfway, so it has to return at some
+    /// time.
     async fn start(
         &self,
         monitor: &str,
-        place: usize,
+        place: Place,
         orders: Orders,
     ) -> Result<Box<dyn Player>, HostError>;
+}
+
+/// What a player has to itself. While one replaces another both run, so a monitor has
+/// two of each, 0 and 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Place {
+    /// Its log and its settings. The players take turns.
+    pub files: usize,
+    /// The folder of its browser, if it has one. Web pages always have the first: what
+    /// they have stored must be there again after each change.
+    pub browser: usize,
 }
 
 /// What a player is told.
@@ -528,19 +537,20 @@ struct Keeper {
     old: Option<Old>,
     /// The device, as long as there is a player on it: `old`, the next one or both.
     taken: Option<Taken>,
-    /// By the place: nothing is started there before this, whatever it is and
+    /// By `Place::files`: nothing is started there before this, whatever it is and
     /// whatever device the monitor has by then: the last player's helpers may still
-    /// be there. Without an old one that goes on, it is the same for both places.
+    /// be there. Without an old one that goes on, it is the same for both. The folder
+    /// of a browser is free by then too: the last one that ended had these files.
     free: [Instant; 2],
 }
 
 /// A player that isn't what is wanted any more.
 struct Old {
     player: Box<dyn Player>,
-    place: usize,
+    place: Place,
     path: PathBuf,
     heard: bool,
-    browser: bool,
+    has_browser: bool,
 }
 
 /// While a monitor's device is taken. When this is dropped, it is given back for a
@@ -636,12 +646,18 @@ impl Keeper {
         }
     }
 
-    fn has_ended(&mut self, place: usize, code: Option<i32>, how: &str) {
-        self.free[place] = Instant::now() + GAP;
+    fn has_ended(&mut self, place: Place, code: Option<i32>, how: &str) {
+        self.free[place.files] = Instant::now() + GAP;
         let device = self.taken.as_ref().map_or("", |taken| &taken.device);
         let code = code_text(code);
         let line = format!("wallpaper player on {device} {how} ({code})");
         self.players.log(&line);
+    }
+
+    /// The folder that the old one's browser has.
+    fn old_browser(&self) -> Option<usize> {
+        let old = self.old.as_ref().filter(|old| old.has_browser);
+        old.map(|old| old.place.browser)
     }
 
     /// The old one is heard and must not be any more: nothing is, or another monitor
@@ -711,8 +727,8 @@ impl Keeper {
         };
         let orders = orders(&seen, "", None, &wish.choice, false);
         let hidden = |orders: &Orders| orders.args.iter().any(|arg| arg == READY_EVENT);
-        let browser = |old: &Old| old.browser && has_browser(&seen.item);
-        if !orders.as_ref().is_some_and(hidden) || self.old.as_ref().is_some_and(browser) {
+        let page = seen.item.kind == Kind::Web;
+        if !orders.as_ref().is_some_and(hidden) || page && self.old_browser() == Some(0) {
             self.clear().await; // nothing can wait behind the old one
         }
         let playable = orders.is_some();
@@ -743,8 +759,11 @@ impl Keeper {
         }
         self.show(&wish, State::Waiting);
         // They take turns.
-        let place = self.old.as_ref().map_or(0, |old| 1 - old.place);
-        let next = self.attempt.next.max(self.free[place]);
+        let files = self.old.as_ref().map_or(0, |old| 1 - old.place.files);
+        let free = self.old_browser().map_or(0, |browser| 1 - browser);
+        let browser = if page { 0 } else { free };
+        let place = Place { files, browser };
+        let next = self.attempt.next.max(self.free[files]);
         if next > Instant::now() {
             return self.wait_until(next).await;
         }
@@ -781,7 +800,7 @@ impl Keeper {
     /// Starts the attempt's player on the device and stays with it until it has
     /// ended, or is the old one. The one before ends with its first picture, or with
     /// itself if there won't be one.
-    async fn play(&mut self, wish: &Wish, device: &str, place: usize, seen: &Seen) {
+    async fn play(&mut self, wish: &Wish, device: &str, place: Place, seen: &Seen) {
         let (players, item) = (self.players.clone(), &seen.item);
         let orders = wish.orders(seen, device);
         let orders = orders.unwrap_or_default(); // it was just looked at
@@ -884,7 +903,7 @@ impl Keeper {
                 place,
                 path: wish.path.clone(),
                 heard,
-                browser: has_browser(item),
+                has_browser: has_browser(item),
             });
             return;
         };
@@ -979,8 +998,7 @@ fn code_text(code: Option<i32>) -> String {
     code.map_or("no code".into(), |code| format!("code {code}"))
 }
 
-/// Those that a browser shows. What pages have stored must be there after each
-/// change, so a monitor has one folder for that, and two can't use it at a time.
+/// Those that a browser shows. Two of them can't use the same folder at a time.
 fn has_browser(item: &Wallpaper) -> bool {
     match item.kind {
         Kind::Web | Kind::Image => true,
@@ -1126,7 +1144,7 @@ mod tests {
     /// One player, from its start to its end.
     struct Life {
         monitor: String,
-        place: usize,
+        place: Place,
         device: String,
         args: Vec<String>,
         settings: String,
@@ -1271,7 +1289,7 @@ mod tests {
         async fn start(
             &self,
             monitor: &str,
-            place: usize,
+            place: Place,
             orders: Orders,
         ) -> Result<Box<dyn Player>, HostError> {
             let Orders { args, settings } = orders;
@@ -1284,28 +1302,30 @@ mod tests {
             let (running, over): (Vec<_>, Vec<_>) =
                 lives.iter().filter(near).partition(|l| l.runs());
             // Only one that hides its window may start beside another: the one it is to
-            // replace, which must be seen and be at another place. Nor may both have a
-            // browser.
+            // replace, which must be seen and have other files, also for its browser.
             let hidden = args.iter().any(|arg| arg == READY_EVENT);
+            let shares = |l: &Life| {
+                let both = opens_browser(&l.args) && opens_browser(&args);
+                let browser = both && l.place.browser == place.browser;
+                l.monitor == monitor && (l.place.files == place.files || browser)
+            };
+            if args[0] == "run-web" && place.browser != 0 {
+                lock(&self.wrong).push(format!("{monitor}: a page without what it has stored"));
+            }
             let replaced = |l: &Life| {
                 let seen = *l.stage.borrow() == Stage::Shown;
-                let both = opens_browser(&l.args) && opens_browser(&args);
-                let here = l.device == device && l.monitor == monitor && l.place != place;
-                hidden && seen && here && !both
+                let here = l.device == device && l.monitor == monitor;
+                hidden && seen && here && !shares(l)
             };
             if running.len() > 1 || running.iter().any(|l| !replaced(l)) {
                 let wrong = format!("{monitor} on {device} beside {}", running.len());
                 lock(&self.wrong).push(wrong);
             }
-            let same_place = |l: &Life| {
-                let both = opens_browser(&l.args) && opens_browser(&args);
-                l.monitor == monitor && (l.place == place || both)
-            };
             for life in over {
                 let gap = lock(&life.ended_at).unwrap().elapsed();
                 // An old one may end by itself just as the next one starts.
                 let known = running.is_empty() && *lock(&life.killed);
-                if gap < ms(500) && (known || same_place(life)) {
+                if gap < ms(500) && (known || shares(life)) {
                     let wrong = format!("{monitor} on {device} {gap:?} after the last one");
                     lock(&self.wrong).push(wrong);
                 }
@@ -3063,6 +3083,11 @@ mod tests {
 
     // ---------- one replaces another ----------
 
+    const FIRST: Place = Place {
+        files: 0,
+        browser: 0,
+    };
+
     #[tokio::test(start_paused = true)]
     async fn the_old_one_stays_until_the_next_one_shows_its_first_picture() {
         let rig = Rig::new(&["a"]);
@@ -3082,18 +3107,17 @@ mod tests {
             let path = path.clone();
             Box::new(move |c| drop(c.monitors.insert("a".into(), path)))
         };
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 10] = [
             ("fps", Box::new(|c| c.fps = 15)),
             ("mute", Box::new(|c| c.muted = false)),
             ("volume", Box::new(|c| c.volume = 80)),
             ("pause", Box::new(|c| c.pause = false)),
             ("look", Box::new(|c| c.change_look(&scene, |l| *l = look))),
             ("page", show(&page)),
-            ("Live2D", show(&cat)),
             ("picture", show(&sea)),
-            ("scene after a picture", show(&scene)),
             ("GIF", show(&waves)),
-            ("scene after a GIF", show(&scene)),
+            ("Live2D", show(&cat)),
+            ("scene", show(&scene)),
         ];
         let replaced = async |what: &str, old: Arc<Life>| {
             for _ in 0..2 {
@@ -3104,7 +3128,7 @@ mod tests {
                     (2, "waiting"),
                     "{what}"
                 );
-                assert_eq!(old.place + new.place, 1);
+                assert_eq!(old.place.files + new.place.files, 1);
                 sleep(secs(60)).await;
             }
             let new = rig.last("a");
@@ -3146,7 +3170,7 @@ mod tests {
         let [old, video] = rig.replace("a", &scene, &rig.file("rain.mp4")).await;
         let ended = lock(&old.ended_at).unwrap();
         assert_eq!((video.started - ended).as_millis() / 10, 50);
-        assert_eq!((video.place, rig.running()), (0, 1));
+        assert_eq!((video.place, rig.running()), (FIRST, 1));
 
         // A video itself can wait for the next one.
         video.stage.send_replace(Stage::Shown);
@@ -3158,72 +3182,114 @@ mod tests {
         assert_eq!((video.runs(), rig.state("a").as_str()), (false, "playing"));
     }
 
-    /// What a page has stored must be there after each change, so a monitor has one
-    /// folder for browsers. Pictures and GIFs are shown by one too.
+    /// A page always has the first folder, where it finds what it has stored. Pictures
+    /// and GIFs are shown by a browser too, but store nothing: they get the one that is
+    /// free. The fake host tells of two that share one, also if the second comes too
+    /// soon.
     #[tokio::test(start_paused = true)]
-    async fn before_a_browser_the_one_before_it_ends() {
+    async fn only_a_page_ends_the_browser_before_it() {
+        let rig = Rig::new(&["a"]);
+        *lock(&rig.host.dying) = ms(300);
+        let page = rig.item("1", "web", "a.html");
+        let other = rig.item("2", "web", "b.html");
+        let scene = rig.item("3", "scene", "scene.pkg");
+        let picture = |name: &str| rig.file(&format!("{name}.png"));
+        let (sea, sky) = (picture("sea"), picture("sky"));
+        let waves = rig.file("waves.gif");
+        rig.pick("a", Some(&page));
+        rig.begin().await;
+        assert_eq!(rig.last("a").place, FIRST);
+        *lock(&rig.host.slow) = true;
+        // What comes next, whether the one before it stays, and which folder it gets.
+        let steps = [
+            ("page to page", &other, false, Some(0)),
+            ("page to picture", &sea, true, Some(1)),
+            ("picture in the second to page", &page, true, Some(0)),
+            ("page to scene", &scene, true, None),
+            ("scene to picture", &sea, true, Some(0)),
+            ("picture in the first to page", &page, false, Some(0)),
+            ("page to GIF", &waves, true, Some(1)),
+            ("GIF to scene", &scene, true, None),
+            ("scene to GIF", &waves, true, Some(0)),
+            ("GIF to picture", &sea, true, Some(1)),
+            ("picture to picture", &sky, true, Some(0)),
+            ("a second time", &sea, true, Some(1)),
+            ("a third time", &sky, true, Some(0)),
+            ("a fourth time", &sea, true, Some(1)),
+            ("to a page after all that", &other, true, Some(0)),
+        ];
+        for (what, path, stays, folder) in steps {
+            let old = rig.last("a");
+            rig.pick("a", Some(path));
+            rig.apply().await;
+            let new = rig.last("a");
+            assert_eq!((old.runs(), new.runs()), (stays, true), "{what}");
+            assert!(new.args[1].starts_with(path.to_str().unwrap()), "{what}");
+            assert_eq!(rig.state("a"), "waiting", "{what}");
+            if let Some(folder) = folder {
+                assert_eq!(new.place.browser, folder, "{what}");
+            }
+            if !stays {
+                let gap = new.started - lock(&old.ended_at).unwrap();
+                assert_eq!((gap.as_millis() / 10, new.place), (50, FIRST), "{what}");
+            }
+            new.stage.send_replace(Stage::Shown);
+            sleep(secs(1)).await;
+            assert_eq!((rig.running(), rig.state("a").as_str()), (1, "playing"));
+        }
+
+        // A changed one too.
+        let old = rig.last("a");
+        rig.change(|c| c.fps = 15).await;
+        assert!(!old.runs() && rig.last("a").place == FIRST);
+        rig.last("a").stage.send_replace(Stage::Shown);
+        rig.pick("a", Some(&sea));
+        rig.apply().await;
+        rig.last("a").stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
+        let old = rig.last("a");
+        rig.change(|c| c.pause = false).await;
+        assert!(old.runs() && rig.last("a").place.browser == 1 - old.place.browser);
+    }
+
+    /// Those that load and are changed again don't count: the folder is chosen by the
+    /// one that can be seen.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_is_chosen_by_the_one_that_stays() {
         let rig = Rig::new(&["a"]);
         *lock(&rig.host.dying) = ms(300);
         let (page, other) = (
             rig.item("1", "web", "a.html"),
             rig.item("2", "web", "b.html"),
         );
-        let (sea, waves) = (rig.file("sea.png"), rig.file("waves.gif"));
-        rig.pick("a", Some(&page));
-        rig.begin().await;
-        type Change<'a> = Box<dyn FnOnce(&mut Choice) + 'a>;
-        let show = |path: &PathBuf| -> Change {
-            let path = path.clone();
-            Box::new(move |c| drop(c.monitors.insert("a".into(), path)))
+        let scene = rig.item("3", "scene", "scene.pkg");
+        let (sea, sky) = (rig.file("sea.png"), rig.file("sky.png"));
+        let load = async |path: &PathBuf| {
+            rig.pick("a", Some(path));
+            rig.apply().await;
+            rig.last("a")
         };
-        let changes: [(&str, Change); 6] = [
-            ("a page's FPS", Box::new(|c| c.fps = 15)),
-            ("another page", show(&other)),
-            ("a picture after a page", show(&sea)),
-            ("a GIF after a picture", show(&waves)),
-            ("a page after a GIF", show(&page)),
-            ("its FPS", Box::new(|c| c.fps = 60)),
-        ];
-        *lock(&rig.host.slow) = true;
-        for (what, change) in changes {
-            let old = rig.last("a");
-            rig.change(change).await;
-            let new = rig.last("a");
-            assert!(!old.runs() && new.runs(), "{what}");
-            let gap = new.started - lock(&old.ended_at).unwrap();
-            assert_eq!((gap.as_millis() / 10, new.place), (50, 0), "{what}");
-            assert_eq!((rig.running(), rig.state("a").as_str()), (1, "waiting"));
-            new.stage.send_replace(Stage::Shown);
-            sleep(ms(10)).await;
-            assert_eq!(rig.state("a"), "playing", "{what}");
+        // Over a scene, all have the first one, half a second after the last.
+        let [old, _] = rig.replace("a", &scene, &page).await;
+        for path in [&sea, &other, &sky, &page] {
+            assert_eq!(load(path).await.place.browser, 0);
+            assert!(old.runs() && rig.running() == 2);
         }
-
-        // A page waits behind a scene that loads. If a page is wanted after all, both
-        // of them end.
+        // Over a page, pictures have the second one.
+        rig.last("a").stage.send_replace(Stage::Shown);
+        sleep(secs(1)).await;
         let old = rig.last("a");
-        rig.pick("a", Some(&rig.item("3", "scene", "scene.pkg")));
-        rig.apply().await;
-        let scene = rig.last("a");
-        assert!(old.runs() && scene.runs() && rig.running() == 2);
+        for path in [&sea, &sky, &sea] {
+            assert_eq!(load(path).await.place.browser, 1);
+            assert!(old.runs() && rig.running() == 2);
+        }
+        // If a page is wanted after all, both of them end.
+        let loading = rig.last("a");
         rig.pick("a", Some(&other));
         rig.players.apply().await;
         sleep(secs(2)).await;
-        assert!(!old.runs() && !scene.runs() && rig.last("a").runs());
-
-        // And over a scene, each page that loads waits for the end of the last.
-        rig.last("a").stage.send_replace(Stage::Shown);
-        rig.pick("a", Some(&rig.item("3", "scene", "scene.pkg")));
-        rig.apply().await;
-        let scene = rig.last("a");
-        scene.stage.send_replace(Stage::Shown);
-        sleep(secs(1)).await;
-        for path in [&page, &sea, &other] {
-            let before = rig.last("a");
-            rig.pick("a", Some(path));
-            rig.apply().await;
-            assert!(scene.runs() && rig.last("a").runs() && rig.running() == 2);
-            assert_eq!(before.runs(), Arc::ptr_eq(&before, &scene));
-        }
+        assert!(!old.runs() && !loading.runs());
+        assert_eq!((rig.running(), rig.last("a").place), (1, FIRST));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3249,7 +3315,7 @@ mod tests {
             assert!(!old.runs(), "{way}");
             drop(answer);
             sleep(secs(1)).await;
-            assert_eq!((rig.running(), rig.last("a").place), (1, 0), "{way}");
+            assert_eq!((rig.running(), rig.last("a").place), (1, FIRST), "{way}");
 
             // While the next one loads: with sound, and without any of its own.
             let (page, sea) = (rig.item("2", "web", "a.html"), rig.file("sea.png"));
@@ -3325,7 +3391,7 @@ mod tests {
                     assert_eq!(rig.state("a"), "waiting", "{how}");
                     sleep(secs(3)).await;
                     let next = rig.last("a");
-                    assert_eq!((rig.running(), next.place), (1, 0), "{how}");
+                    assert_eq!((rig.running(), next.place), (1, FIRST), "{how}");
                     assert!(next.runs() && !old.runs(), "{how}");
                 }
             }
@@ -3386,7 +3452,7 @@ mod tests {
         assert_eq!((rig.running(), rig.state("a").as_str()), (0, "none"));
         rig.pick("a", Some(&one));
         rig.apply().await;
-        assert_eq!((rig.running(), rig.last("a").place), (1, 0));
+        assert_eq!((rig.running(), rig.last("a").place), (1, FIRST));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3431,7 +3497,7 @@ mod tests {
                 match how {
                     "another device" => {
                         assert!(last.runs() && last.device.ends_with('3'), "{when}");
-                        assert_eq!((rig.running(), last.place), (1, 0), "{when}");
+                        assert_eq!((rig.running(), last.place), (1, FIRST), "{when}");
                     }
                     "unplugged" => {
                         assert_eq!((rig.running(), rig.state("a").as_str()), (0, "waiting"))
@@ -3463,16 +3529,17 @@ mod tests {
         assert_eq!((with_stop.len(), without.len()), (24, 6));
         for order in with_stop.iter().chain(&without) {
             // At once, so that the keeper finds several together, or one by one: while
-            // it still ends a player, and after that. The last one is a picture, which
-            // can't start beside the page, or a cat, which can.
+            // it still ends a player, and after that. The last one is another page, which
+            // can't start beside this one, or a picture or a cat, which can.
             let pauses = [None, Some(ms(10)), Some(ms(300)), Some(ms(1500))];
-            for (pause, picture) in pauses.into_iter().flat_map(|p| [(p, true), (p, false)]) {
+            let nexts = ["page", "picture", "cat"];
+            for (pause, next) in pauses.iter().flat_map(|p| nexts.map(|next| (*p, next))) {
                 let rig = Rig::new(&["a"]);
                 let sea = rig.item("2", "scene", "scene.pkg");
-                let sky = if picture {
-                    rig.file("sky.png")
-                } else {
-                    rig.item("3", "live2d", "cat.model3.json")
+                let sky = match next {
+                    "page" => rig.item("3", "web", "b.html"),
+                    "picture" => rig.file("sky.png"),
+                    _ => rig.item("3", "live2d", "cat.model3.json"),
                 };
                 *lock(&rig.host.dying) = ms(100);
                 let [old, new] = rig
@@ -3497,7 +3564,7 @@ mod tests {
                         sleep(pause).await;
                     }
                 }
-                let case = format!("{order:?} {pause:?} {picture}");
+                let case = format!("{order:?} {pause:?} {next}");
                 if let Some(stop) = stop {
                     stop.await.unwrap();
                     assert_eq!(rig.running(), 0, "{case}");
@@ -3510,7 +3577,7 @@ mod tests {
                 sleep(secs(5)).await;
                 let last = rig.last("a");
                 assert!(
-                    last.runs() && last.args[1] == sky.to_str().unwrap(),
+                    last.runs() && last.args[1].starts_with(sky.to_str().unwrap()),
                     "{case}"
                 );
                 assert_eq!(rig.state("a"), "waiting", "{case}");
@@ -3539,6 +3606,7 @@ mod tests {
                 rig.file("rain.mp4"),
                 rig.file("sea.png"),
                 rig.item("5", "live2d", "cat.model3.json"),
+                rig.file("waves.gif"),
             ];
             let mut state = seed;
             let mut dice = |sides: u64| {
@@ -3560,7 +3628,7 @@ mod tests {
                 let player = lives.iter().rfind(|l| l.monitor == id);
                 match (dice(8), player) {
                     (0..=2, _) => {
-                        last[n] = dice(5) as usize;
+                        last[n] = dice(6) as usize;
                         rig.pick(id, Some(&items[last[n]]));
                     }
                     (3, _) => rig.set(|c| c.fps = [15, 30, 60][dice(3) as usize]),
