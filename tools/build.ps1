@@ -146,9 +146,13 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # The page is always built into the exe (custom-protocol in app\Cargo.toml).
-$build = @('build', '--release', '-p', 'rgb-studio', '-p', 'rgb-steam')
-if ($Target) { $build += '--target', $Target }
+$build = @('build', '--release', '-p', 'rgb-studio')
+# On its own, as only this one needs the switch: with it Microsoft's C runtime is a
+# part of the exe, because not every PC has it. For the app, Tauri sees to that.
+$helper = @('rustc', '--release', '-p', 'rgb-steam', '--bin', 'rgb-steam')
+if ($Target) { $build += '--target', $Target; $helper += '--target', $Target }
 Invoke-Tool cargo $build
+Invoke-Tool cargo ($helper + '--' + '-C' + 'target-feature=+crt-static')
 $metadata = (& cargo metadata --no-deps --format-version 1) -join '' | ConvertFrom-Json
 $out = $metadata.target_directory
 if ($Target) { $out = Join-Path $out $Target }

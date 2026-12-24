@@ -80,6 +80,19 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\update-lhm.ps1
       - name: Build the installer
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Installer
+      # This machine has Microsoft's C runtime, so nothing else here would notice.
+      - name: Look whether the helper for Steam needs what not every PC has
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $where = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $where -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $all = & $dumpbin /nologo /dependents 'dist\win-unpacked\resources\bin\rgb-steam.exe'
+          $needs = @($all | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' })
+          $needs
+          if ($needs -notcontains 'KERNEL32.dll') { throw "dumpbin didn't say what it needs" }
+          $extra = $needs -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)'
+          if ($extra) { throw "rgb-steam.exe needs $extra. See `$helper in tools\build.ps1." }
       - name: Its checksum and the sizes
         shell: powershell
         run: |
