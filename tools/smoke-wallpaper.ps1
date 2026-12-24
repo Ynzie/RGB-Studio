@@ -541,6 +541,7 @@ function Wait-FirstPicture($before) {
 # one's is looked at first: if neither was visible, there was nothing on the desktop.
 function Watch-Replaced([int]$before) {
   $old = Get-WallpaperWindow $before
+  if (-not $old) { $old = [IntPtr]::Zero } # it has ended already
   $both = 0; $neither = 0; $most = 1; $shown = $false
   $end = (Get-Date).AddSeconds(40)
   while (-not $shown -and (Get-Date) -lt $end) {

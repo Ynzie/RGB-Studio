@@ -163,16 +163,20 @@ public static class Screens {
     if (-not $screens) { throw 'Windows tells of none' }
     foreach ($screen in $screens) { W ('monitor ' + $screen) }
 } catch { W ('monitors: unknown, ' + ($_.Exception.Message -replace '\s+', ' ')) }
-# The last start on each monitor, and which log it has. A Workshop item is told by
-# its number.
+# The last start on each monitor, and which log it has: that is told right before the
+# start, if there is one. A Workshop item is told by its number.
 $ud = Join-Path $env:APPDATA 'rgb-studio'
 $last = [ordered]@{}
 $logOf = @{}
 foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app.log') -ErrorAction SilentlyContinue) {
     if ($line -match '^\S+ log of the wallpaper player on (\S+): (\S+)$') { $logOf[$Matches[1]] = $Matches[2] }
-    elseif ($line -match '^(\S+) wallpaper player started on (\S+): (.+)$') { $last[$Matches[2]] = '{0}  at {1}' -f $Matches[3], $Matches[1] }
+    elseif ($line -match '^(\S+) wallpaper player started on (\S+): (.+)$') {
+        $monitor = $Matches[2]
+        $last[$monitor] = '{0}  at {1}{2}' -f $Matches[3], $Matches[1], $(if ($logOf[$monitor]) { ', see ' + $logOf[$monitor] })
+        $logOf.Remove($monitor)
+    }
 }
-foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}{2}' -f $monitor, $last[$monitor], $(if ($logOf[$monitor]) { ', see ' + $logOf[$monitor] })) }
+foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}' -f $monitor, $last[$monitor]) }
 # What a player has said of the card, of what it left out of a scene, and of trouble.
 # A monitor can have two logs: "last started" tells which is of the player that
 # runs, the other is of one before it. A monitor that is gone has old ones.
