@@ -151,20 +151,22 @@ jobs:
         with:
           name: for-the-tests
           path: built
-      - name: Get v1.1.1 from its release
+      - name: Get v1.1.1 and v1.4.1 from their releases
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          $from = 'https://github.com/Ynzie/RGB-Studio/releases/download/v1.1.1/RGB-Studio-Setup.exe'
-          mkdir old | Out-Null
-          foreach ($end in '', '.sha256') { Invoke-WebRequest "$from$end" -OutFile "old\RGB-Studio-Setup.exe$end" -UseBasicParsing }
-          $expected = (Get-Content old\RGB-Studio-Setup.exe.sha256 -Raw).Substring(0, 64)
-          $have = (Get-FileHash old\RGB-Studio-Setup.exe -Algorithm SHA256).Hash
-          if ($have -ne $expected) { throw "v1.1.1's setup is $have, not $expected" }
-          "v1.1.1's setup matches its checksum: $expected"
-      - name: Update from v1.1.1
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old old\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built -Out results
+          foreach ($one in 'v1.1.1', 'v1.4.1') {
+            $from = "https://github.com/Ynzie/RGB-Studio/releases/download/$one/RGB-Studio-Setup.exe"
+            mkdir $one | Out-Null
+            foreach ($end in '', '.sha256') { Invoke-WebRequest "$from$end" -OutFile "$one\RGB-Studio-Setup.exe$end" -UseBasicParsing }
+            $expected = (Get-Content $one\RGB-Studio-Setup.exe.sha256 -Raw).Substring(0, 64)
+            $have = (Get-FileHash $one\RGB-Studio-Setup.exe -Algorithm SHA256).Hash
+            if ($have -ne $expected) { throw "$one's setup is $have, not $expected" }
+            "$one's setup matches its checksum: $expected"
+          }
+      - name: Update from v1.1.1 and v1.4.1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 -Old v1.1.1\RGB-Studio-Setup.exe -Last v1.4.1\RGB-Studio-Setup.exe -New new\RGB-Studio-Setup.exe -Files built -Out results
       - name: Keep the logs and pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -215,8 +217,11 @@ jobs:
         with:
           name: TEST-BUILD-never-install-or-share
           path: test-build
+      # Only for this test: it says what Steam would say, and nothing that is shipped has it.
+      - name: Make a library that plays Steam
+        run: mkdir steam && rustc --crate-type cdylib --edition 2021 -o steam\steam_api64.dll crates\steam-helper\tests\made-up-steam\steam_api64.rs
       - name: Play wallpapers
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 -New new\RGB-Studio-Setup.exe -Smoke test-build\rgb-studio.exe -Out results
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 -New new\RGB-Studio-Setup.exe -Smoke test-build\rgb-studio.exe -SteamDll steam\steam_api64.dll -Out results
       - name: Keep the logs and pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

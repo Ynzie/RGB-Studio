@@ -4,7 +4,8 @@
 # CI is "true".
 #
 #   powershell -ExecutionPolicy Bypass -File tools\smoke-wallpaper.ps1 `
-#     -New <new setup> -Smoke <rgb-studio.exe made with --features smoke-test> -Out <folder for pictures and logs>
+#     -New <new setup> -Smoke <rgb-studio.exe made with --features smoke-test> `
+#     -SteamDll <the made-up steam_api64.dll of crates\steam-helper\tests> -Out <folder for pictures and logs>
 #
 # The app's exe is replaced by the one of the test build (app\src\smoke.rs), which
 # has a debugging port, unloads the page after 20 seconds instead of 10 minutes,
@@ -12,10 +13,12 @@
 #
 # Steam and all wallpapers are made up here, but for the list in Browse Workshop,
 # which is Steam's own. The scene is one plain layer, which needs nothing of
-# Wallpaper Engine; real scenes can't be tried here.
+# Wallpaper Engine; real scenes can't be tried here. Nor can a real subscription: the
+# made-up library only says what Steam would say.
 param(
   [Parameter(Mandatory)][string]$New,
   [Parameter(Mandatory)][string]$Smoke,
+  [Parameter(Mandatory)][string]$SteamDll,
   [Parameter(Mandatory)][string]$Out
 )
 if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (CI is not "true").' }
@@ -24,6 +27,7 @@ if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (
 
 $New = (Resolve-Path $New).Path
 $Smoke = (Resolve-Path $Smoke).Path
+$SteamDll = (Resolve-Path $SteamDll).Path
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $exe = Join-Path $ownFolder 'RGB Studio.exe'
 $browsers = Join-Path $env:LOCALAPPDATA 'rgb-studio'
@@ -53,6 +57,16 @@ $colors = @{
   scene   = [Drawing.Color]::FromArgb(130, 60, 200)
   steam   = [Drawing.Color]::FromArgb(200, 40, 40)
 }
+# A page with one setting, for its color.
+$shadePage = @'
+<!doctype html><meta charset="utf-8"><title>Smoke</title><body style="margin:0;background:#fff"><script>
+window.wallpaperPropertyListener = { applyUserProperties(changed) {
+  if (!changed.shade) return;
+  const parts = changed.shade.value.split(' ').map((part) => Math.round(part * 255));
+  document.body.style.background = `rgb(${parts})`;
+} };
+</script>
+'@
 # As Wallpaper Engine has a color in its files.
 function Get-Parts($color) { ($color.R, $color.G, $color.B | ForEach-Object { ($_ / 255).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }) -join ' ' }
 
@@ -75,22 +89,16 @@ function New-Library {
   $folder = New-WorkshopItem $library '1002' @{ title = 'Smoke Page'; type = 'web'; file = 'index.html'; preview = 'preview.png'
     general = @{ properties = @{ shade = @{ type = 'color'; text = 'Shade'; order = 1; value = (Get-Parts $colors.web) } } } }
   New-Picture (Join-Path $folder 'preview.png') $colors.web 96 64
-  Write-Text (Join-Path $folder 'index.html') @'
-<!doctype html><meta charset="utf-8"><title>Smoke</title><body style="margin:0;background:#fff"><script>
-window.wallpaperPropertyListener = { applyUserProperties(changed) {
-  if (!changed.shade) return;
-  const parts = changed.shade.value.split(' ').map((part) => Math.round(part * 255));
-  document.body.style.background = `rgb(${parts})`;
-} };
-</script>
-'@
+  Write-Text (Join-Path $folder 'index.html') $shadePage
   # In another library than what it is based on.
   [void](New-WorkshopItem $steam '1003' @{ title = 'Smoke Preset'; dependency = '1002'; preset = @{ shade = (Get-Parts $colors.preset) } })
 
-  $folder = New-WorkshopItem $library '1004' @{ title = 'Smoke Scene'; type = 'scene'; file = 'scene.json' }
+  # Its color is a setting as well.
+  $folder = New-WorkshopItem $library '1004' @{ title = 'Smoke Scene'; type = 'scene'; file = 'scene.json'
+    general = @{ properties = @{ tint = @{ type = 'color'; text = 'Tint'; order = 1; value = (Get-Parts $colors.scene) } } } }
   Write-Text (Join-Path $folder 'scene.json') (@{
     general = @{ orthogonalprojection = @{ width = 640; height = 480 }; clearcolor = '0 0 0' }
-    objects = @(@{ id = 1; name = 'All of it'; image = 'models/plain.json'; origin = '320 240 0'; size = '640 480'; color = (Get-Parts $colors.scene) })
+    objects = @(@{ id = 1; name = 'All of it'; image = 'models/plain.json'; origin = '320 240 0'; size = '640 480'; color = @{ user = 'tint'; value = (Get-Parts $colors.scene) } })
   } | ConvertTo-Json -Depth 6)
   Write-Text (Join-Path $folder 'models\plain.json') '{"material":"materials/plain.json"}'
   Write-Text (Join-Path $folder 'materials\plain.json') '{"passes":[{"shader":"genericimage2","textures":[]}]}'
@@ -164,6 +172,8 @@ function Select-Wallpaper($title) {
   Search-Tab $title
   $cards = @(Get-Cards)
   if ($cards.Count -ne 1) { throw "$($cards.Count) wallpapers match $title" }
+  # A card that has just come under the pointer takes no click for a moment.
+  Start-Sleep 1
   Push-Tab '.wp-card .wp-play'
 }
 # Waits until the tab says this of the only wallpaper.
@@ -187,6 +197,56 @@ function Watch-Tab {
 function Update-Library {
   Push-Tab '#wpRescan'
   [void](Wait-For 20 { (Invoke-Page $page "document.querySelector('#wpRescan').disabled") -eq 'false' })
+}
+
+# ---- The panel beside the list, where a wallpaper is changed ----
+function Read-Panel {
+  Invoke-Page $page @'
+(() => ({ open: !document.querySelector('#wpEdit').hidden, title: document.querySelector('#weTitle').textContent, said: document.querySelector('#weSaid').textContent,
+  settings: [...document.querySelectorAll('#weParts .we-one')].filter((one) => !one.hidden).map((one) => { const i = one.querySelector('input, select, textarea'); return { id: i.id, name: one.querySelector('label').textContent, value: i.type === 'checkbox' ? String(i.checked) : i.value }; }) }))()
+'@ | ConvertFrom-Json
+}
+function Get-PanelText { $now = Read-Panel; "$($now.title): $(($now.settings | ForEach-Object { "$($_.name) $($_.value)" }) -join ', '); it says: $($now.said)" }
+function Get-InPanel($name) { @((Read-Panel).settings | Where-Object { $_.name -eq $name })[0].value }
+# With the button beside what plays.
+function Open-Panel($title) {
+  Push-Tab '.wp-now-row .we-open'
+  if (-not (Wait-For 10 { $now = Read-Panel; $now.open -and $now.title -eq $title -and @($now.settings).Count })) { throw "the panel doesn't show ${title}: $(Get-PanelText)" }
+}
+# What the player finds where it looks for its own settings: the app writes them anew
+# before each start. Of two players' it is the newest.
+function Get-PlayerSettings {
+  $file = Get-ChildItem "$browsers\wallpaper-*\player*\frame-rust\settings.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+  if ($file) { [IO.File]::ReadAllText($file.FullName) }
+}
+# Does something in the page that starts the one player anew, and waits for the next.
+function Test-Anew($what, $title, [scriptblock]$change) {
+  $before = @(Get-Player | ForEach-Object { $_.Id })
+  & $change
+  $now = Wait-For 40 { Get-Player | Where-Object { $_.Id -notin $before -and (Get-WallpaperWindow $_.Id) } }
+  $on = Wait-State $title 'on'
+  Check "${what}: it is started anew" ($on -and $now -and @($now).Count -eq 1) "process $before, then $($now.Id), $(Read-Rows)"
+}
+# As the user's hand does it: the page hears of each step, and then that the hand is off.
+function Set-InPanel($what, $title, $name, $value) {
+  $id = @((Read-Panel).settings | Where-Object { $_.name -eq $name })[0].id
+  if (-not $id) { throw "the panel has no setting $name. $(Get-PanelText)" }
+  Test-Anew $what $title { [void](Invoke-Page $page "(() => { const i = document.querySelector('#$id'); i.value = '$value'; for (const what of ['input', 'change']) i.dispatchEvent(new Event(what, { bubbles: true })); })()") }
+  Check "${what}: the panel has it, and says that it plays" (Wait-For 10 { (Get-InPanel $name) -eq $value -and (Read-Panel).said -eq 'Playing' }) (Get-PanelText)
+}
+# `part` is "own" or "picture".
+function Reset-InPanel($what, $title, $part) { Test-Anew $what $title { Push-Tab ".we-reset[data-part=`"$part`"]" } }
+function Close-Panel {
+  Push-Tab '#weClose'
+  if (-not (Wait-For 5 { -not (Read-Panel).open })) { throw 'the panel stays open' }
+}
+# Ends the app the hard way and starts it anew.
+function Restart-App {
+  Close-Page $page
+  $global:page = $null
+  Stop-Process -Id $app.ProcessId -Force
+  [void](Wait-For 20 { -not (Get-Player) -and -not (Get-App) })
+  Open-App
 }
 
 # ---- Browse Workshop ----
@@ -236,7 +296,7 @@ function Watch-Answers {
   all.browse = async (query) => {
     const start = performance.now(), r = await browse(query);
     for (const one of r.items || []) window.smokePictures[one.id] = one.picture;
-    window.smokeAnswers.push({ search: query.search, page: query.page, ok: r.ok, error: r.error || '', unreadable: !!r.unreadable, items: (r.items || []).length, pages: r.pages, count: r.count, ms: Math.round(performance.now() - start) });
+    window.smokeAnswers.push({ search: query.search, page: query.page, ok: r.ok, error: r.error || '', unreadable: !!r.unreadable, items: (r.items || []).length, pages: r.pages, count: r.count, ms: Math.round(performance.now() - start), asked: JSON.stringify(query) });
     return r;
   };
 })()
@@ -284,13 +344,18 @@ function Wait-Answer($what, [int]$after) {
   Check "${what}: Steam's answer can be read" ($answer.ok -and $answer.items -gt 0) "$($answer.items) items, page $($answer.page) of $($answer.pages), $($answer.count) in all, after $($answer.ms) ms $($answer.error)"
   if ($answer.ok) { $answer }
 }
-# In place of Steam's list, so that the rest can be tried without it.
-function Use-MadeUpList {
-  [void](Invoke-Page $page @'
+# In place of Steam's list, so that the rest can be tried without it. The items have
+# three numbers from `first` on, and can be found by them.
+function Use-MadeUpList([int]$first = 1) {
+  [void](Invoke-Page $page (@'
 (() => { const items = [1, 2, 3].map((n) => ({ id: String(3000000000 + n), title: 'Made up ' + n, picture: null, kind: 'web', subscribers: n, size: 1048576, path: null }));
-  rgb.wallpapers.browse = async () => ({ ok: true, items, page: 1, pages: 1, count: 3 });
+  rgb.wallpapers.browse = async ({ search }) => {
+    const found = items.filter((one) => !/^\d+$/.test(search) || one.id === search), answer = { ok: true, page: 1, pages: 1, count: found.length };
+    window.smokeAnswers.push({ ...answer, search, items: found.length, ms: 0 });
+    return { ...answer, items: found };
+  };
 })()
-'@)
+'@).Replace('[1, 2, 3]', "[$($first..($first + 2) -join ', ')]"))
   Push-Tab '#wbFoot button'
   Check 'a made-up list is shown in its place' (Wait-For 10 { @((Read-Browse).ids).Count -eq 3 }) (Read-Browse).foot
 }
@@ -368,7 +433,38 @@ function Push-Card($id) {
   $card = "#wbGrid .wp-card[data-id=`"$id`"] .wp-play"
   # It takes no click for a moment after the last one.
   if (-not (Wait-For 10 { (Invoke-Page $page "document.querySelector('$card').getAttribute('aria-disabled')") -eq 'null' })) { throw "the card of $id is off" }
-  Push-Tab $card
+  Push-OnCard $id '.wp-play'
+}
+# It takes no click either for a moment after the page has made or moved it.
+function Push-OnCard($id, $selector) {
+  Start-Sleep 1
+  Push-Tab "#wbGrid .wp-card[data-id=`"$id`"] $selector"
+}
+# Has the page keep all that a card says from now on. Asked for it from here, some of
+# it would be gone again.
+function Watch-Card($id) {
+  [void](Invoke-Page $page @"
+(() => { const card = document.querySelector('#wbGrid .wp-card[data-id="$id"]'), said = window.smokeCard = [];
+  new MutationObserver(() => { const badge = card.querySelector('.wp-badge'), text = badge ? badge.textContent : ''; if (text !== said[said.length - 1]) said.push(text) }).observe(card, { childList: true, subtree: true, characterData: true });
+})()
+"@)
+}
+function Get-CardSaid { @(Invoke-Page $page 'window.smokeCard' | ConvertFrom-Json | ForEach-Object { $_ }) }
+# Opens the list, Steam's or in its place a made-up one, and gives the first items in it
+# that nobody has subscribed to.
+function Open-Browse($what, [int]$count) {
+  Watch-Answers
+  Show-View 'browse'
+  if (-not (Wait-Answer $what 0)) { Use-MadeUpList 4 }
+  $ids = @(Wait-For 10 { $free = @((Read-Browse).ids | Where-Object { (Get-Badge $_).badge -eq 'Subscribe' } | Select-Object -First $count); if ($free.Count -eq $count) { $free } })
+  if ($ids.Count -ne $count) { throw "there aren't $count wallpapers to try" }
+  $ids
+}
+# The errors in the page's console. A picture that Steam doesn't have any more is none
+# of ours.
+function Test-Console {
+  $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' -and $_ -notmatch '^error: Failed to load resource: .* https://(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)/' })
+  Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
 }
 # Clicks the desktop beside the window with the real mouse, and then its title bar.
 # Gives what the page has heard of that.
@@ -443,6 +539,55 @@ function Test-Icon($what) {
   Check $what ($menu -and $closed) "closed again: $closed; $state"
 }
 
+# Clicks "Quit RGB Studio" in it. Gives whether there was one to click.
+function Push-Quit {
+  $menu = Open-IconMenu
+  Check 'the icon''s menu is open' $menu (Get-MenuState)
+  if (-not $menu) {
+    Save-Screenshot (Join-Path $Out 'failed-tray.png')
+    [void](Close-IconMenu)
+    return $false
+  }
+  $at = [Desktop]::MenuPlace($menu, 'Quit RGB Studio')
+  if (-not $at) {
+    $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
+    $box = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
+    $at = [int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2)
+  }
+  [Native]::Click($at[0], $at[1])
+  $true
+}
+
+# ---- The helper that talks to Steam ----
+$helperFile = Join-Path $ownFolder 'resources\bin\rgb-steam.exe'
+$steamCalls = Join-Path $engine 'calls.txt'
+$steamDoes = Join-Path $engine 'does.txt'
+function Get-Helper { @(Get-CimInstance Win32_Process -Filter "Name = 'rgb-steam.exe'") }
+# What the made-up library was asked for.
+function Get-SteamCalls { @(if (Test-Path $steamCalls) { Get-Content $steamCalls }) }
+# As Steam does it at the end of a download: the files are there, and it says so.
+function Complete-Item($id, $project, $html) {
+  $folder = New-WorkshopItem $steam $id $project
+  if ($html) { Write-Text (Join-Path $folder 'index.html') $html }
+  Write-SteamItems (Get-ChildItem (Join-Path $steam $workshop) -Name) -Installed
+}
+# The one helper that is at work now, and what rights it has.
+function Test-Helper($what) {
+  $found = @(Wait-For 20 { Get-Helper })
+  $one = $found[0]
+  Check "${what}: one helper is at work, the bundled one" ($found.Count -eq 1 -and $one.ExecutablePath -eq $helperFile) (($found | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join ' / ')
+  if (-not $one) { return }
+  $level = [Desktop]::Integrity($one.ProcessId)
+  Check "${what}: it isn't admin, and the app has started it" ($level -eq 8192 -and -not [Native]::IsElevated($one.ProcessId) -and $one.ParentProcessId -eq $app.ProcessId) `
+    "integrity level $level, started by process $($one.ParentProcessId), the app is $($app.ProcessId)"
+  $one
+}
+function Test-NoHelper($what, [int]$seconds) {
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $gone = Wait-For $seconds { -not (Get-Helper) }
+  Check "${what}: the helper is gone" $gone "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s$(if (-not $gone) { ', still there: ' + (Get-Helper).ProcessId })"
+}
+
 # ---- What is on the screen ----
 # Hides what is in front of the desktop, the app too, looks for the color, and
 # brings the app back.
@@ -482,7 +627,7 @@ function Test-NotSeen($what, $color, [int]$off = 12) {
 function Wait-Shown($what, $title, $color, [int]$off = 12) {
   $row = Wait-State $title 'on'
   $now = Wait-For 30 { Get-Player | Where-Object { Get-WallpaperWindow $_.Id } }
-  Check "${what}: $title is on the desktop" ($row -and @($now).Count -eq 1) "process $($now.Id), $(Read-Rows)"
+  Check "${what}: $title is on the desktop" ($row -and $now -and @($now).Count -eq 1) "process $($now.Id), $(Read-Rows)"
   Test-Seen $what $color $off
   $now
 }
@@ -514,6 +659,11 @@ function Show-Load($what, [int]$id) {
 function Show-PlayerLogs {
   foreach ($log in Get-ChildItem $data -Filter 'wallpaper-*.log') { Write-Host "  $($log.Name):"; Show-Log $log.Name }
 }
+# What the player that was started last has said. The one before it has a log too.
+function Read-PlayerLog {
+  $log = @((Read-Log 'app.log') -match ' log of the wallpaper player on ')[-1] -replace '^.*: ', ''
+  Read-Log "$log.log"
+}
 # Waits for the window of the next player, a scene's, to become visible, and looks
 # at once whether the scene was loaded by then, by what the player says before it
 # draws. On a slow machine that look may come late and miss a window that was
@@ -528,9 +678,7 @@ function Wait-FirstPicture($before) {
       if (-not $window) { continue }
       $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
       if (-not [Native]::IsWindowVisible($window)) { $hidden++; $at = $now; continue }
-      # The one that is replaced has a log too.
-      $log = @((Read-Log 'app.log') -match ' log of the wallpaper player on ')[-1] -replace '^.*: ', ''
-      $said = @(Read-Log "$log.log")
+      $said = @(Read-PlayerLog)
       return @{ visible = $true; hidden = $at; loaded = [bool]($said -match '^Target FPS '); how = "seen $hidden times while it was hidden, then visible; the log had $($said.Count) lines" }
     }
     Start-Sleep -Milliseconds 5
@@ -589,6 +737,7 @@ $parts = [ordered]@{
       (($files | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Length }) -join ', ')
     Check 'the shipped exe can''t be given a monitor that isn''t there' (-not (Select-String -LiteralPath $exe -Pattern 'RGB_STUDIO_SECOND_MONITOR' -SimpleMatch -Quiet)) 'searched the exe'
     Check 'the test build can (so the search works)' (Select-String -LiteralPath $Smoke -Pattern 'RGB_STUDIO_SECOND_MONITOR' -SimpleMatch -Quiet)
+    Check 'the helper for Steam is there, but not what only tests have' ((Test-Path $helperFile) -and -not (Get-ChildItem $ownFolder -Recurse -Filter 'steam_api*')) "$((Get-Item $helperFile -ErrorAction SilentlyContinue).Length) bytes"
     Copy-Item $Smoke $exe -Force
     Check 'no player has ever run here' (-not (Test-Path $browsers) -and -not (Test-Path (Join-Path $env:LOCALAPPDATA 'frame-rust'))) $browsers
     $shell = [Desktop]::Shell()
@@ -611,6 +760,7 @@ $parts = [ordered]@{
     Check 'half of a download can''t' ((& $why 'Smoke Half') -match 'downloading') (& $why 'Smoke Half')
     Check 'a scene needs Wallpaper Engine' ((& $why 'Smoke Scene') -match 'Needs Wallpaper Engine' -and (Read-Tab).notes -eq 'wpNoEngine') "$(& $why 'Smoke Scene'); shown: $((Read-Tab).notes)"
     Search-Tab 'Smoke Program'
+    Start-Sleep 1
     Push-Tab '.wp-card .wp-play'
     Start-Sleep 2
     Check 'nothing runs as long as nothing is picked' (-not (Get-Player) -and (Get-Starts) -eq 0 -and @((Read-Tab).rows).Count -eq 0) 'no player'
@@ -821,6 +971,86 @@ $parts = [ordered]@{
     Open-Tab
     Check 'the page is back and knows of it' (Wait-State 'Smoke Video' 'on') (Read-Rows)
   }
+  # The color that its maker has named, changed in the panel. That of a scene comes from
+  # the settings that the app writes for the player: nothing else tells it.
+  'a color of its own' = {
+    $said = '"0\.94\d* 0\.5[45]\d* 0\.07\d*"'
+    foreach ($one in @('Smoke Page', 'Shade', $colors.web), @('Smoke Scene', 'Tint', $colors.scene)) {
+      $title, $name, $color = $one
+      Select-Wallpaper $title
+      [void](Wait-Shown "${title}, as its maker has it" $title $color)
+      Open-Panel $title
+      $hex = '#{0:x2}{1:x2}{2:x2}' -f $color.R, $color.G, $color.B
+      Check "${title}: the panel has its setting, with its maker's color" ((Get-InPanel $name) -eq $hex) (Get-PanelText)
+      Set-InPanel "${title}, changed" $title $name '#f08c14'
+      Test-Seen "${title}, changed" $colors.preset
+      Check "${title}: the color is in the settings that the app gives the player" ((Get-PlayerSettings) -match "`"$name`":$said") (Get-PlayerSettings)
+      $line = (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine
+      Check "${title}: and not in its command line" ($line -and $line -notmatch '0\.94') $line
+      Close-Panel
+    }
+    Restart-App
+    [void](Wait-Shown 'Smoke Scene, after a new start' 'Smoke Scene' $colors.preset)
+    foreach ($one in @('Smoke Scene', 'Tint', $colors.scene), @('Smoke Page', 'Shade', $colors.web)) {
+      $title, $name, $color = $one
+      if ($title -eq 'Smoke Page') {
+        Select-Wallpaper $title
+        [void](Wait-Shown "${title}, after a new start" $title $colors.preset)
+      }
+      Open-Panel $title
+      Check "${title}: the panel still has the color" ((Get-InPanel $name) -eq '#f08c14') (Get-PanelText)
+      Reset-InPanel "${title}, reset" $title 'own'
+      Test-Seen "${title}, reset" $color
+      Close-Panel
+    }
+  }
+  # mpv adds to each of a video's colors, and a browser multiplies those of a picture.
+  'brightness' = {
+    $picture = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
+    foreach ($one in @('Smoke Video', 'Smoke Video', $colors.video, '1.2', [Drawing.Color]::FromArgb(71, 221, 141), 60), @('llpaper', $picture, $colors.picture, '0.5', [Drawing.Color]::FromArgb(115, 10, 60), 12)) {
+      $search, $title, $color, $value, $then, $off = $one
+      Select-Wallpaper $search
+      [void](Wait-Shown "$search as it is" $title $color $off)
+      Open-Panel $title
+      Set-InPanel "$search, brightness $value" $title 'Brightness' $value
+      Test-Seen "$search, brightness $value" $then $off
+      Note "the player's settings: $(Get-PlayerSettings)"
+      Reset-InPanel "$search, reset" $title 'picture'
+      Test-Seen "$search, reset" $color $off
+      Close-Panel
+    }
+  }
+  'graphics memory' = {
+    Select-Wallpaper 'Smoke Scene'
+    [void](Wait-Shown 'before the switch' 'Smoke Scene' $colors.scene)
+    Test-Anew 'Free graphics memory while paused' 'Smoke Scene' { Push-Tab 'label[for=wpFree]' }
+    Check 'the choice is saved, and reaches the player' ((Read-Json 'settings.json').wallpapers.freeMemory -eq $true -and (Get-PlayerSettings) -match '"pause_free_memory":true') (Get-PlayerSettings)
+    $scene = (Get-Player).Id
+    [void](Wait-For 20 { (Read-PlayerLog) -match '^Target FPS ' })
+    Start-Sleep 3
+    $before = Get-Memory (Get-Family $scene)
+    $window = Get-Window $app.ProcessId
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Push-InPage $page '#winMax'
+    $freed = Wait-For 30 { (Read-PlayerLog) -match 'unloading scene GPU resources' }
+    Check 'the app''s window covers it: the player frees the memory' ([Native]::IsZoomed($window) -and $freed) "maximized $([Native]::IsZoomed($window)), after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s it says: $freed"
+    Start-Sleep 2
+    $after = Get-Memory (Get-Family $scene)
+    Note "the player's memory: $($before.Private) MB private before, $($after.Private) MB now; in use $($before.Working) MB, then $($after.Working) MB. There is no real graphics card here"
+    # What is on the screen could still be the last picture of before.
+    [void][Desktop]::Clear()
+    $back = Wait-For 20 { (Read-PlayerLog) -match 'Resuming from free-memory pause' }
+    Check 'nothing covers it any more: the same player loads it anew' ($back -and (Get-Player).Id -eq $scene) "process $scene, now $((Get-Player).Id), it says: $back"
+    Start-Sleep 1
+    Test-Seen 'the scene, once nothing covers it' $colors.scene
+    [Desktop]::Unhide($window)
+    Start-Sleep 1
+    Push-InPage $page '#winMax'
+    [void](Wait-For 10 { -not [Native]::IsZoomed($window) })
+    Show-PlayerLogs
+    Test-Anew 'the switch is off again' 'Smoke Scene' { Push-Tab 'label[for=wpFree]' }
+    Check 'and the player hears of that too' ((Get-PlayerSettings) -and (Get-PlayerSettings) -notmatch 'pause_free_memory') (Get-PlayerSettings)
+  }
   'the player is killed' = {
     $title = [IO.Path]::GetFileNameWithoutExtension($pictureFile)
     Select-Wallpaper 'llpaper'
@@ -992,20 +1222,7 @@ $parts = [ordered]@{
     $process = Get-Process -Id $app.ProcessId
     [void]$process.Handle # or Windows forgets its exit code
     $lines = @(Read-Log 'app.log').Count
-    $menu = Open-IconMenu
-    Check 'the icon''s menu is open' $menu (Get-MenuState)
-    if (-not $menu) {
-      Save-Screenshot (Join-Path $Out 'failed-tray.png')
-      [void](Close-IconMenu)
-      return
-    }
-    $at = [Desktop]::MenuPlace($menu, 'Quit RGB Studio')
-    if (-not $at) {
-      $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Quit RGB Studio'
-      $box = [Windows.Automation.AutomationElement]::FromHandle($menu).FindFirst('Descendants', $named).Current.BoundingRectangle
-      $at = [int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2)
-    }
-    [Native]::Click($at[0], $at[1])
+    if (-not (Push-Quit)) { return }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $ended = $process.WaitForExit(15000)
     $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
@@ -1099,10 +1316,33 @@ $parts = [ordered]@{
     Push-Tab 'label[for=wpMuted]'
     Push-Tab '#wpStop'
     Check 'Stop all ends both' (Wait-For 20 { -not (Get-Player) }) (Invoke-Page $page "document.querySelector('#wpNowRows').textContent")
-    $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' })
-    Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
+    Test-Console
     Close-Page $page
     Stop-Process -Id $app.ProcessId -Force
+  }
+  # Whoever had "Show adult content" on in 1.4 has all three age ratings on now. The
+  # list isn't opened with that here.
+  'the switch of 1.4' = {
+    [void](Wait-For 10 { -not (Get-App) })
+    $file = Join-Path $data 'settings.json'
+    $was = [IO.File]::ReadAllText($file)
+    $read = { @(Invoke-Page $page "[...document.querySelectorAll('#wbSide input[name=ratings]:checked')].map((i) => i.value)" | ConvertFrom-Json | ForEach-Object { $_ }) -join ', ' }
+    try {
+      $settings = $was | ConvertFrom-Json
+      $settings.PSObject.Properties.Remove('wallpaperFilters')
+      $settings | Add-Member workshopAdult $true -Force
+      Write-Text $file ($settings | ConvertTo-Json -Depth 20)
+      Open-App
+      [void](Wait-For 10 { (& $read) -eq 'Everyone, Questionable, Mature' })
+      $found = & $read
+      Check 'it was on: the filters start with all three' ($found -eq 'Everyone, Questionable, Mature') $found
+    } finally {
+      Close-Page $page
+      $global:page = $null
+      if ($app) { Stop-Process -Id $app.ProcessId -Force -ErrorAction SilentlyContinue }
+      [void](Wait-For 10 { -not (Get-App) })
+      Write-Text $file $was
+    }
   }
   'Browse Workshop' = {
     [void](Wait-For 10 { -not (Get-App) })
@@ -1198,6 +1438,49 @@ $parts = [ordered]@{
     Show-Browser 'back in view'
     [void](Invoke-Page $page 'rgb.win.keepPage(false)')
   }
+  'filters and the best match' = {
+    if (-not $list) { Note 'not without a list from Steam'; return }
+    # Each change asks Steam for another list, once the user has stopped for a moment.
+    $ask = { param($what, $script)
+      $asked = @((Read-Browse).answers).Count
+      [void](Invoke-Page $page $script)
+      Wait-Answer $what $asked
+    }
+    $kinds = { @(Invoke-Page $page "[...document.querySelectorAll('#wbGrid .wp-card')].map((c) => c.querySelector('.wp-kind').textContent.split(' ')[0])" | ConvertFrom-Json | ForEach-Object { $_ }) }
+    $titles = { @(Invoke-Page $page "[...document.querySelectorAll('#wbGrid .wp-title')].map((t) => t.textContent)" | ConvertFrom-Json | ForEach-Object { $_ }) }
+    $sum = { param($of) ($of | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ' }
+    $type = { param($text) "(() => { const s = document.querySelector('#wbSearch'); s.value = '$text'; s.dispatchEvent(new Event('input', { bubbles: true })); })()" }
+    if ((Invoke-Page $page "document.querySelector('#wbSide').hidden") -eq 'true') { Push-Tab '#wbFold' }
+    $before = & $kinds
+    $done = & {
+      if (-not (& $ask 'a search without filters' (& $type 'rain'))) { return }
+      $all = (Read-Browse).answers[-1].count
+      if (-not (& $ask 'only scenes' "document.querySelectorAll('#wbSide input[name=types]:checked').forEach((i) => { if (i.value !== 'Scene') i.click() })")) { return }
+      [void](Wait-For 10 { @(& $kinds).Count })
+      $now = Read-Browse
+      $sort = Invoke-Page $page "document.querySelector('#wbSort').selectedOptions[0].textContent" | ConvertFrom-Json
+      Check 'what is searched for is sorted by the best match' ($sort -eq 'Best match' -and ($now.answers[-1].asked | ConvertFrom-Json).sort -eq 'match') "$sort, asked for: $($now.answers[-1].asked)"
+      $found = & $kinds
+      Check 'only scenes are shown, as was chosen' (@($found).Count -gt 0 -and -not ($found | Where-Object { $_ -ne 'Scene' })) "$(& $sum $found); without filters it began with: $(& $sum $before)"
+      Check 'and Steam has fewer of them' ($now.answers[-1].count -lt $all) "$($now.answers[-1].count) of $all"
+      $named = @(& $titles | Where-Object { $_ -match 'rain' })
+      Check 'they are about what was searched for' ($named.Count -ge 0.25 * @($found).Count) "$($named.Count) of $(@($found).Count) have it in their name: $(($named | Select-Object -First 4) -join ' | ')"
+      $saved = (Read-Json 'settings.json').wallpaperFilters.browse
+      Check 'the choice is saved' ((@($saved.types) -join ' ') -eq 'Scene') ($saved | ConvertTo-Json -Compress)
+      Save-Screenshot (Join-Path $Out 'browse-filters.png')
+      if (-not (& $ask 'the filters reset' "document.querySelector('#wbSide .wf-reset').click()")) { return }
+      [void](Wait-For 10 { @(& $kinds).Count })
+      Check 'after Reset there are as many as before' ((Read-Browse).answers[-1].count -gt $now.answers[-1].count) "$((Read-Browse).answers[-1].count), without filters it was $all"
+      if (-not (& $ask 'nothing is searched for any more' (& $type ''))) { return }
+      Check 'and the best match is no choice any more' (-not (Invoke-Page $page "[...document.querySelector('#wbSort').options].map((o) => o.value)" | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -eq 'match' })) (Invoke-Page $page "document.querySelector('#wbSort').value")
+      $true
+    }
+    if (-not $done) {
+      # What comes next needs something to click.
+      $script:list = $null
+      Use-MadeUpList
+    }
+  }
   # As Steam would do it, one step after the other. What it "downloads" is made up.
   'a wallpaper from Steam' = {
     [void](Invoke-Page $page "document.querySelector('#wbGrid').scrollTop = 0")
@@ -1271,11 +1554,131 @@ $parts = [ordered]@{
     & $again
     Check 'without it Browse Workshop says so' ((Wait-For 10 { (& $notes) -eq 'wbNoEngine' })) "$(& $notes): $(Invoke-Page $page "document.querySelector('#wbNoEngine').textContent")"
     Rename-Item "$engine\assets-away" 'assets'
-    # A picture that Steam doesn't have any more is no error of ours.
-    $bad = @($page.Messages | Where-Object { $_ -match '^(error|warning|exception|console\.(error|warning|assert))' -and $_ -notmatch '^error: Failed to load resource: .* https://(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)/' })
-    Check 'no error in the page''s console' ($bad.Count -eq 0) ($bad -join ' / ')
+    Test-Console
     Close-Page $page
     Stop-Process -Id $app.ProcessId -Force
+  }
+  # The same without leaving the app: this Wallpaper Engine has something to talk to
+  # Steam with, though a made-up one. It says what Steam would say, and the files come
+  # from here.
+  'one click' = {
+    [void](Wait-For 10 { -not (Get-App) })
+    New-Item -ItemType Directory -Force -Path (Join-Path $engine 'bin') | Out-Null
+    Copy-Item $SteamDll (Join-Path $engine 'bin\steam_api64.dll')
+    Remove-Item $steamStarts, $steamCalls, $steamDoes -ErrorAction SilentlyContinue
+    Open-App
+    $id, $preset, $base = Open-Browse 'one click' 3
+    $card = "#wbGrid .wp-card[data-id=`"$id`"]"
+    $say = { param($of) $one = Get-Badge $of; "badge '$($one.badge)', reason '$($one.why)', Steam was asked for: $((Get-SteamCalls) -join ' | ')" }
+
+    Watch-Card $id
+    Push-Card $id
+    $helper = Test-Helper 'subscribing'
+    Check 'the download is finished, as far as Steam says' (Wait-For 40 { (Get-Badge $id).badge -like 'Finishing*' }) (& $say $id)
+    $said = Get-CardSaid
+    $percents = @($said | ForEach-Object { if ($_ -match '^Downloading (\d+)%$') { [int]$Matches[1] } })
+    Check 'the card has told all of it' ($said[0] -like 'Subscribing*' -and $percents.Count -gt 1 -and -not (Compare-Object $percents @($percents | Sort-Object) -SyncWindow 0) -and $said[-1] -like 'Finishing*') ($said -join ', ')
+    Check 'Steam was asked for that wallpaper, and for nothing else' (((Get-SteamCalls) -join '|') -eq "InitFlat 431960 431960|SubscribeItem v021 $id") ((Get-SteamCalls) -join ' | ')
+    Start-Sleep 4
+    Check 'without its files the card doesn''t say Play' ((Get-Badge $id).badge -like 'Finishing*') (& $say $id)
+    Test-NoHelper 'nothing more to do' 30
+    Check 'it has said goodbye to Steam' ((Get-SteamCalls)[-1] -eq 'Shutdown') ((Get-SteamCalls) -join ' | ')
+    Complete-Item $id @{ title = "From Steam $id"; type = 'web'; file = 'index.html' } "<!doctype html><title>Smoke</title><body style=`"margin:0;background:rgb($($colors.steam.R),$($colors.steam.G),$($colors.steam.B))`">"
+    Check 'with them it says Play' (Wait-For 20 { (Get-Badge $id).badge -eq 'Play' }) (& $say $id)
+    Push-Card $id
+    [void](Wait-Shown 'one click' "From Steam $id" $colors.steam)
+
+    # The other way, while it plays.
+    $box = { Invoke-Page $page "(document.querySelector('$card .ws-ask') || {}).textContent || ''" | ConvertFrom-Json }
+    Push-OnCard $id '.ws-leave'
+    $asks = Wait-For 5 $box
+    Check 'Unsubscribe asks first' ($asks -match '(?s)^Unsubscribe from .*\?Steam deletes its files from this PC\. It stops playing\.KeepUnsubscribe$') $asks
+    Save-Screenshot (Join-Path $Out 'browse-unsubscribe.png')
+    Push-OnCard $id '.ws-ask .btn'
+    Start-Sleep 2
+    Check 'Keep changes nothing' (-not (& $box) -and (Get-Badge $id).badge -eq 'Playing' -and (Get-Player) -and -not ((Get-SteamCalls) -match '^Unsub')) (& $say $id)
+    Push-OnCard $id '.ws-leave'
+    [void](Wait-For 5 $box)
+    Push-OnCard $id '.ws-ask .btn.secondary'
+    [void](Wait-For 20 { (Get-SteamCalls)[-1] -eq "UnsubscribeItem v021 $id" })
+    Check 'the answer Unsubscribe does it' ((Get-SteamCalls)[-1] -eq "UnsubscribeItem v021 $id") (& $say $id)
+    Check 'and what plays has ended before' (-not (Get-Player)) "$(@(Get-Player).Count) players"
+    [void](Test-Helper 'unsubscribing')
+    # As Steam does it, a moment later.
+    $folder = Join-Path $steam "$workshop\$id"
+    Remove-Item -LiteralPath $folder -Recurse -Force
+    Write-SteamItems (Get-ChildItem (Join-Path $steam $workshop) -Name) -Installed
+    Check 'its files are gone: the card says Subscribe again' (Wait-For 30 { $one = Get-Badge $id; $one.badge -eq 'Subscribe' -and $one.why -eq '' }) (& $say $id)
+    $kept = (Read-Json 'settings.json').wallpapers
+    Check 'it isn''t kept for the next start' (($kept.monitors | ConvertTo-Json -Compress) -notmatch $id) ($kept.monitors | ConvertTo-Json -Compress)
+    Show-View 'mine'
+    Check 'and is out of My wallpapers' (Wait-For 10 { -not (Get-Cards | Where-Object { $_.title -eq "From Steam $id" }) }) ((Get-Cards | ForEach-Object title) -join ', ')
+    Show-View 'browse'
+
+    # One that is made of another one. Its card leads to that, by the number, which
+    # Steam has to know.
+    Push-Card $preset
+    [void](Wait-For 40 { (Get-Badge $preset).badge -like 'Finishing*' })
+    Complete-Item $preset @{ title = "From Steam $preset"; dependency = $base; preset = @{ shade = (Get-Parts $colors.preset) } }
+    $offers = { Invoke-Page $page "(() => { const b = document.querySelector('#wbGrid .wp-card[data-id=`"$preset`"] .ws-needs'); return b && !b.hidden ? b.textContent : '' })()" | ConvertFrom-Json }
+    $button = Wait-For 20 $offers
+    Check 'a preset without what it is made of: its card says so, and shows the way' ($button -eq 'Show the one it needs' -and (Get-Badge $preset).why -like '*is based on isn''t installed.') "button '$button', $(& $say $preset)"
+    $asked = @((Read-Browse).answers).Count
+    Push-OnCard $preset '.ws-needs'
+    if (Wait-Answer 'the one it needs' $asked) {
+      [void](Wait-For 10 { @((Read-Browse).ids).Count })
+      $now = Read-Browse
+      Check 'a click brings exactly that one, and doesn''t subscribe to it yet' (($now.ids -join ' ') -eq $base -and $now.answers[-1].search -eq $base -and (Get-Badge $base).badge -eq 'Subscribe') "$($now.ids -join ', '), asked for $($now.answers[-1].search), $(& $say $base)"
+      Check 'below it the page says what it is for, with a way back' ($now.foot -match 'is based on this one\.' -and ($now.buttons -join ', ') -eq 'Go back') $now.foot
+      Push-Card $base
+      [void](Wait-For 40 { (Get-Badge $base).badge -like 'Finishing*' })
+      Check 'which is subscribed to as any other' ((Get-SteamCalls) -contains "SubscribeItem v021 $base") (& $say $base)
+      Complete-Item $base @{ title = "From Steam $base"; type = 'web'; file = 'index.html'
+        general = @{ properties = @{ shade = @{ type = 'color'; text = 'Shade'; order = 1; value = (Get-Parts $colors.web) } } } } $shadePage
+      Check 'it says Play then' (Wait-For 20 { (Get-Badge $base).badge -eq 'Play' }) (& $say $base)
+      Show-View 'mine'
+      [void](Wait-For 10 { Get-Cards | Where-Object { $_.title -eq "From Steam $preset" -and $_.can } })
+      Select-Wallpaper "From Steam $preset"
+      [void](Wait-Shown 'the preset' "From Steam $preset" $colors.preset)
+      Push-Tab '#wpStop'
+      [void](Wait-For 20 { -not (Get-Player) })
+    }
+    Check 'Steam was never opened for all that' (@(Get-SteamStarts).Count -eq 0) (Get-SteamStarts)
+    Test-Console
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+  }
+  # Steam does nothing of what it is asked for, so the helper is still at work when the
+  # app ends.
+  'the app ends while Steam is asked' = {
+    Write-Text $steamDoes 'ignores'
+    [void](Wait-For 20 { -not (Get-App) -and -not (Get-Helper) })
+    Open-App
+    $id = Open-Browse 'before the app is killed' 1
+    Push-Card $id
+    $helper = Test-Helper 'before the app is killed'
+    # So it can't notice by itself that nobody talks to it any more.
+    if ($helper) { [Desktop]::Suspend($helper.ProcessId) }
+    Close-Page $page
+    Stop-Process -Id $app.ProcessId -Force
+    Test-NoHelper 'the app was killed, and the helper couldn''t end by itself' 20
+
+    [void](Wait-For 10 { -not (Get-App) })
+    Open-App
+    $id = Open-Browse 'before Quit' 1
+    Push-Card $id
+    $helper = Test-Helper 'before Quit'
+    Close-Page $page
+    $process = Get-Process -Id $app.ProcessId
+    [void]$process.Handle # or Windows forgets its exit code
+    $quit = Push-Quit
+    if ($quit) {
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      $ended = $process.WaitForExit(15000)
+      Check 'the app ends in time' ($ended -and $process.ExitCode -eq 0 -and $watch.Elapsed.TotalSeconds -lt 9) "after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s, exit code $(if ($ended) { $process.ExitCode })"
+      Test-NoHelper 'Quit' 5
+    } else { Stop-Process -Id $app.ProcessId -Force }
+    Remove-Item $steamDoes
   }
   # GitHub answers the runners' shared addresses with 403 now and then.
   'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}(-2)?$|wallpaper player (started on \S+: \w+(, Workshop \d+)?(, with(out)? --high-perf)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|steam helper: Wallpaper Engine''s folder lacks the file that RGB Studio needs to talk to Steam\.$|workshop: (?!can''t read |none of |Steam''s )' }

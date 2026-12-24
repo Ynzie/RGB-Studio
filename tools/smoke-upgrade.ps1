@@ -1,13 +1,14 @@
 # Installs the new version over the real v1.1.1 on a real Windows, in every way
-# that v1.1.1 can be installed, and checks what comes of it. For a throwaway
-# machine with admin rights only: it refuses to run unless CI is "true".
+# that v1.1.1 can be installed, and over v1.4.1, and checks what comes of it. For a
+# throwaway machine with admin rights only: it refuses to run unless CI is "true".
 #
 #   powershell -ExecutionPolicy Bypass -File tools\smoke-upgrade.ps1 `
-#     -Old <v1.1.1's setup> -New <new setup> -Files <dist\win-unpacked> -Out <folder for pictures and logs>
+#     -Old <v1.1.1's setup> -Last <v1.4.1's setup> -New <new setup> -Files <dist\win-unpacked> -Out <folder for pictures and logs>
 #
 # tools/test-installer.sh has more cases, but under Wine and without a window.
 param(
   [Parameter(Mandatory)][string]$Old,
+  [Parameter(Mandatory)][string]$Last,
   [Parameter(Mandatory)][string]$New,
   [Parameter(Mandatory)][string]$Files,
   [Parameter(Mandatory)][string]$Out,
@@ -18,10 +19,12 @@ if ($env:CI -ne 'true') { throw 'Only for a throwaway machine. This one is not (
 . (Join-Path $PSScriptRoot 'smoke-desktop.ps1')
 
 $Old = (Resolve-Path $Old).Path
+$Last = (Resolve-Path $Last).Path
 $New = (Resolve-Path $New).Path
 $Files = (Resolve-Path $Files).Path
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $newFiles = @(Get-ChildItem $Files -Recurse -File | ForEach-Object { $_.FullName.Substring($Files.Length + 1) })
+$helperFile = 'resources\bin\rgb-steam.exe'
 # With letters beyond ASCII and an apostrophe. (This file is read as ANSI.)
 $oddFolder = "C:\Pat's Apps & Gr$([char]0xF6)$([char]0xDF)e\RGB Studio"
 
@@ -117,9 +120,11 @@ function Test-New($folder, $hive, [bool]$atLogon, [int]$logBefore, [string]$desk
   Check "exe is $version" ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -eq $version) (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
   $different = @(Get-Different $folder)
   Check 'every file is there as it was built' ($different.Count -eq 0) $(if ($different) { $different -join ', ' } else { "$($newFiles.Count) files" })
+  $helper = Get-Item -LiteralPath (Join-Path $folder $helperFile) -ErrorAction SilentlyContinue
+  Check 'the helper for Steam is there' ($helper.Length -gt 0) "$($helper.Length) bytes"
   $others = @(Get-ChildItem -LiteralPath $folder -Recurse -File | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Where-Object { $newFiles -notcontains $_ -and $_ -ne 'uninstall.exe' })
   if ($OldFilesStay) { Note "$($others.Count) files of v1.1.1 stay, as its uninstaller was missing" }
-  else { Check 'no file of v1.1.1 is left in the folder' ($others.Count -eq 0) $(if ($others) { $others -join ', ' } else { 'none' }) }
+  else { Check 'no file of the version before is left in the folder' ($others.Count -eq 0) $(if ($others) { $others -join ', ' } else { 'none' }) }
 
   $entries = @(Get-Entries)
   Check "one entry in Windows' list of apps, in $hive" ($entries.Count -eq 1 -and $entries[0].Hive -eq $hive -and $entries[0].Version -eq $version -and $entries[0].Uninstall -eq "`"$folder\uninstall.exe`"") `
@@ -382,6 +387,44 @@ $cases = [ordered]@{
     Check 'uninstall with the app''s data: that is gone' (Wait-For 60 { -not (Test-Path (Split-Path -Parent $stored)) }) (Split-Path -Parent $stored)
     Check 'uninstall with the app''s data: the settings stay' (Test-Path (Join-Path $data 'settings.json')) ((Get-ChildItem $data -Name) -join ', ')
     Stop-Process -Id $other.Id -Force
+  }
+  # The last version before the filters, the edit panel and the helper for Steam.
+  'from-v1.4.1' = {
+    $code = Invoke-Setup $Last '/S'
+    $exe = Join-Path $ownFolder 'RGB Studio.exe'
+    $has = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+    Check 'v1.4.1 is installed, which has no helper for Steam' ($code -eq 0 -and $has -eq '1.4.1' -and -not (Test-Path (Join-Path $ownFolder $helperFile))) "exit code $code, $has, $setupSeconds s"
+    Write-UserData $true
+    $video = Join-Path $env:PUBLIC 'Videos\wallpaper.avi'
+    New-Video $video ([Drawing.Color]::FromArgb(20, 170, 90))
+    # Each other than at first, as v1.4.1 saves it.
+    $settings = Read-Json 'settings.json'
+    $settings | Add-Member wallpapers @{ own = @($video); monitors = @{ [Desktop]::MonitorId() = $video }; fps = 60; volume = 35; muted = $false; pause = $false; atStartup = $true }
+    $settings | Add-Member workshopAdult $true
+    Write-Text (Join-Path $data 'settings.json') ($settings | ConvertTo-Json -Depth 6)
+    Stop-Desktop
+    [void](Start-Desktop)
+    [void](Start-App $exe)
+    $how = { (Get-CimInstance Win32_Process -Filter "Name = 'frame-tools.exe'").CommandLine }
+    $right = { param($line) $line -match ' --volume 35 ' -and $line -match ' --unmute' -and $line -match ' --no-pause' }
+    $first = Wait-OwnPlayer
+    $line = & $how
+    Check 'v1.4.1 plays the wallpaper, as was chosen' ($first -and @($first).Count -eq 1 -and (& $right $line)) $line
+
+    # The app and its player go on meanwhile: the installer has to close them.
+    $before = Update-ToNew
+    Check 'after the update: the player of before is gone' (-not (Get-Process -Id $first.Id -ErrorAction SilentlyContinue)) "process $($first.Id)"
+    $second = Wait-OwnPlayer
+    $line = & $how
+    Check 'after the update: the wallpaper plays again, as was chosen' ($second -and @($second).Count -eq 1 -and (& $right $line)) $line
+    Test-New $ownFolder 'HKCU' $true $before -more 'wallpaper player started on \S+: Video$|log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$'
+    $settings = Read-Json 'settings.json'
+    $now = $settings.wallpapers
+    Check 'after the update: every choice is still there' `
+      (($now.own -join '|') -eq $video -and $now.monitors.([Desktop]::MonitorId()) -eq $video -and $now.fps -eq 60 -and $now.volume -eq 35 -and $now.muted -eq $false -and $now.pause -eq $false -and $now.atStartup -eq $true -and $settings.workshopAdult -eq $true) `
+      "$($now | ConvertTo-Json -Compress -Depth 5), workshopAdult $($settings.workshopAdult)"
+    Test-Uninstall $ownFolder
+    Check 'uninstall: the helper for Steam is gone' (-not (Test-Path (Join-Path $ownFolder $helperFile))) $helperFile
   }
   # Last, as it changes the machine for all others.
   'webview2-missing' = {

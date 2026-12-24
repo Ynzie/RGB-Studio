@@ -56,6 +56,14 @@ public static class Desktop {
     } finally { Marshal.FreeHGlobal(into); CloseHandle(token); CloseHandle(process); }
   }
 
+  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
+  // From then on it does nothing at all. It can still be ended.
+  public static void Suspend(int pid) {
+    IntPtr process = OpenProcess(0x800, false, pid); // PROCESS_SUSPEND_RESUME
+    try { Must(process != IntPtr.Zero); if (NtSuspendProcess(process) != 0) throw new Exception("process " + pid + " couldn't be suspended"); }
+    finally { CloseHandle(process); }
+  }
+
   // The process that has the desktop, or 0.
   public static int Shell() { int pid; GetWindowThreadProcessId(GetShellWindow(), out pid); return pid; }
 
