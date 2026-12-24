@@ -464,12 +464,47 @@
   .wp-views { margin-bottom: 10px; }
   .wb-how { flex: 1; min-width: 200px; color: var(--muted); font-size: 12.5px; }
   .wp-tools input[type=text] { flex: 1; min-width: 150px; }
-  .wp-tools .one { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-  .wb-hint { margin-top: 8px; color: var(--muted); font-size: 12.5px; }
-  .wp-tools .seg { flex-wrap: wrap; }
+  /* The filters stand beside the cards. The place on the right is for more. */
+  .wf-split { position: relative; flex: 1; min-height: 0; display: flex; gap: 18px; margin-top: 10px; }
+  .wf-fold { display: flex; align-items: center; gap: 7px; }
+  .wf-fold .wf-count { margin: -2px -3px -2px 0; }
+  .wf-fold svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
+  .wf-count { min-width: 18px; padding: 0 5px; border-radius: 999px; font-size: 11px; line-height: 18px; font-weight: 700; text-align: center; text-shadow: none; color: var(--on-accent); background: var(--accent); }
+  .wf-read { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .wf-side { position: relative; flex: none; width: 212px; overflow-y: auto; padding: 0 8px 10px 0; color: var(--muted); font-size: 13px; }
+  .wf-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 4px 0 6px 4px; background: var(--panel); }
+  .wf-head b { color: var(--text); font-size: 13.5px; }
+  .wf-side .wf-reset, .wf-sub button { padding: 2px 8px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--accent); cursor: pointer; font: 600 12px 'Segoe UI Variable Text', 'Segoe UI', sans-serif; }
+  .wf-side .wf-reset:hover, .wf-sub button:hover { background: var(--accent-soft); }
+  .wf-side .wf-reset[aria-disabled] { color: var(--faint); background: transparent; cursor: default; }
+  .wf-side details { border-top: 1px solid var(--border); padding: 3px 0 7px; }
+  .wf-side summary { display: flex; align-items: center; gap: 7px; padding: 6px 2px 6px 4px; border-radius: 7px; cursor: pointer; user-select: none; list-style: none; }
+  .wf-side summary::-webkit-details-marker { display: none; }
+  .wf-side summary b { flex: 1; color: var(--text); font-size: 13px; font-weight: 650; }
+  .wf-side summary::after { content: ''; width: 6px; height: 6px; margin: 0 5px 3px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+  .wf-side details[open] > summary::after { margin-bottom: -3px; transform: rotate(-135deg); }
+  .wf-side label, .wf-genre { display: flex; align-items: center; gap: 9px; width: 100%; padding: 4px 6px 4px 4px; border-radius: 7px; cursor: pointer; text-align: left; line-height: 1.35; }
+  .wf-genre { border: none; background: transparent; color: inherit; font: inherit; }
+  .wf-side label:hover, .wf-genre:hover, .wf-side label:has(:checked), .wf-genre[data-is] { color: var(--text); }
+  .wf-side label:hover, .wf-genre:hover { background: rgba(255,255,255,.05); }
+  .wf-side input, .wf-mark { appearance: none; position: relative; flex: none; width: 16px; height: 16px; margin: 0; border-radius: 5px; cursor: pointer;
+    background: rgba(255,255,255,.05); border: 1px solid var(--glass-top); }
+  .wf-side input:checked, .wf-genre[data-is=wanted] .wf-mark { background: var(--accent); border-color: rgba(255,255,255,.25); }
+  .wf-side input:checked::after, .wf-genre[data-is=wanted] .wf-mark::after { content: ''; position: absolute; left: 4.5px; top: 1px; width: 5px; height: 9px; border: solid var(--on-accent); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .wf-genre[data-is=hidden] .wf-mark { border-color: #ff8a8f; }
+  .wf-genre[data-is=hidden] .wf-mark::before, .wf-genre[data-is=hidden] .wf-mark::after { content: ''; position: absolute; left: 2px; top: 6px; width: 10px; height: 2px; border-radius: 1px; background: #ff8a8f; transform: rotate(45deg); }
+  .wf-genre[data-is=hidden] .wf-mark::after { transform: rotate(-45deg); }
+  .wf-word { margin-left: auto; font-size: 11.5px; font-weight: 650; color: var(--accent); }
+  .wf-genre[data-is=hidden] .wf-word { color: #ff8a8f; }
+  .wf-genre.idle { opacity: .7; }
+  #page-wallpapers .wf-side :focus-visible { outline: 2px solid var(--accent2); outline-offset: -2px; }
+  #page-wallpapers .wf-side input:focus-visible { outline-offset: 1px; }
+  .wf-hint { margin: 0 4px 6px; font-size: 12px; line-height: 1.4; }
+  .wf-sub { display: flex; align-items: center; margin: 6px 0 2px 4px; }
+  .wf-sub b { flex: 1; font-size: 12px; font-weight: 650; }
   .wp-empty { margin: auto; padding: 24px; max-width: 520px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
   .wp-empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
-  .wp-grid { flex: 1; min-height: 0; overflow-y: auto; margin: 10px -10px 0; padding: 4px 10px 12px;
+  .wp-grid { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; margin: 0 -10px; padding: 4px 10px 12px;
     display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 12px; align-content: start; align-items: start; }
   .wp-card { position: relative; min-width: 0; }
   .wp-card.going { opacity: .4; pointer-events: none; }
@@ -494,19 +529,29 @@
   .wb-foot { grid-column: 1 / -1; padding: 6px 24px; font-size: 13px; }
   .wb-foot:only-child { padding: 40px 24px; font-size: 14px; }
   .wb-foot:focus { outline: none; }
-  .wb-foot .row { justify-content: center; }
-  .wb-foot p + .row { margin-top: 12px; }
+  .wp-empty .row { justify-content: center; margin-top: 12px; }
+  .wb-foot .row:first-child { margin-top: 0; }
   .wp-card.cannot .wp-play { cursor: default; border-color: var(--border); background: transparent; box-shadow: none; }
   .wp-card.cannot .wp-pic, .wp-card.cannot .wp-title { opacity: .45; }
   .wp-remove { position: absolute; right: 7px; top: 7px; width: 26px; height: 26px; padding: 0; border-radius: 50%; cursor: pointer; font: 700 15px/1 'Segoe UI', sans-serif;
     color: var(--text); background: rgba(20,20,28,.85); border: 1px solid var(--glass-top); }
   .wp-remove:hover { border-color: #ff4d5e; color: #ff4d5e; }
-  .wp-set { padding: 14px 18px; margin: 0; display: grid; gap: 12px; }
-  .wp-set > div { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 30px; }
-  .wp-set span.one { display: flex; align-items: center; gap: 10px; }
-  .wp-set .volume { flex: 1; min-width: 220px; }
-  .wp-set .volume output { width: 40px; text-align: right; color: var(--muted); font-size: 13px; }
-  @media (max-width: 1000px) { .wp-lib { flex-basis: 480px !important; } .wp-tools .seg { order: 1; } }
+  .wp-set { padding: 8px 18px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; font-size: 13px; }
+  .wp-set .one { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .wp-set .volume { flex: 1; min-width: 180px; }
+  .wp-set .volume output { width: 36px; text-align: right; color: var(--muted); }
+  @media (max-width: 1000px) { /* as in the script */
+    .wp-lib { flex-basis: 480px !important; }
+    .wp-tools input[type=text] { min-width: 260px; }
+    .wp-tools select { flex: 1; }
+    .wf-side { position: absolute; left: -8px; top: -4px; bottom: 6px; z-index: 3; width: 248px; padding: 0 12px 12px; border-radius: 12px;
+      background: var(--panel); border: 1px solid var(--glass-top); box-shadow: 0 12px 40px rgba(0,0,0,.6); }
+    .wf-head { padding-top: 9px; }
+    .wp-set { gap: 8px 14px; }
+    .wp-set .volume { min-width: 150px; }
+    .wp-set .seg button { padding: 5px 9px; }
+    .wf-cover { position: absolute; inset: -4px -10px 0; z-index: 2; border-radius: 12px; background: color-mix(in srgb, var(--bg) 62%, transparent); }
+  }
   @media (max-width: 700px) { .wp-now { flex-wrap: wrap; } .wp-now-rows { flex-basis: 100%; } }
 </style>
 </head>
@@ -720,44 +765,57 @@
       <div class="msg" id="wpMsg" role="status"></div>
       <div class="wp-view" id="wpMine">
         <div class="row wp-tools">
+          <button class="btn secondary wf-fold" id="wpFold" aria-controls="wpSide" aria-expanded="true"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Filters<span class="wf-count" hidden></span></button>
           <input type="text" id="wpSearch" placeholder="Search wallpapers&hellip;" aria-label="Search wallpapers" spellcheck="false">
-          <div class="seg" id="wpKind">
-            <button data-v="all">All</button><button data-v="scene">Scenes</button><button data-v="video">Videos</button><button data-v="web">Web</button><button data-v="own">Own files</button>
-          </div>
+          <select id="wpSort" aria-label="Sort by">
+            <option value="name">Name</option>
+            <option value="added">Recently added</option>
+            <option value="updated">Recently updated</option>
+            <option value="size">Largest</option>
+          </select>
           <button class="btn secondary" id="wpAdd">Add file</button>
           <button class="btn secondary" id="wpRescan">Rescan</button>
         </div>
-        <div class="wp-empty" id="wpEmpty">Looking for your wallpapers&hellip;</div>
-        <div class="wp-grid" id="wpGrid" hidden></div>
+        <div class="wf-split">
+          <aside class="wf-side" id="wpSide" aria-label="Filters">Loading&hellip;</aside>
+          <div class="wf-cover" id="wpCover" hidden></div>
+          <div class="wp-empty" id="wpEmpty">Looking for your wallpapers&hellip;</div>
+          <div class="wp-grid" id="wpGrid" hidden></div>
+        </div>
       </div>
       <div class="wp-view" id="wpBrowse" hidden>
         <div class="row wp-tools">
+          <button class="btn secondary wf-fold" id="wbFold" aria-controls="wbSide" aria-expanded="true"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Filters<span class="wf-count" hidden></span></button>
           <input type="text" id="wbSearch" placeholder="Search, or paste a link&hellip;" aria-label="Search the Workshop, or paste a link to an item" spellcheck="false">
           <select id="wbSort" aria-label="Sort by">
-            <option value="trend">Popular this week</option>
+            <option value="trend">Most popular</option>
             <option value="topRated">Top rated</option>
             <option value="newest">Newest</option>
+            <option value="updated">Recently updated</option>
             <option value="mostSubscribed">Most subscribed</option>
           </select>
-          <div class="seg" id="wbKind">
-            <button data-v="all">All</button><button data-v="scene">Scenes</button><button data-v="video">Videos</button><button data-v="web">Web</button>
-          </div>
-          <span class="one"><label class="toggle"><input type="checkbox" id="wbAdult" aria-describedby="wbAdultHint"><span></span></label><label for="wbAdult">Show adult content</label></span>
+          <select id="wbDays" aria-label="Most popular of">
+            <option value="1">Today</option>
+            <option value="7" selected>This week</option>
+            <option value="30">This month</option>
+            <option value="90">3 months</option>
+            <option value="180">6 months</option>
+            <option value="365">This year</option>
+          </select>
         </div>
-        <div class="wb-hint" id="wbAdultHint" hidden>Steam leaves some of it out for those who aren't signed in, and RGB Studio isn't.</div>
-        <div class="wp-grid" id="wbGrid"><div class="wp-empty wb-foot" id="wbFoot" role="status" tabindex="-1"></div></div>
+        <div class="wf-split">
+          <aside class="wf-side" id="wbSide" aria-label="Filters">Loading&hellip;</aside>
+          <div class="wf-cover" id="wbCover" hidden></div>
+          <div class="wp-grid" id="wbGrid"><div class="wp-empty wb-foot" id="wbFoot" role="status" tabindex="-1"></div></div>
+        </div>
       </div>
     </div>
     <div class="card wp-set" id="wpSettings" hidden>
-      <div>
-        <span class="one volume"><label for="wpVolume">Volume</label><input type="range" id="wpVolume" min="0" max="100" value="50"><output id="wpVolumeText" for="wpVolume"></output></span>
-        <span class="one"><label class="toggle"><input type="checkbox" id="wpMuted"><span></span></label><label for="wpMuted">Mute</label></span>
-        <span class="one">Frame rate <span class="seg" id="wpFps"><button data-v="15">15</button><button data-v="30">30</button><button data-v="60">60</button></span></span>
-      </div>
-      <div>
-        <span class="one"><label class="toggle"><input type="checkbox" id="wpPause"><span></span></label><label for="wpPause">Pause while an app is fullscreen or maximized</label></span>
-        <span class="one"><label class="toggle"><input type="checkbox" id="wpStartup"><span></span></label><label for="wpStartup">Show again when RGB Studio starts</label></span>
-      </div>
+      <span class="one volume"><label for="wpVolume">Volume</label><input type="range" id="wpVolume" min="0" max="100" value="50"><output id="wpVolumeText" for="wpVolume"></output></span>
+      <span class="one"><label class="toggle"><input type="checkbox" id="wpMuted"><span></span></label><label for="wpMuted">Mute</label></span>
+      <span class="one" title="Frame rate">FPS <span class="seg" id="wpFps" role="group" aria-label="Frame rate"><button data-v="15">15</button><button data-v="30">30</button><button data-v="60">60</button></span></span>
+      <span class="one"><label class="toggle"><input type="checkbox" id="wpPause" title="Pause while an app is fullscreen or maximized"><span></span></label><label for="wpPause" title="Pause while an app is fullscreen or maximized">Pause when covered</label></span>
+      <span class="one"><label class="toggle"><input type="checkbox" id="wpStartup" title="Show again when RGB Studio starts"><span></span></label><label for="wpStartup" title="Show again when RGB Studio starts">Show at startup</label></span>
     </div>
   </section>
 
@@ -3317,7 +3375,6 @@ let wpMonitors = [];
 let wpChoice = { own: [], monitors: {} }; // monitors: { id: path }
 let wpStatus = {};                 // { id: { path, state, error } }
 let wpChosen = null;               // the monitor to play on, null = all of them
-let wpKind = 'all';
 let wpLookFailed = false;          // and the message says so
 let wpAge = 0;                     // seconds since the app had looked for them, at its last answer
 let wpLooks = false;               // it looks again, and nobody has clicked for that
@@ -3372,6 +3429,7 @@ async function wpAsk(anew, quietly) {
     // Files were added or removed meanwhile. The app has put both together.
     if (wpNews.library > asked) return wpAsk();
   }
+  wfLearn(r.filters);
   const stays = (part) => asked < wpShown || wpNews[part] > asked;
   if (anew || !stays('library')) {
     // Whether Steam is done with one is only for Browse. A card here stays as it is.
@@ -3646,11 +3704,13 @@ function wpCard(item, own) {
 function wpShowList() {
   const { items } = wpLibrary, own = new Set(wpChoice.own);
   const words = $('#wpSearch').value.toLowerCase().split(/\s+/).filter(Boolean);
-  // Those that can't be played come last, programs after all others.
-  const place = (x) => (x.kind === 'application' ? 2 : x.trouble ? 1 : 0);
-  const fits = (x) => (wpKind === 'all' || (wpKind === 'own' ? own.has(x.path) || !x.workshop : x.kind === wpKind))
-    && words.every((w) => (x.title || wpName(x.path)).toLowerCase().includes(w));
-  const shown = items.filter(fits).sort((a, b) => place(a) - place(b));
+  // Those that can't be played come last, programs after all others. They come from
+  // the app by name. What isn't known of one is behind what is.
+  const place = (x) => (x.kind === 'application' ? 2 : x.trouble ? 1 : 0), { sort } = wfViews.mine;
+  const before = (a, b) => (sort === 'name' ? 0 : (b[sort] ?? -1) - (a[sort] ?? -1));
+  const isOwn = (x) => own.has(x.path) || !x.workshop, filter = wfFilter();
+  const shown = items.filter((x) => words.every((w) => (x.title || wpName(x.path)).toLowerCase().includes(w)) && filter(x, isOwn(x)))
+    .sort((a, b) => place(a) - place(b) || before(a, b));
 
   const there = new Set(items.map((x) => x.path));
   for (const path of wpCards.keys()) if (!there.has(path)) wpCards.delete(path);
@@ -3661,12 +3721,12 @@ function wpShowList() {
     return card.el;
   });
 
-  const grid = $('#wpGrid'), before = [...grid.children];
+  const grid = $('#wpGrid'), had = [...grid.children];
   grid.hidden = !cards.length;
-  if (before.length !== cards.length || cards.some((c, i) => c !== before[i])) {
+  if (had.length !== cards.length || cards.some((c, i) => c !== had[i])) {
     // The focus and the view stay where they are.
     const focus = document.activeElement, top = grid.scrollTop;
-    const at = before.findIndex((c) => c.contains(focus));
+    const at = had.findIndex((c) => c.contains(focus));
     grid.replaceChildren(...cards);
     grid.scrollTop = top;
     if (at >= 0 && cards.length) (focus.isConnected ? focus : cards[Math.min(at, cards.length - 1)].firstChild).focus({ preventScroll: true });
@@ -3674,15 +3734,27 @@ function wpShowList() {
 
   $('#wpEmpty').hidden = cards.length > 0;
   if (cards.length) return;
-  const typed = $('#wpSearch').value.trim();
-  if (items.length && typed) $('#wpEmpty').textContent = `Nothing here matches \u201c${typed}\u201d.`;
-  else if (wpKind === 'own') $('#wpEmpty').textContent = 'No files of your own yet. Click Add file to pick a video, picture or web page.';
-  else if (items.length) $('#wpEmpty').textContent = 'You have no wallpapers of this kind.';
-  else {
-    $('#wpEmpty').replaceChildren(wpEl('b', '', 'No wallpapers yet'), !wpLibrary.engine
+  const typed = $('#wpSearch').value.trim(), filtered = wfFiltered('mine'), none = wfNone('mine');
+  const { only = [] } = wfViews.mine.chosen;
+  const say = (text, title) => {
+    if (!wpChanged('empty', [text, title, filtered])) return;
+    $('#wpEmpty').replaceChildren(...(title ? [wpEl('b', '', title)] : []), text);
+    if (!filtered) return;
+    const reset = wpEl('button', 'btn secondary', 'Reset filters');
+    // The button goes with that, so the keyboard goes on with the first card.
+    reset.onclick = () => { wfReset('mine'); ($('#wpGrid .wp-play') || $('#wpFold')).focus({ preventScroll: true }); };
+    const row = wpEl('div', 'row');
+    row.append(reset);
+    $('#wpEmpty').append(row);
+  };
+  if (!items.length) {
+    say(!wpLibrary.engine
       ? 'Click Add file to use a video, picture or web page of your own. The ones in the Steam Workshop need Wallpaper Engine: once you have installed it and subscribed to some, click Rescan.'
-      : 'In the Steam Workshop of Wallpaper Engine, click Subscribe on the ones you like. Once Steam has downloaded them, click Rescan. Or click Add file to use a video, picture or web page of your own.');
-  }
+      : 'In the Steam Workshop of Wallpaper Engine, click Subscribe on the ones you like. Once Steam has downloaded them, click Rescan. Or click Add file to use a video, picture or web page of your own.', 'No wallpapers yet');
+  } else if (none) say(wfNoneText(none));
+  else if (typed) say(`Nothing here matches \u201c${typed}\u201d${filtered ? ' with these filters' : ''}.`);
+  else if (only.includes(WF_OWN) && !items.some(isOwn)) say('No files of your own yet. Click Add file to pick a video, picture or web page.');
+  else say('None of your wallpapers fits these filters.');
 }
 
 // What is said on the card of a path that plays, and in which color.
@@ -3722,12 +3794,218 @@ function wpSeg(box, on, picked) {
   all.forEach((b) => { b.onclick = () => { show(b.dataset.v); picked(b.dataset.v); }; });
   show(on);
 }
-wpSeg('#wpKind', wpKind, (v) => { wpKind = v; wpFilter(); });
 $('#wpSearch').addEventListener('input', wpFilter);
+$('#wpSort').onchange = (e) => { wfViews.mine.sort = e.target.value; wfSave(); wpFilter(); };
 function wpFilter() {
   wpShow();
   $('#wpGrid').scrollTop = 0;
 }
+
+// ---- The filters beside both lists ----
+// The app says what there is to choose from, and the page adds what only it can
+// tell. What is chosen has the names that browse() has for it, and only what
+// differs from the start is kept and saved: { types: ['Scene'], hidden: ['Anime'] }.
+const WF_GROUPS = { only: 'Show only', types: 'Type', categories: 'Category', ratings: 'Age rating', resolutions: 'Resolution' };
+const WF_LISTS = [...Object.keys(WF_GROUPS), 'wanted', 'hidden']; // the last two are genres
+const WF_NOT_YET = 'Not installed yet', WF_OWN = 'Own files', WF_OTHER = 'Other';
+const WF_FOR_ALL = ['Everyone'];   // the ratings that Browse starts with
+const WF_ADULT = [...WF_FOR_ALL, 'Questionable', 'Mature']; // what "Show adult content" meant in 1.4.0
+const WF_FIRST = { mine: { sort: 'name' }, browse: { sort: 'trend', days: 7 } };
+const wfViews = {
+  // all, first: { types: [...], ... }, null until the app has said what there is.
+  // counts: the numbers at the groups' names.
+  mine: { id: '#wp', all: null, first: null, chosen: {}, folded: false, counts: [], ...WF_FIRST.mine },
+  browse: { id: '#wb', all: null, first: null, chosen: {}, folded: false, counts: [], ...WF_FIRST.browse },
+};
+const wfNarrow = matchMedia('(max-width: 1000px)'); // as in the styles: the filters lie over the cards
+let wfOver = false;                // and are opened there. That isn't remembered
+
+const wfOn = (v, key) => v.chosen[key] || v.first[key];
+const wfFiltered = (view) => Object.keys(wfViews[view].chosen).length > 0;
+function wfPut(v, key, wanted) {
+  const on = v.all[key].filter((tag) => wanted.includes(tag)), first = v.first[key];
+  if (on.length === first.length && on.every((tag, i) => tag === first[i])) delete v.chosen[key]; else v.chosen[key] = on;
+}
+// A group in which nothing is chosen, so that nothing can fit.
+const wfNone = (view) => Object.keys(WF_GROUPS).find((key) => key !== 'only' && wfViews[view].chosen[key] && !wfViews[view].chosen[key].length);
+const wfNoneText = (key) => `Nothing is chosen under \u201c${WF_GROUPS[key]}\u201d, so there is nothing to show.`;
+
+// What there is to choose from.
+function wfLearn(lists) {
+  if (!wpChanged('filters', lists)) return;
+  const genres = { wanted: lists.genres, hidden: lists.genres }, { types, categories, ratings } = lists;
+  wfViews.mine.all = { only: [...lists.only.filter((tag) => tag === 'Customizable'), WF_OWN], types: [...types, WF_OTHER], ratings, ...genres };
+  wfViews.browse.all = { only: [...lists.only, WF_NOT_YET], types, categories, ratings, resolutions: lists.resolutions.flatMap((r) => r.tags.map((x) => x.tag)), ...genres };
+  for (const [view, v] of Object.entries(wfViews)) {
+    v.first = { ...v.all, only: [], wanted: [], hidden: [] };
+    if (view === 'browse') v.first.ratings = ratings.filter((tag) => WF_FOR_ALL.includes(tag));
+    wfTidy(v);
+    wfBuild(view, lists);
+    wfShow(view);
+  }
+  wbAgain();
+}
+// Takes out what there isn't. If nothing is left of a choice, it is as at first.
+function wfTidy(v) {
+  for (const [key, was] of Object.entries(v.chosen)) {
+    if (!v.all[key] || (was.length && !v.all[key].some((tag) => was.includes(tag)))) delete v.chosen[key];
+    else wfPut(v, key, was);
+  }
+  wfPut(v, 'hidden', wfOn(v, 'hidden').filter((tag) => !wfOn(v, 'wanted').includes(tag)));
+}
+
+// What was saved. The file can have anything in it.
+function wfTake({ wallpaperFilters: saved, workshopAdult }) {
+  if (saved === undefined && workshopAdult === true) saved = { browse: { ratings: WF_ADULT } };
+  for (const [view, v] of Object.entries(wfViews)) {
+    const had = (saved && saved[view]) || {};
+    v.chosen = Object.fromEntries(WF_LISTS.filter((key) => Array.isArray(had[key])).map((key) => [key, had[key]]));
+    const known = (select, value) => ([...$(select).options].find((o) => o.value === String(value) && value !== 'match') || {}).value;
+    v.sort = known(v.id + 'Sort', had.sort) || WF_FIRST[view].sort;
+    if (view === 'browse') v.days = +known('#wbDays', had.days) || WF_FIRST.browse.days;
+    v.folded = had.folded === true;
+    if (v.all) wfTidy(v);
+    wfShow(view);
+  }
+  $('#wpSort').value = wfViews.mine.sort;
+  wbShowSort();
+  wpShow();
+  wbAgain();
+}
+function wfSave() {
+  const saved = Object.entries(wfViews).map(([view, v]) => {
+    const differs = Object.keys(WF_FIRST[view]).filter((key) => v[key] !== WF_FIRST[view][key]).map((key) => [key, v[key]]);
+    return [view, { ...v.chosen, ...Object.fromEntries(differs), ...(v.folded && { folded: true }) }];
+  });
+  saveSetting({ wallpaperFilters: Object.fromEntries(saved) });
+}
+
+// Whether an item of My wallpapers fits. What isn't known of one isn't held against
+// it, except under a wanted genre.
+function wfFilter() {
+  const v = wfViews.mine;
+  const [only, types, ratings, wanted, hidden] = ['only', 'types', 'ratings', 'wanted', 'hidden'].map((key) => wfOn(v, key));
+  return (x, own) => {
+    const type = v.all.types.find((tag) => tag.toLowerCase() === x.kind) || WF_OTHER, has = (tag) => x.tags.includes(tag);
+    return types.includes(type) && (!x.rating || ratings.includes(x.rating))
+      && !(only.includes('Customizable') && x.customizable === false) && !(only.includes(WF_OWN) && !own)
+      && (wanted.length ? wanted.some(has) : true) && (wanted.length > 1 || !hidden.some(has)); // as Browse does it
+  };
+}
+
+function wfBuild(view, { resolutions }) {
+  const v = wfViews[view], side = $(v.id + 'Side');
+  v.counts = [];
+  const group = (name, keys, ...parts) => {
+    const el = wpEl('details', ''), title = wpEl('summary', ''), count = wpEl('span', 'wf-count'), body = wpEl('div', '');
+    title.append(wpEl('b', '', name), count);
+    body.setAttribute('role', 'group');
+    body.setAttribute('aria-label', name);
+    body.append(...parts);
+    el.append(title, body);
+    el.open = name !== WF_GROUPS.resolutions; // that one is long, and few need it
+    v.counts.push([count, keys]);
+    return el;
+  };
+  const changed = () => { wfSave(); wfShow(view); if (view === 'browse') wbSoon(); else wpFilter(); };
+  const box = (key, tag, text = tag) => {
+    const el = wpEl('label', ''), input = wpEl('input', '');
+    Object.assign(input, { type: 'checkbox', name: key, value: tag });
+    input.onchange = () => { wfPut(v, key, input.checked ? [...wfOn(v, key), tag] : wfOn(v, key).filter((x) => x !== tag)); changed(); };
+    el.append(input, text);
+    return el;
+  };
+  // Resolutions for one kind of screen.
+  const screen = ({ name, tags }) => {
+    const el = wpEl('div', ''), head = wpEl('div', 'wf-sub'), here = tags.map((x) => x.tag);
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', name);
+    head.append(wpEl('b', '', name));
+    for (const [word, on] of [['All', here], ['None', []]]) {
+      const b = wpEl('button', '', word);
+      b.setAttribute('aria-label', `${word} of ${name}`);
+      b.onclick = () => { wfPut(v, 'resolutions', [...wfOn(v, 'resolutions').filter((x) => !here.includes(x)), ...on]); changed(); };
+      head.append(b);
+    }
+    el.append(head, ...tags.map(({ tag, label }) => box('resolutions', tag, label)));
+    return el;
+  };
+  const genre = (name) => {
+    const b = wpEl('button', 'wf-genre');
+    b.value = name;
+    b.append(wpEl('span', 'wf-mark'), wpEl('span', '', name), wpEl('span', 'wf-word'));
+    // Neither, wanted, hidden, and round again.
+    b.onclick = () => {
+      const wanted = wfOn(v, 'wanted'), hidden = wfOn(v, 'hidden'), was = wanted.includes(name), not = hidden.includes(name);
+      wfPut(v, 'wanted', was ? wanted.filter((x) => x !== name) : not ? wanted : [...wanted, name]);
+      wfPut(v, 'hidden', not ? hidden.filter((x) => x !== name) : was ? [...hidden, name] : hidden);
+      changed();
+    };
+    return b;
+  };
+  const head = wpEl('div', 'wf-head'), reset = wpEl('button', 'wf-reset', 'Reset');
+  reset.onclick = () => wfReset(view);
+  head.append(wpEl('b', '', 'Filters'), reset);
+  side.replaceChildren(head, ...Object.keys(WF_GROUPS).filter((key) => v.all[key])
+    .map((key) => group(WF_GROUPS[key], [key], ...(key === 'resolutions' ? resolutions.map(screen) : v.all[key].map((tag) => box(key, tag))))),
+  group('Genre', ['wanted', 'hidden'],
+    wpEl('p', 'wf-hint', "Click once for wanted, twice for hidden. With several wanted, any of them will do, and hidden ones don't count."), ...v.all.wanted.map(genre)));
+}
+
+const wfOpen = (view) => (wfNarrow.matches ? wfOver : !wfViews[view].folded);
+function wfShow(view) {
+  const v = wfViews[view], side = $(v.id + 'Side'), fold = $(v.id + 'Fold'), open = wfOpen(view);
+  side.hidden = !open;
+  $(v.id + 'Cover').hidden = !open || !wfNarrow.matches;
+  fold.setAttribute('aria-expanded', open);
+  if (!v.all) return;
+  side.querySelectorAll('input').forEach((i) => { i.checked = wfOn(v, i.name).includes(i.value); });
+  const wanted = wfOn(v, 'wanted'), hidden = wfOn(v, 'hidden');
+  side.querySelectorAll('.wf-genre').forEach((b) => {
+    const is = wanted.includes(b.value) ? 'wanted' : hidden.includes(b.value) ? 'hidden' : '', idle = is === 'hidden' && wanted.length > 1;
+    if (is) b.dataset.is = is; else delete b.dataset.is;
+    b.classList.toggle('idle', idle);
+    b.lastChild.textContent = is && is[0].toUpperCase() + is.slice(1);
+    b.setAttribute('aria-label', `${b.value}: ${is || 'neutral'}${idle ? ", which doesn't count now" : ''}`);
+  });
+  const differs = (key) => v.all[key].filter((tag) => wfOn(v, key).includes(tag) !== v.first[key].includes(tag)).length;
+  let all = 0;
+  const count = (el, n) => {
+    el.hidden = !n;
+    el.replaceChildren(...(n ? [' ' + n, wpEl('span', 'wf-read', ' changed')] : []));
+  };
+  for (const [el, keys] of v.counts) {
+    const n = keys.reduce((sum, key) => sum + differs(key), 0);
+    count(el, n);
+    all += n;
+  }
+  count(fold.querySelector('.wf-count'), all);
+  const reset = side.querySelector('.wf-reset'); // not `disabled`, or the keyboard would lose its place
+  if (all) reset.removeAttribute('aria-disabled'); else reset.setAttribute('aria-disabled', 'true');
+}
+function wfReset(view) {
+  if (!wfFiltered(view)) return;
+  wfViews[view].chosen = {};
+  wfSave();
+  wfShow(view);
+  if (view === 'browse') wbAnew(); else wpFilter();
+}
+
+function wfShut(view) {
+  wfOver = false;
+  wfShow(view);
+  $(wfViews[view].id + 'Fold').focus();
+}
+for (const [view, v] of Object.entries(wfViews)) {
+  $(v.id + 'Fold').onclick = () => {
+    if (wfNarrow.matches) wfOver = !wfOver; else { v.folded = !v.folded; wfSave(); }
+    wfShow(view);
+  };
+  $(v.id + 'Cover').onclick = () => wfShut(view);
+  $(v.id + 'Side').parentNode.parentNode.addEventListener('keydown', (e) => { if (e.key === 'Escape' && wfNarrow.matches && wfOver) wfShut(view); });
+  wfShow(view);
+}
+wfNarrow.addEventListener('change', () => { wfOver = false; Object.keys(wfViews).forEach(wfShow); });
 
 async function wpBusy(button, text, work) {
   const name = button.textContent, focused = document.activeElement === button;
@@ -3803,18 +4081,20 @@ const WB_MOST = 1000;              // cards
 const WB_TYPING = 400;             // ms after the last letter
 const WB_CLICKED = 1000;           // ms that a card stays off after Steam was opened
 const WB_AHEAD = 600;              // px below the view, or as many as it is high: with fewer the next page is asked for
-const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them
+const WB_STOPPED_AT = 2;           // so many pages in a row with nothing new on them ...
+const WB_FEW = 5, WB_FEW_AT = 5;   // ... or so many with fewer new ones than that
 const WB_WHY = 300;                // letters of a reason
 const WB_PICTURES = /^https:\/\/(images\.steamusercontent\.com|steamuserimages-a\.akamaihd\.net)\//;
 const WB_REPLACED = 'Something else was searched for since.'; // the app dropped a question for a newer one
 let wbBrowsing = false;            // this view is the chosen one
-let wbKind = 'all';
 let wbQuery = null;                // what the list is of, null before the first question
+let wbNotYet = false;              // and whether what is installed is left out
+let wbMatch = true;                // a search is sorted by the best match, until another order is picked for it
 let wbTurn = 0;                    // counts the lists: an answer for an older one is dropped
 let wbTyping = null;               // the timer while something is typed
 let wbBusy = false;                // a question is on its way
 let wbStop = null;                 // why no more is asked for by itself: { text, err, buttons }
-let wbPage = 0, wbEmpty = 0;       // the last page that is here, and how many had nothing new since one had
+let wbPage = 0, wbEmpty = 0, wbThin = 0; // the last page that is here, and how many had nothing or little new since one had
 const wbCards = new Map();         // id -> { item, el, play, pic, since, near, img, trouble }, in Steam's order; trouble: why Steam didn't open
 const wbWaiting = new Set();       // ids that were opened in Steam and may arrive
 const wbClicked = new Set();       // ids whose click isn't over yet, so another one doesn't count
@@ -3831,6 +4111,28 @@ function wbSize(bytes) {
   return mb >= 10 ? Math.round(mb) + ' MB' : wbTidy(Math.max(mb, 0.1)) + ' MB';
 }
 
+// What is to be asked for, without the page.
+function wbAsks() {
+  const { chosen, days } = wfViews.browse, sort = $('#wbSort').value;
+  const { only = [], wanted = [], hidden = [], ratings = WF_FOR_ALL, ...rest } = chosen;
+  const tags = only.filter((tag) => tag !== WF_NOT_YET);
+  return { search: $('#wbSearch').value.trim(), sort, ...(sort === 'trend' && { days }), ratings, ...rest,
+    ...(tags.length && { only: tags }), ...((wanted.length || hidden.length) && { genres: { wanted, hidden } }) };
+}
+// Who has the number of an item, or a link to it, wants that one.
+const wbLeavesOut = ({ search }) => (wfViews.browse.chosen.only || []).includes(WF_NOT_YET) && !/^\d+$|steamcommunity\.com\/.*[?&]id=\d/i.test(search);
+// The saved filters are here, or what there is to choose from: that may be another list.
+function wbAgain() {
+  if (wbQuery && JSON.stringify([wbAsks(), wbLeavesOut(wbAsks())]) !== JSON.stringify([wbQuery, wbNotYet])) wbAnew();
+}
+// Something was typed or clicked, and there may be more of it.
+function wbSoon() {
+  clearTimeout(wbTyping);
+  wbTyping = setTimeout(wbAnew, WB_TYPING);
+  wbTurn++; // what is on its way is of the old list
+  wbBusy = false;
+}
+
 // A new list, from the first page.
 function wbAnew() {
   clearTimeout(wbTyping);
@@ -3838,8 +4140,9 @@ function wbAnew() {
   wbTurn++;
   wbBusy = false;
   wbStop = null;
-  wbPage = wbEmpty = 0;
-  wbQuery = { search: $('#wbSearch').value.trim(), sort: $('#wbSort').value, kind: wbKind === 'all' ? null : wbKind, adult: $('#wbAdult').checked };
+  wbPage = wbEmpty = wbThin = 0;
+  wbQuery = wbAsks();
+  wbNotYet = wbLeavesOut(wbQuery);
   wbNear.disconnect();
   for (const card of wbCards.values()) { card.near = false; wbPicture(card); }
   wbCards.clear();
@@ -3868,11 +4171,15 @@ async function wbMore() {
   wbPage++;
   const added = wbAdd(r.items);
   wbEmpty = added.length ? 0 : wbEmpty + 1;
-  if (wbPage === 1 && !r.items.length) {
-    wbStop = { text: wbQuery.search ? `Nothing in the Workshop matches \u201c${wbQuery.search}\u201d.` : 'The Workshop has nothing of this kind.' };
-  } else if (wbCards.size >= WB_MOST) wbStop = { text: `Search to narrow it down. Only the first ${WB_MOST} are shown here.` };
+  wbThin = added.length < WB_FEW ? wbThin + 1 : 0;
+  const reset = wfFiltered('browse') ? ['reset'] : [];
+  if (!wbCards.size && wbPage >= r.pages) wbStop = { text: wbNothing(), buttons: reset };
+  else if (wbCards.size >= WB_MOST) wbStop = { text: `Search to narrow it down. Only the first ${WB_MOST} are shown here.` };
   else if (wbPage >= r.pages) wbStop = { text: "That's all of them." };
-  else if (wbEmpty >= WB_STOPPED_AT) wbStop = { buttons: ['further'] };
+  else if (wbEmpty >= WB_STOPPED_AT || wbThin >= WB_FEW_AT) {
+    // The filters can leave out nearly all. That would go on for minutes.
+    wbStop = wbCards.size ? { buttons: ['further'] } : { text: `Nothing on the first ${wbPage} of ${r.pages} pages.`, buttons: ['further', ...reset] };
+  }
   const focused = document.activeElement === $('#wbFoot'); // a button there was clicked
   wbShowFoot();
   wbMark();
@@ -3880,10 +4187,18 @@ async function wbMore() {
   wbMore(); // the window may be taller than that
 }
 
+function wbNothing() {
+  const none = wfNone('browse'), filtered = wfFiltered('browse');
+  if (none) return wfNoneText(none);
+  if (wbQuery.search) return `Nothing in the Workshop matches \u201c${wbQuery.search}\u201d${filtered ? ' with these filters' : ''}.`;
+  return filtered ? 'The Workshop has nothing with these filters.' : 'The Workshop has nothing to show.';
+}
+
 // What is below the cards: that more is coming, or why it isn't.
 const WB_BUTTONS = {
   again: ['Try again', wbGoOn],
   further: ['Look further', wbGoOn],
+  reset: ['Reset filters', () => { wfReset('browse'); $('#wbFoot').focus({ preventScroll: true }); }], // and then the first card
   steam: ['Open the Workshop in Steam', (e) => wpBusy(e.target, 'Opening\u2026', async () => {
     wpSay('');
     const r = await window.rgb.wallpapers.openInSteam();
@@ -3892,7 +4207,7 @@ const WB_BUTTONS = {
 };
 function wbGoOn() {
   wbStop = null;
-  wbEmpty = 0;
+  wbEmpty = wbThin = 0;
   wbMore();
 }
 function wbShowFoot() {
@@ -3921,6 +4236,7 @@ function wbAdd(items) {
     if (wbCards.size >= WB_MOST) break;
     if (wbCards.has(item.id)) continue;
     const card = wbCard(item.path ? item : { ...item, ...wbArrived.get(item.id) });
+    if (wbNotYet && (card.item.path || card.item.trouble)) continue; // one without either may still be on its way
     wbCards.set(item.id, card);
     wbHere(card.item);
     added.push(card);
@@ -4071,6 +4387,8 @@ function wbVisit() {
 }
 wpSeg('#wpView', 'mine', (v) => {
   wbBrowsing = v === 'browse';
+  wfOver = false;
+  wfShow(v);
   $('#wpMine').hidden = wbBrowsing;
   $('#wpBrowse').hidden = $('#wbHow').hidden = !wbBrowsing;
   wpSay('');
@@ -4085,21 +4403,28 @@ document.addEventListener('visibilitychange', () => {
 $('#wbGrid').addEventListener('scroll', wbMore);
 new ResizeObserver(wbMore).observe($('#wbGrid'));
 $('#wbSearch').addEventListener('input', () => {
+  wbShowSort();
   if (!wbTyping && wbQuery && $('#wbSearch').value.trim() === wbQuery.search) return; // only a space
-  clearTimeout(wbTyping);
-  wbTyping = setTimeout(wbAnew, WB_TYPING);
-  wbTurn++; // what is on its way is of the old list
-  wbBusy = false;
+  wbSoon();
 });
-$('#wbSort').onchange = wbAnew;
-wpSeg('#wbKind', wbKind, (v) => { wbKind = v; wbAnew(); });
-function wbShowAdult(on) {
-  $('#wbAdult').checked = on;
-  $('#wbAdultHint').hidden = !on;
-  if (wbQuery) wbAnew();
+// The best match is there as long as something is searched for, and isn't saved.
+function wbShowSort() {
+  const { sort, days } = wfViews.browse, box = $('#wbSort'), searches = !!$('#wbSearch').value.trim();
+  const match = box.querySelector('[value="match"]');
+  if (searches && !match) box.append(new Option('Best match', 'match'));
+  if (!searches && match) match.remove();
+  if (!searches) wbMatch = true;
+  box.value = searches && wbMatch ? 'match' : sort;
+  $('#wbDays').value = days;
+  $('#wbDays').hidden = box.value !== 'trend';
 }
-document.querySelector('label[for="wbAdult"]').title = $('#wbAdultHint').textContent;
-$('#wbAdult').onchange = (e) => { wbShowAdult(e.target.checked); saveSetting({ workshopAdult: e.target.checked }); };
+$('#wbSort').onchange = (e) => {
+  wbMatch = e.target.value === 'match';
+  if (!wbMatch) { wfViews.browse.sort = e.target.value; wfSave(); }
+  wbShowSort();
+  wbSoon();
+};
+$('#wbDays').onchange = (e) => { wfViews.browse.days = +e.target.value; wfSave(); wbSoon(); };
 
 // ---- Settings page ----
 // Same named presets as ClipVault / PC Shield: (label, accent, accent2, bg, panel).
@@ -4189,8 +4514,8 @@ function initSettings(settings, info) {
   // Updates
   $('#setAutoUpd').checked = appSettings.autoUpdateCheck !== false;
   $('#setAutoUpd').onchange = (e) => saveSetting({ autoUpdateCheck: e.target.checked });
-  // Browse Workshop
-  if ($('#wbAdult').checked !== (appSettings.workshopAdult === true)) wbShowAdult(!$('#wbAdult').checked);
+  // Wallpapers
+  wfTake(appSettings);
   // GIF search key
   GIPHY_KEY = info.giphyKey || '';
   $('#setGiphyKey').value = appSettings.giphyKey || '';

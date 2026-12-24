@@ -115,11 +115,22 @@ const LAYOUT = { elements: [
   { type: 'text', text: 'LIQUID', x: 320, y: 440, size: 48, color: '#7c5cff' },
 ] };
 
+// What the page can choose from, as the app has it (app/src/workshop.rs, filters()).
+function filters() {
+  const source = read('crates/core/src/wallpapers/workshop.rs');
+  const texts = (part) => [...part.matchAll(/"([^"]*)"/g)].map(([, text]) => text);
+  const list = (name) => texts(source.match(new RegExp(`const ${name}: \\[&str; \\d+\\] = \\[([^\\]]*)\\]`))[1]);
+  const resolutions = [...source.matchAll(/name: "([^"]*)",\s*begins: "([^"]*)",\s*tags: &\[([^\]]*)\]/g)]
+    .map(([, name, begins, tags]) => ({ name, tags: texts(tags).map((tag) => ({ tag, label: tag.slice(begins.length) })) }));
+  return { only: list('ONLY'), types: list('TYPES'), categories: list('CATEGORIES'), ratings: list('RATINGS'), resolutions, genres: list('GENRES') };
+}
+
 const WORKSHOP = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\';
+const about = { tags: [], rating: null, customizable: false, added: null, updated: null, size: null };
 // An item of the Steam Workshop. Its folder's name is its Workshop id.
 const workshop = (id, title, kind, more = {}) => (
-  { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, finished: true, trouble: null, ...more });
-const ownFile = (path, title, kind, more = {}) => ({ path, title, kind, preview: null, workshop: false, finished: false, trouble: null, ...more });
+  { path: WORKSHOP + id, title, kind, preview: WORKSHOP + id + '\\preview.jpg', workshop: true, finished: true, trouble: null, ...about, ...more });
+const ownFile = (path, title, kind, more = {}) => ({ path, title, kind, preview: null, workshop: false, finished: false, trouble: null, ...about, ...more });
 const monitor = (n, name, primary = false) => ({ id: `\\\\?\\DISPLAY#DEL40F${n}#5&1&0&UID25${n}#{e6f07b5f}`, name, primary });
 
 function wallpapers() {
@@ -139,14 +150,17 @@ function wallpapers() {
     monitors: [monitor(1, 'DELL U2720Q', true)],
     choice: { own: [own], monitors: {}, fps: 30, volume: 50, muted: true, pause: true, atStartup: true },
     status: { monitors: {} },
+    filters: filters(),
     found: null,  // the items the next scan finds, if they are others
     chosen: [],   // the files picked in the next dialog
+    blank: ownFile('', '', 'video'), // what a new item is made of
   };
 }
 
-// An item in Steam's own list, as the app hands it on.
+// An item in Steam's own list, as the app hands it on. Only Steam sees its `tags`.
+const TAGS = ['Everyone', 'Wallpaper', '1920 x 1080'];
 const found = (id, title, kind, more = {}) => (
-  { id, title, kind, picture: `https://images.steamusercontent.com/ugc/${id}/`, subscribers: 12345, size: 36 * 1048576, adult: false, ...more });
+  { id, title, kind, picture: `https://images.steamusercontent.com/ugc/${id}/`, subscribers: 12345, size: 36 * 1048576, tags: TAGS, ...more });
 const manyFound = (n) => Array.from({ length: n }, (_, i) => found(String(5001 + i), 'Item ' + (1001 + i), ['scene', 'video', 'web'][i % 3]));
 
 function steam() {
@@ -328,7 +342,7 @@ function fakeTauri(d) {
     told();
   };
   app.plug = (monitors) => { w.monitors = monitors; app.emit('wallpapers-monitors', monitors); applied(); };
-  const overview = () => { const { found, chosen, ...all } = w; return { ok: true, ...all }; };
+  const overview = () => { const { found, chosen, blank, ...all } = w; return { ok: true, ...all }; };
   const SETTINGS = { fps: (v) => [15, 30, 60].includes(v), volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
     muted: (v) => typeof v === 'boolean', pause: (v) => typeof v === 'boolean', atStartup: (v) => typeof v === 'boolean' };
   Object.assign(answers, {
@@ -357,7 +371,7 @@ function fakeTauri(d) {
     },
     wallpapers_add: () => {
       for (const path of w.chosen) {
-        w.items.push({ path, title: path.replace(/^.*\\|\.\w+$/g, ''), kind: 'video', preview: null, workshop: false, finished: false, trouble: null });
+        w.items.push({ ...w.blank, path, title: path.replace(/^.*\\|\.\w+$/g, '') });
         w.choice.own.push(path);
       }
       w.chosen = [];
@@ -382,12 +396,22 @@ function fakeTauri(d) {
   Object.assign(answers, {
     workshop_browse: ({ query: q }) => {
       if (steam.next.length) return steam.next.shift();
-      const words = q.search.toLowerCase();
-      const all = steam.items.filter((x) => x.title.toLowerCase().includes(words) && (!q.kind || x.kind === q.kind) && (q.adult || !x.adult));
+      const lists = w.filters, words = q.search.toLowerCase();
+      // What is left out is as at first. Of these four an item has one of each.
+      const groups = [[lists.types, q.types], [lists.categories, q.categories], [lists.resolutions.flatMap((r) => r.tags.map((t) => t.tag)), q.resolutions],
+        [lists.ratings, q.ratings || ['Everyone']]].map(([all, on]) => [all, all.filter((tag) => !on || on.includes(tag))]);
+      if (groups.some(([, on]) => !on.length)) return { ok: true, page: q.page, pages: 0, count: 0, items: [] };
+      const { wanted = [], hidden = [] } = q.genres || {}, several = wanted.length > 1;
+      const fits = (x) => {
+        const tags = [...x.tags, ...lists.types.filter((type) => type.toLowerCase() === x.kind)], has = (tag) => tags.includes(tag);
+        return x.title.toLowerCase().includes(words) && groups.every(([all, on]) => on.length === all.length || on.some(has)) && (q.only || []).every(has)
+          && (!wanted.length || wanted.some(has)) && (several || !hidden.some(has));
+      };
+      const all = steam.items.filter(fits);
       if (q.sort === 'newest') all.reverse();
       const items = all.slice((q.page - 1) * steam.aPage, q.page * steam.aPage).slice(0, steam.sends[q.page]);
       return { ok: true, page: q.page, pages: Math.ceil(all.length / steam.aPage), count: all.length,
-        items: items.map(({ adult, ...x }) => ({ ...x, ...finished(x.id) })) };
+        items: items.map(({ tags, ...x }) => ({ ...x, ...finished(x.id) })) };
     },
     workshop_open: () => (steam.noSteam ? no(steam.noSteam) : fine),
   });
@@ -395,7 +419,7 @@ function fakeTauri(d) {
   app.download = (id, finished = true, trouble = null) => {
     const { title, kind } = steam.items.find((x) => x.id === id);
     const path = 'D:\\Steam\\steamapps\\workshop\\content\\431960\\' + id;
-    const item = { path, title, kind, preview: null, workshop: true, finished, trouble };
+    const item = { ...w.blank, path, title, kind, workshop: true, finished, trouble };
     w.items = [...w.items.filter((x) => x.path !== path), item];
     return path;
   };
@@ -464,4 +488,4 @@ async function outside(target) {
   });
 }
 
-module.exports = { newMouse, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };
+module.exports = { newMouse, filters, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT, SQUARE };

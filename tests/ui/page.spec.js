@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { chromium } = require('playwright');
-const { newMouse, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
+const { newMouse, filters, serve, appData, fakeTauri, outside, workshop, manyFound, ownFile, monitor, GIF, PICTURE, LAYOUT } = require('./fake-app.js');
 
 const UI = path.join(__dirname, '../../ui');
 let server, browser;
@@ -1238,6 +1238,12 @@ describe('wallpapers', () => {
     await until(page, () => app.count('wallpapers_get') > 0 && !document.querySelector('#wpNow').hidden);
     return page;
   }
+  // The filters of a view: '#wpSide' or '#wbSide'.
+  const box = (page, side, name, value) => page.locator(`${side} input[name="${name}"][value="${value}"]`);
+  const ticked = (page, side, name) => page.locator(`${side} input[name="${name}"]:checked`).evaluateAll((all) => all.map((i) => i.value));
+  const genre = (page, side, name) => page.locator(`${side} .wf-genre`, { hasText: name });
+  const toldOf = (page, side, name) => genre(page, side, name).getAttribute('aria-label');
+  const saved = async (page) => (await calls(page, 'settings_set')).map((a) => a.partial);
   const withTwo = (t, change, more) => tab(t, (w, d) => { two(d); if (change) change(w, d); }, more);
 
   test('the tab lists wallpapers with picture, title and kind', async (t) => {
@@ -1395,19 +1401,8 @@ describe('wallpapers', () => {
     assert.equal(await count(page, 'wallpapers_pick'), 0);
   });
 
-  test('search and the kind filter', async (t) => {
+  test('the search takes words in any order', async (t) => {
     const page = await tab(t);
-    const kind = (v) => page.click(`#wpKind button[data-v="${v}"]`);
-    assert.deepEqual(await page.locator('#wpKind button').allTextContents(), ['All', 'Scenes', 'Videos', 'Web', 'Own files']);
-    await kind('scene');
-    assert.deepEqual(await titles(page), ['Forest Rain', 'Lost Harbor']);
-    await kind('video');
-    assert.deepEqual(await titles(page), ['Holiday & sea', 'Neon Street']);
-    await kind('web');
-    assert.deepEqual(await titles(page), ['Star Clock']);
-    await kind('own');
-    assert.deepEqual(await titles(page), ['Holiday & sea']);
-    await kind('all');
     await page.fill('#wpSearch', ' STREET neon ');
     assert.deepEqual(await titles(page), ['Neon Street']);
     await page.fill('#wpSearch', '<i>nope');
@@ -1416,6 +1411,100 @@ describe('wallpapers', () => {
     await page.fill('#wpSearch', '');
     assert.equal((await titles(page)).length, 6);
     assert.ok(!await page.isVisible('#wpEmpty'));
+  });
+
+  // What My wallpapers can be filtered by. `null` is what isn't known of an item.
+  const tagged = (w) => {
+    const about = {
+      'Forest Rain': { tags: ['Nature'], rating: 'Everyone', customizable: true, added: 300, updated: 10, size: 5 },
+      'Neon Street': { tags: ['Cyberpunk', 'Relaxing'], rating: 'Questionable', customizable: false, added: 100, updated: 30, size: 50 },
+      'Star Clock': { tags: ['Relaxing'], rating: 'Mature', customizable: null, added: 200, updated: 20, size: null },
+      'Holiday & sea': { added: 400, updated: null, size: 7 },
+    };
+    for (const item of w.items) Object.assign(item, about[item.title]);
+    w.items = w.items.filter((x) => about[x.title]);
+    w.items.push(ownFile('C:\\Pictures\\Tulips.png', 'Tulips', 'image'));
+  };
+  const ALL = ['Forest Rain', 'Holiday & sea', 'Neon Street', 'Star Clock', 'Tulips'];
+
+  test('My wallpapers is filtered by what the items say of themselves', async (t) => {
+    const page = await tab(t, tagged);
+    const side = '#wpSide';
+    const click = (name, value) => box(page, side, name, value).click();
+    assert.deepEqual(await page.locator(`${side} summary b`).allTextContents(), ['Show only', 'Type', 'Age rating', 'Genre']);
+    assert.deepEqual(await page.locator(`${side} label`).allTextContents(),
+      ['Customizable', 'Own files', 'Scene', 'Video', 'Web', 'Other', 'Everyone', 'Questionable', 'Mature']);
+    // Everything that was subscribed to is shown at first, whatever its rating.
+    assert.deepEqual(await titles(page), ALL);
+    assert.deepEqual([await ticked(page, side, 'only'), await ticked(page, side, 'ratings')], [[], ['Everyone', 'Questionable', 'Mature']]);
+    const shows = async (what, wanted) => assert.deepEqual(await titles(page), wanted, what);
+    await click('types', 'Video');
+    await shows('no videos', ['Forest Rain', 'Star Clock', 'Tulips']);
+    await click('types', 'Other');
+    await shows('no pictures either', ['Forest Rain', 'Star Clock']);
+    await page.click(`${side} .wf-reset`);
+    await shows('all again', ALL);
+    // What isn't known isn't held against an item.
+    await click('ratings', 'Mature');
+    await click('ratings', 'Questionable');
+    await shows('for everyone', ['Forest Rain', 'Holiday & sea', 'Tulips']);
+    await click('ratings', 'Questionable');
+    await click('ratings', 'Mature');
+    await click('only', 'Customizable');
+    await shows('customizable', ['Forest Rain', 'Star Clock']);
+    await click('only', 'Customizable');
+    await click('only', 'Own files');
+    await shows('own files', ['Holiday & sea', 'Tulips']);
+    await click('only', 'Own files');
+    // Except under a wanted genre.
+    await genre(page, side, 'Nature').click();
+    await shows('Nature', ['Forest Rain']);
+    await genre(page, side, 'Relaxing').click();
+    await shows('Nature or Relaxing', ['Forest Rain', 'Neon Street', 'Star Clock']);
+    await genre(page, side, 'Cyberpunk').click({ clickCount: 2 });
+    await shows('any of several wanted, whatever is hidden', ['Forest Rain', 'Neon Street', 'Star Clock']);
+    await genre(page, side, 'Nature').click();
+    await genre(page, side, 'Nature').click();
+    await shows('only Relaxing, without Cyberpunk', ['Star Clock']);
+    await genre(page, side, 'Relaxing').click();
+    await shows('hidden: Cyberpunk and Relaxing', ['Forest Rain', 'Holiday & sea', 'Tulips']);
+    // The search is on top of that.
+    await page.fill('#wpSearch', 'neon');
+    assert.equal(await text(page, '#wpEmpty'), 'Nothing here matches \u201cneon\u201d with these filters.Reset filters');
+    await page.click('#wpEmpty button');
+    await shows('found', ['Neon Street']);
+    await page.fill('#wpSearch', '');
+    await click('types', 'Scene');
+    await click('types', 'Video');
+    await click('types', 'Web');
+    await click('types', 'Other');
+    assert.equal(await text(page, '#wpEmpty'), 'Nothing is chosen under \u201cType\u201d, so there is nothing to show.Reset filters');
+    await page.click('#wpEmpty button');
+    await shows('all at the end', ALL);
+    assert.equal(await count(page, 'workshop_browse'), 0);
+    assert.equal(await count(page, 'wallpapers_scan'), 0);
+  });
+
+  test('My wallpapers is sorted, with what is not known at the end', async (t) => {
+    const page = await tab(t, (w) => { tagged(w); w.items[0].trouble = 'It is gone.'; });
+    assert.deepEqual(await page.locator('#wpSort option').allTextContents(), ['Name', 'Recently added', 'Recently updated', 'Largest']);
+    assert.equal(await page.inputValue('#wpSort'), 'name');
+    for (const [sort, wanted] of [['added', ['Holiday & sea', 'Star Clock', 'Neon Street', 'Tulips']], ['updated', ['Neon Street', 'Star Clock', 'Holiday & sea', 'Tulips']],
+      ['size', ['Neon Street', 'Holiday & sea', 'Star Clock', 'Tulips']], ['name', ['Holiday & sea', 'Neon Street', 'Star Clock', 'Tulips']]]) {
+      await page.selectOption('#wpSort', sort);
+      assert.deepEqual(await titles(page), [...wanted, 'Forest Rain'], sort); // that one can't be played
+    }
+    assert.equal(await count(page, 'workshop_browse'), 0);
+  });
+
+  test('without files of its own the list says how to add some', async (t) => {
+    const page = await tab(t, (w) => { w.items = w.items.filter((x) => x.workshop); w.choice.own = []; });
+    await box(page, '#wpSide', 'only', 'Own files').click();
+    assert.equal(await text(page, '#wpEmpty'), 'No files of your own yet. Click Add file to pick a video, picture or web page.Reset filters');
+    await page.click('#wpEmpty button');
+    assert.equal((await titles(page)).length, 5);
+    // The keyboard doesn't get lost with the button.
+    assert.notEqual(await page.evaluate(() => document.activeElement.tagName), 'BODY');
   });
 
   test('titles are text, not HTML', async (t) => {
@@ -1471,6 +1560,11 @@ describe('wallpapers', () => {
 
   test('volume, mute, frame rate, pause and startup are sent', async (t) => {
     const page = await tab(t);
+    // All in one bar, below everything else, and each with its full meaning.
+    const bar = await page.locator('#wpSettings').boundingBox();
+    assert.ok(bar.height <= 60, `${bar.height} high`);
+    assert.deepEqual(await page.locator('#wpSettings label[for]').evaluateAll((all) => all.map((l) => [l.textContent, l.title])), [['Volume', ''], ['Mute', ''],
+      ['Pause when covered', 'Pause while an app is fullscreen or maximized'], ['Show at startup', 'Show again when RGB Studio starts']]);
     const shown = () => page.evaluate(() => [wpVolume.value, wpVolumeText.textContent, wpMuted.checked, document.querySelector('#wpFps .on').textContent, wpPause.checked, wpStartup.checked]);
     assert.deepEqual(await shown(), ['50', '50%', true, '30', true, true]);
     await slide(page, '#wpVolume', [51, 60, 72]);
@@ -2035,7 +2129,14 @@ describe('wallpapers', () => {
     }, hidden);
     // From now on time only passes with clock.runFor().
     const stopClock = async (page) => { await page.clock.install({ time: 0 }); await page.clock.pauseAt(1000); };
-    const FIRST = { search: '', sort: 'trend', kind: null, adult: false, page: 1 };
+    const FIRST = { search: '', sort: 'trend', days: 7, ratings: ['Everyone'], page: 1 };
+    const searched = (search, more) => ({ search, sort: 'match', ratings: ['Everyone'], page: 1, ...more });
+    const SIDE = '#wbSide';
+    // Only these types.
+    const types = async (page, ...wanted) => {
+      for (const type of ['Scene', 'Video', 'Web']) await box(page, SIDE, 'types', type).setChecked(wanted.includes(type));
+    };
+    const allTypes = (page) => types(page, 'Scene', 'Video', 'Web');
 
     test('Steam is asked when Browse is opened, and its items are shown in its order', async (t) => {
       const page = await tab(t, (w, d) => {
@@ -2128,18 +2229,34 @@ describe('wallpapers', () => {
       await page.fill('#wbSearch', '<b>nope</b>');
       await footIs(page, 'Nothing in the Workshop matches \u201c<b>nope</b>\u201d.');
       assert.equal(await page.locator('#wbFoot b, #wbFoot button').count(), 0);
-      for (const more of [{ pages: 1, count: 1 }, { pages: 9, count: 270 }]) {
-        await page.evaluate((m) => app.data.steam.next.push({ ok: true, items: [], page: 1, ...m }), more);
-        const before = await count(page, 'workshop_browse');
-        await page.click(`#wbKind button[data-v="${more.pages === 1 ? 'web' : 'scene'}"]`);
-        await until(page, (n) => app.count('workshop_browse') > n, before);
-        await footIs(page, 'Nothing in the Workshop matches');
-        await settled(page);
-        assert.equal(await count(page, 'workshop_browse'), before + 1);
-      }
+      await page.evaluate(() => app.data.steam.next.push({ ok: true, items: [], page: 1, pages: 1, count: 1 }));
+      const before = await count(page, 'workshop_browse');
+      await page.selectOption('#wbSort', 'newest');
+      await until(page, (n) => app.count('workshop_browse') > n, before);
+      await footIs(page, 'Nothing in the Workshop matches');
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), before + 1);
       await page.evaluate(() => { app.data.steam.items = []; });
       await page.fill('#wbSearch', '');
-      await footIs(page, 'The Workshop has nothing of this kind.');
+      await footIs(page, 'The Workshop has nothing to show.');
+    });
+
+    test('a first page with nothing on it is not the end if there are more', async (t) => {
+      const empty = (page) => ({ ok: true, items: [], page, pages: 9, count: 270 });
+      const page = await browse(t, (steam) => { steam.sends = { 1: 0 }; });
+      await cards(page, 30); // of page 2
+      assert.deepEqual((await asked(page)).map((q) => q.page), [1, 2]);
+      // But not without an end.
+      await page.evaluate((next) => app.data.steam.next.push(...next), [1, 2, 3, 4].map(empty));
+      const before = await count(page, 'workshop_browse');
+      await page.selectOption('#wbSort', 'newest');
+      await footIs(page, 'Nothing on the first 2 of 9 pages.');
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), before + 2);
+      assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Look further']);
+      await page.click('#wbFoot button');
+      await footIs(page, 'Nothing on the first 4 of 9 pages.');
+      assert.equal(await count(page, 'workshop_browse'), before + 4);
     });
 
     test('typing asks once, 400 ms after the last letter', async (t) => {
@@ -2153,7 +2270,7 @@ describe('wallpapers', () => {
       await scroll(page, END); // the old list doesn't go on either
       await page.clock.runFor(1);
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 10);
-      assert.deepEqual((await asked(page)).slice(1), [{ ...FIRST, search: 'ITEM 103' }]);
+      assert.deepEqual((await asked(page)).slice(1), [searched('ITEM 103')]);
       assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 0);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'wbSearch');
       await page.clock.fastForward(5000);
@@ -2177,14 +2294,14 @@ describe('wallpapers', () => {
       assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 60);
       await scroll(page, END); // it goes on as before
       await until(page, () => app.count('workshop_browse') === 3);
-      assert.deepEqual((await asked(page))[2], { ...FIRST, search: 'item', page: 2 });
+      assert.deepEqual((await asked(page))[2], searched('item', { page: 2 }));
       // Typed and taken back before the 400 ms are over: the search of before.
       await page.fill('#wbSearch', 'items');
       await page.clock.runFor(200);
       await page.fill('#wbSearch', 'item');
       await page.clock.runFor(400);
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 30);
-      assert.deepEqual((await asked(page)).slice(3), [{ ...FIRST, search: 'item' }]);
+      assert.deepEqual((await asked(page)).slice(3), [searched('item')]);
     });
 
     test('an old answer never shows under a new search', async (t) => {
@@ -2209,10 +2326,12 @@ describe('wallpapers', () => {
       await cards(page, 10);
       await page.evaluate(() => app.data.steam.next.push({ ok: false, error: 'Something else was searched for since.', unreadable: false }));
       await answer(page, 1);
-      await page.click('#wbKind button[data-v="video"]');
-      await page.click('#wbKind button[data-v="all"]');
+      await box(page, SIDE, 'types', 'Scene').click();
+      await page.clock.runFor(400);
+      await box(page, SIDE, 'types', 'Scene').click();
+      await page.clock.runFor(400);
       await until(page, () => app.count('workshop_browse') === 6);
-      await answer(page, 3); // of all kinds before
+      await answer(page, 3); // of the other types before
       await page.evaluate(() => new Promise((done) => queueMicrotask(done)));
       assert.match(await foot(page), /^Loading/);
       assert.deepEqual(await found(page), []);
@@ -2233,51 +2352,416 @@ describe('wallpapers', () => {
       await cards(page, 30);
     });
 
-    test('sorting, kind and adult content ask anew from the first page', async (t) => {
-      const page = await browse(t, (steam) => { steam.items[4].adult = true; });
-      const HINT = "Steam leaves some of it out for those who aren't signed in, and RGB Studio isn't.";
-      assert.deepEqual(await page.locator('#wbSort option').allTextContents(), ['Popular this week', 'Top rated', 'Newest', 'Most subscribed']);
-      assert.deepEqual(await page.locator('#wbKind button').allTextContents(), ['All', 'Scenes', 'Videos', 'Web']);
-      assert.ok(!await checked(page, '#wbAdult'));
-      assert.ok(!(await found(page)).includes('Item 1005'));
-      assert.equal(await page.getAttribute('label[for="wbAdult"]', 'title'), HINT);
-      const anew = async (what, act, wanted) => {
+    test('sorting asks anew from the first page', async (t) => {
+      const page = await browse(t);
+      const options = (select) => page.locator(select + ' option').allTextContents();
+      assert.deepEqual(await options('#wbSort'), ['Most popular', 'Top rated', 'Newest', 'Recently updated', 'Most subscribed']);
+      assert.deepEqual(await options('#wbDays'), ['Today', 'This week', 'This month', '3 months', '6 months', 'This year']);
+      assert.deepEqual([await page.inputValue('#wbSort'), await page.inputValue('#wbDays')], ['trend', '7']);
+      const { days, ...rest } = FIRST;
+      const anew = async (act, wanted) => {
         await scroll(page, END);
-        await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length > 40 || /^That/.test(document.querySelector('#wbFoot').textContent));
+        await cards(page, 60);
         const before = await count(page, 'workshop_browse');
         await act();
         await until(page, (n) => app.count('workshop_browse') > n && document.querySelector('#wbGrid .wp-card'), before);
-        assert.deepEqual((await asked(page))[before], { ...FIRST, ...wanted }, what);
-        assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 0, what);
+        assert.deepEqual((await asked(page)).slice(before), [wanted]);
+        assert.equal(await page.evaluate(() => document.querySelector('#wbGrid').scrollTop), 0);
       };
-      await anew('sort', () => page.selectOption('#wbSort', 'newest'), { sort: 'newest' });
-      assert.equal((await found(page))[0], 'Item 1075');
-      await anew('kind', () => page.click('#wbKind button[data-v="web"]'), { sort: 'newest', kind: 'web' });
-      assert.deepEqual(await page.locator('#wbKind [aria-pressed="true"]').allTextContents(), ['Web']);
-      await page.click('#wbKind button[data-v="all"]');
-      await page.selectOption('#wbSort', 'trend');
-      await cards(page, 30);
-      await anew('adult', () => flip(page, '#wbAdult'), { adult: true });
-      assert.ok((await found(page)).includes('Item 1005'));
-      assert.equal(await text(page, '#wbAdultHint'), HINT);
-      assert.ok(await page.isVisible('#wbAdultHint'));
-      assert.deepEqual(await calls(page, 'settings_set'), [{ partial: { workshopAdult: true } }]);
-      await page.focus('#wbAdult');
-      await page.keyboard.press('Space');
-      await until(page, () => app.count('settings_set') === 2);
-      assert.ok(!await page.isVisible('#wbAdultHint'));
+      await anew(() => page.selectOption('#wbDays', '90'), { ...rest, days: 90 });
+      for (const sort of ['newest', 'topRated', 'updated', 'mostSubscribed']) {
+        await anew(() => page.selectOption('#wbSort', sort), { ...rest, sort });
+        assert.ok(!await page.isVisible('#wbDays'), sort); // only what is popular has a time
+      }
+      await anew(() => page.selectOption('#wbSort', 'trend'), { ...rest, days: 90 });
+      assert.ok(await page.isVisible('#wbDays'));
+      for (const select of ['#wbSort', '#wbDays', '#wpSort']) assert.ok(await page.getAttribute(select, 'aria-label'), select);
     });
 
-    test('"Show adult content" is remembered, also if the settings come late', async (t) => {
-      const page = await browse(t, (steam, w, d) => { d.settings.workshopAdult = true; });
-      assert.ok(await checked(page, '#wbAdult'));
-      assert.deepEqual(await asked(page), [{ ...FIRST, adult: true }]);
-      const late = await browse(t, (steam, w, d) => { d.settings.workshopAdult = true; }, { early: () => app.hold('app_attach') });
+    test('a search starts with the best match, which is only there for a search', async (t) => {
+      const page = await browse(t);
+      const options = () => page.locator('#wbSort option').allTextContents();
+      const last = async (n) => { await until(page, (m) => app.count('workshop_browse') === m, n); return (await asked(page)).at(-1); };
+      await page.selectOption('#wbSort', 'newest');
+      await last(2);
+      await page.fill('#wbSearch', 'item');
+      assert.equal((await options()).at(-1), 'Best match');
+      assert.equal(await page.inputValue('#wbSort'), 'match');
+      assert.deepEqual(await last(3), searched('item'));
+      // Another order stays for as long as something is searched for.
+      await page.selectOption('#wbSort', 'topRated');
+      assert.deepEqual(await last(4), searched('item', { sort: 'topRated' }));
+      await page.fill('#wbSearch', 'item 10');
+      assert.deepEqual(await last(5), searched('item 10', { sort: 'topRated' }));
+      await page.selectOption('#wbSort', 'match');
+      assert.deepEqual(await last(6), searched('item 10'));
+      await page.fill('#wbSearch', '  ');
+      assert.ok(!(await options()).includes('Best match'));
+      assert.equal(await page.inputValue('#wbSort'), 'topRated');
+      assert.deepEqual(await last(7), searched('', { sort: 'topRated' }));
+      await page.fill('#wbSearch', 'rain');
+      assert.deepEqual(await last(8), searched('rain'));
+      // It isn't a choice to remember.
+      assert.ok(!JSON.stringify(await saved(page)).includes('match'));
+    });
+
+    test('every filter that Steam has is there, in its group', async (t) => {
+      const page = await browse(t);
+      const lists = filters();
+      assert.deepEqual(await page.locator(`${SIDE} summary b`).allTextContents(), ['Show only', 'Type', 'Category', 'Age rating', 'Resolution', 'Genre']);
+      const boxes = (name) => page.locator(`${SIDE} input[name="${name}"]`).evaluateAll((all) => all.map((i) => i.value));
+      assert.deepEqual(await boxes('only'), [...lists.only, 'Not installed yet']);
+      for (const name of ['types', 'categories', 'ratings']) assert.deepEqual(await boxes(name), lists[name]);
+      assert.deepEqual(await boxes('resolutions'), lists.resolutions.flatMap((r) => r.tags.map((x) => x.tag)));
+      assert.deepEqual(await page.locator(`${SIDE} .wf-sub b`).allTextContents(), lists.resolutions.map((r) => r.name));
+      assert.deepEqual(await page.locator(`${SIDE} .wf-genre span:nth-child(2)`).allTextContents(), lists.genres);
+      // At first: everything that is for everyone.
+      assert.deepEqual([await ticked(page, SIDE, 'only'), await ticked(page, SIDE, 'types'), await ticked(page, SIDE, 'categories'), await ticked(page, SIDE, 'ratings')],
+        [[], lists.types, lists.categories, ['Everyone']]);
+      assert.equal((await ticked(page, SIDE, 'resolutions')).length, 25);
+      // Real controls: a name for each group and for each thing in it, below the heading that says which screen it is for.
+      assert.equal(await page.locator(`${SIDE}`).getAttribute('aria-label'), 'Filters');
+      assert.equal(await page.getByRole('group', { name: 'Age rating' }).getByRole('checkbox', { name: 'Mature' }).count(), 1);
+      await page.click(`${SIDE} summary:has-text("Resolution")`);
+      assert.equal(await page.getByRole('group', { name: 'Ultrawide' }).getByRole('checkbox', { name: 'Standard Definition' }).count(), 1);
+      assert.equal(await page.getByRole('button', { name: 'None of Portrait' }).count(), 1);
+    });
+
+    test('each group changes what is asked for', async (t) => {
+      const page = await browse(t);
+      await page.click(`${SIDE} summary:has-text("Resolution")`);
+      const all = filters(), sizes = all.resolutions.flatMap((r) => r.tags.map((x) => x.tag));
+      const wide = all.resolutions[0].tags.map((x) => x.tag);
+      const click = (name, value) => () => box(page, SIDE, name, value).click();
+      const genreClick = (name) => () => genre(page, SIDE, name).click();
+      // One after the other, each on top of those before.
+      let wanted = FIRST;
+      for (const [act, more] of [
+        [click('only', 'HDR'), { only: ['HDR'] }],
+        [click('only', 'Approved'), { only: ['Approved', 'HDR'] }],
+        [click('types', 'Web'), { types: ['Scene', 'Video'] }],
+        [click('categories', 'Preset'), { categories: ['Wallpaper'] }],
+        [click('ratings', 'Questionable'), { ratings: ['Everyone', 'Questionable'] }],
+        [click('ratings', 'Everyone'), { ratings: ['Questionable'] }],
+        [click('resolutions', 'Dual 3840 x 1080'), { resolutions: sizes.filter((x) => x !== 'Dual 3840 x 1080') }],
+        [() => page.getByRole('button', { name: 'None of Widescreen' }).click(), { resolutions: sizes.filter((x) => x !== 'Dual 3840 x 1080' && !wide.includes(x)) }],
+        [() => page.getByRole('button', { name: 'All of Dual monitor' }).click(), { resolutions: sizes.filter((x) => !wide.includes(x)) }],
+        [genreClick('Nature'), { genres: { wanted: ['Nature'], hidden: [] } }],
+        [genreClick('Anime'), { genres: { wanted: ['Anime', 'Nature'], hidden: [] } }],
+        [genreClick('Anime'), { genres: { wanted: ['Nature'], hidden: ['Anime'] } }],
+      ]) {
+        const before = await count(page, 'workshop_browse');
+        await act();
+        await until(page, (n) => app.count('workshop_browse') === n + 1, before);
+        wanted = { ...wanted, ...more };
+        assert.deepEqual((await asked(page)).at(-1), wanted);
+      }
+      // Back at the start it asks as at the start.
+      await page.click(`${SIDE} .wf-reset`);
+      await until(page, () => app.count('workshop_browse') === 14);
+      assert.deepEqual((await asked(page)).at(-1), FIRST);
+    });
+
+    test('several quick clicks are one question, 400 ms after the last', async (t) => {
+      const page = await browse(t);
+      await stopClock(page);
+      for (const [name, value] of [['only', 'HDR'], ['types', 'Web'], ['types', 'Video'], ['types', 'Web']]) {
+        await box(page, SIDE, name, value).click();
+        await page.clock.runFor(200);
+      }
+      await genre(page, SIDE, 'Nature').click();
+      await page.clock.runFor(399);
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      assert.equal((await found(page)).length, 30);
+      await page.clock.runFor(1);
+      await until(page, () => app.count('workshop_browse') === 2);
+      assert.deepEqual((await asked(page))[1], { ...FIRST, only: ['HDR'], types: ['Scene', 'Web'], genres: { wanted: ['Nature'], hidden: [] } });
+      await page.clock.runFor(5000);
+      assert.equal(await count(page, 'workshop_browse'), 2);
+      // An answer for before is of no use any more, also while it is still waited.
+      await page.evaluate(() => app.hold('workshop_browse'));
+      await box(page, SIDE, 'only', 'HDR').click();
+      await page.clock.runFor(400);
+      await until(page, () => app.count('workshop_browse') === 3);
+      await box(page, SIDE, 'only', 'Approved').click();
+      await answer(page, 0);
+      await page.clock.runFor(100);
+      assert.deepEqual(await found(page), []);
+      assert.match(await foot(page), /^Loading/);
+    });
+
+    test('a genre is wanted, hidden or neither, and says so', async (t) => {
+      const page = await browse(t);
+      const word = (name) => genre(page, SIDE, name).locator('.wf-word').textContent();
+      assert.deepEqual([await toldOf(page, SIDE, 'Nature'), await word('Nature')], ['Nature: neutral', '']);
+      await genre(page, SIDE, 'Nature').click();
+      assert.deepEqual([await toldOf(page, SIDE, 'Nature'), await word('Nature')], ['Nature: wanted', 'Wanted']);
+      await genre(page, SIDE, 'Nature').click();
+      assert.deepEqual([await toldOf(page, SIDE, 'Nature'), await word('Nature')], ['Nature: hidden', 'Hidden']);
+      await genre(page, SIDE, 'Nature').click();
+      assert.equal(await toldOf(page, SIDE, 'Nature'), 'Nature: neutral');
+      // With the keyboard, which stays where it is.
+      await genre(page, SIDE, 'Music').focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Space');
+      assert.equal(await toldOf(page, SIDE, 'Nature'), 'Nature: wanted');
+      await page.keyboard.press('Enter');
+      assert.equal(await toldOf(page, SIDE, 'Nature'), 'Nature: hidden');
+      assert.notEqual(await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle), 'none');
+      assert.match(await text(page, `${SIDE} .wf-hint`), /several wanted.*any.*hidden.*don't count/is);
+      // Of several wanted ones any will do, so that the hidden ones say nothing.
+      for (const name of ['Anime', 'Music']) await genre(page, SIDE, name).click();
+      assert.equal(await toldOf(page, SIDE, 'Nature'), "Nature: hidden, which doesn't count now");
+      await genre(page, SIDE, 'Music').click();
+      assert.equal(await toldOf(page, SIDE, 'Nature'), 'Nature: hidden');
+      assert.equal(await toldOf(page, SIDE, 'Music'), 'Music: hidden');
+    });
+
+    test('the button counts what differs, and Reset takes it all back', async (t) => {
+      const page = await browse(t);
+      const button = () => page.locator('#wbFold').textContent();
+      const resets = () => page.getAttribute(`${SIDE} .wf-reset`, 'aria-disabled');
+      const changed = () => page.locator(`${SIDE} summary`).evaluateAll((all) => all.map((s) => s.textContent).filter((x) => /\d/.test(x)));
+      assert.deepEqual([await button(), await resets(), await changed()], ['Filters', 'true', []]);
+      await page.click(`${SIDE} summary:has-text("Resolution")`);
+      await box(page, SIDE, 'only', 'HDR').click();
+      await box(page, SIDE, 'ratings', 'Mature').click();
+      await box(page, SIDE, 'ratings', 'Everyone').click(); // off is a difference too
+      await page.getByRole('button', { name: 'None of Ultrawide' }).click();
+      await genre(page, SIDE, 'Anime').click({ clickCount: 2 });
+      await genre(page, SIDE, 'Nature').click();
+      await page.selectOption('#wbSort', 'newest');
+      assert.equal(await button(), 'Filters 8 changed');
+      assert.deepEqual(await changed(), ['Show only 1 changed', 'Age rating 2 changed', 'Resolution 3 changed', 'Genre 2 changed']);
+      assert.equal(await resets(), null);
+      // The other view has filters of its own.
+      await view(page, 'mine');
+      assert.equal(await page.locator('#wpFold').textContent(), 'Filters');
+      await view(page, 'browse');
+      await until(page, () => app.count('workshop_browse') === 2);
+      await page.focus(`${SIDE} .wf-reset`);
+      await page.keyboard.press('Enter');
+      await until(page, () => app.count('workshop_browse') === 3);
+      const { days, ...rest } = FIRST;
+      assert.deepEqual((await asked(page))[2], { ...rest, sort: 'newest' }); // the order is no filter
+      assert.deepEqual([await button(), await resets()], ['Filters', 'true']);
+      assert.equal(await toldOf(page, SIDE, 'Anime'), 'Anime: neutral');
+      assert.deepEqual(await ticked(page, SIDE, 'ratings'), ['Everyone']);
+      assert.ok(await page.evaluate(() => document.activeElement.matches('.wf-reset'))); // the keyboard goes on from there
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(500);
+      assert.equal(await count(page, 'workshop_browse'), 3); // nothing to take back
+    });
+
+    test('"Not installed yet" leaves out what is there, and asks on for more', async (t) => {
+      const page = await browse(t, (steam, w) => {
+        // Of the first page all but two are there, one of them without being playable.
+        steam.items.slice(3, 30).forEach((x, i) => w.items.push(workshop(x.id, x.title, x.kind, { trouble: i ? null : 'It is broken.' })));
+      });
+      assert.equal(await page.locator('#wbGrid .wp-badge').count(), 27);
+      await box(page, SIDE, 'only', 'Not installed yet').click();
+      await until(page, () => app.count('workshop_browse') === 3);
+      await cards(page, 32); // these two, and page 2
+      assert.deepEqual((await found(page)).slice(0, 3), ['Item 1001', 'Lost Harbor', 'Item 1031']); // Steam is still at Lost Harbor
+      assert.deepEqual((await asked(page)).slice(1), [FIRST, { ...FIRST, page: 2 }]); // it is nothing for Steam
+      assert.equal(await page.locator('#wbFold').textContent(), 'Filters 1 changed');
+      // One that arrives now keeps its place, to be played.
+      await item(page, 'Item 1001').locator('.wp-play').click();
+      await page.evaluate(() => app.arrived('5001'));
+      await badgeIs(page, 'Item 1001', 'Play');
+      // Who asks for a certain one by its number or link gets it.
+      await page.evaluate(() => app.data.steam.next.push({ ok: true, page: 1, pages: 1, count: 1, items: [{ ...app.data.steam.items[1], tags: undefined, path: 'D:\\1001', trouble: null }] }));
+      await page.fill('#wbSearch', 'https://steamcommunity.com/sharedfiles/filedetails/?id=1001');
+      await footIs(page, "That's all");
+      assert.deepEqual(await found(page), ['Forest Rain']);
+    });
+
+    test('a filter that leaves a few on each page does not make the page ask for minutes', async (t) => {
+      const page = await browse(t, (steam, w, d) => {
+        steam.items = manyFound(1200);
+        d.settings.wallpaperFilters = { browse: { only: ['Not installed yet'] } };
+        steam.items.forEach((x, i) => { if (i % 30) w.items.push(workshop(x.id, x.title, x.kind)); });
+      });
+      await page.waitForSelector('#wbFoot button');
+      await settled(page);
+      const first = await count(page, 'workshop_browse');
+      assert.ok(first <= 6, `${first} questions`);
+      assert.equal((await found(page)).length, first);
+      assert.equal(await foot(page), 'Look further');
+      await page.click('#wbFoot button');
+      await until(page, (n) => app.count('workshop_browse') === 2 * n, first);
+      await page.waitForSelector('#wbFoot button');
+      // All of them are there: two pages are enough to say so.
+      await page.evaluate(() => { const w = app.data.wallpapers; w.items = app.data.steam.items.map((x) => ({ ...w.items[0], path: w.items[0].path.replace(/\d+$/, x.id) })); });
+      await page.selectOption('#wbSort', 'topRated');
+      await footIs(page, 'Nothing on the first 2 of 40 pages.');
+      await settled(page);
+      assert.equal(await count(page, 'workshop_browse'), 2 * first + 2);
+      assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Look further', 'Reset filters']);
+    });
+
+    test('nothing found with filters offers to reset them', async (t) => {
+      const page = await browse(t);
+      await genre(page, SIDE, 'Nature').click();
+      await footIs(page, 'The Workshop has nothing with these filters.');
+      assert.deepEqual(await page.locator('#wbFoot button').allTextContents(), ['Reset filters']);
+      await page.fill('#wbSearch', 'Item 100');
+      await footIs(page, 'Nothing in the Workshop matches \u201cItem 100\u201d with these filters.');
+      await page.focus('#wbFoot button');
+      await page.keyboard.press('Enter');
+      await cards(page, 7);
+      assert.equal(await page.inputValue('#wbSearch'), 'Item 100');
+      assert.equal(await page.locator('#wbFold').textContent(), 'Filters');
+      assert.equal(await page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent), 'Item 1001'); // the keyboard goes on
+      // Nothing is chosen, which is no wonder then.
+      await box(page, SIDE, 'ratings', 'Everyone').click();
+      await footIs(page, 'Nothing is chosen under \u201cAge rating\u201d, so there is nothing to show.');
+      await page.click('#wbFoot button:text-is("Reset filters")');
+      await cards(page, 7);
+    });
+
+    test('the filters are remembered for each view, and only what differs', async (t) => {
+      const page = await browse(t);
+      await box(page, SIDE, 'only', 'HDR').click();
+      await genre(page, SIDE, 'Anime').click();
+      await genre(page, SIDE, 'Anime').click();
+      await page.selectOption('#wbDays', '30');
+      await view(page, 'mine');
+      assert.deepEqual(await ticked(page, '#wpSide', 'only'), []);
+      await box(page, '#wpSide', 'types', 'Video').click();
+      await page.selectOption('#wpSort', 'size');
+      const last = (await saved(page)).at(-1);
+      assert.deepEqual(last, { wallpaperFilters: { mine: { types: ['Scene', 'Web', 'Other'], sort: 'size' }, browse: { only: ['HDR'], hidden: ['Anime'], days: 30 } } });
+
+      const again = await browse(t, (steam, w, d) => { Object.assign(d.settings, { wallpaperFilters: { mine: { types: ['Scene', 'Web', 'Other'], sort: 'size' }, browse: { only: ['HDR'], hidden: ['Anime'], days: 30 } } }); });
+      assert.deepEqual(await asked(again), [{ ...FIRST, days: 30, only: ['HDR'], genres: { wanted: [], hidden: ['Anime'] } }]);
+      assert.equal(await toldOf(again, SIDE, 'Anime'), 'Anime: hidden');
+      assert.equal(await again.locator('#wbFold').textContent(), 'Filters 2 changed');
+      await view(again, 'mine');
+      assert.deepEqual([await again.inputValue('#wpSort'), await again.locator('#wpFold').textContent()], ['size', 'Filters 1 changed']);
+      assert.ok(!(await titles(again)).includes('Neon Street'));
+      assert.equal(await count(again, 'settings_set'), 0);
+    });
+
+    test('what is saved and makes no sense is as at first', async (t) => {
+      const evil = '"><img src=x onerror="window.hit=1">';
+      for (const odd of ['x', 7, null, [], { browse: null, mine: 'Scene' }, { browse: [1], mine: [] },
+        { browse: { only: 'HDR', types: ['Radio', 7, null], ratings: { Mature: true }, resolutions: 'All', wanted: [evil], hidden: null, sort: 'match', days: 8, folded: 'yes', constructor: ['x'], more: ['Mature'] },
+          mine: { types: 3, sort: evil, folded: 1 } }]) {
+        const page = await browse(t, (steam, w, d) => Object.assign(d.settings, { workshopAdult: true, wallpaperFilters: odd }));
+        await until(page, () => app.count('workshop_browse') > 0 && document.querySelector('#wbGrid .wp-card'));
+        assert.deepEqual((await asked(page)).at(-1), FIRST, JSON.stringify(odd));
+        assert.deepEqual([await page.locator('#wbFold').textContent(), await page.locator('#wpFold').textContent(), await page.inputValue('#wpSort')], ['Filters', 'Filters', 'name']);
+        assert.ok(await page.isVisible(SIDE));
+        assert.equal(await page.evaluate(() => window.hit), undefined);
+      }
+      // What still makes sense stays, and no choice at all is one too.
+      const page = await browse(t, (steam, w, d) => { d.settings.wallpaperFilters = { browse: { types: ['Scene', 'Radio'], wanted: ['Nature'], hidden: ['Nature', 'Anime'], ratings: [] } }; });
+      assert.deepEqual((await asked(page)).at(-1), { ...FIRST, types: ['Scene'], ratings: [], genres: { wanted: ['Nature'], hidden: ['Anime'] } });
+    });
+
+    test('"Show adult content" of 1.4.0 is taken over, once', async (t) => {
+      const old = (steam, w, d) => { d.settings.workshopAdult = true; steam.items[4].tags = ['Mature', 'Wallpaper', '1920 x 1080']; };
+      const EVERY = ['Everyone', 'Questionable', 'Mature'];
+      const page = await browse(t, old);
+      assert.deepEqual(await asked(page), [{ ...FIRST, ratings: EVERY }]);
+      assert.ok((await found(page)).includes('Item 1005'));
+      assert.deepEqual(await ticked(page, SIDE, 'ratings'), EVERY);
+      assert.equal(await count(page, 'settings_set'), 0);
+      await box(page, SIDE, 'ratings', 'Mature').click();
+      await box(page, SIDE, 'ratings', 'Questionable').click();
+      await until(page, () => app.count('workshop_browse') === 2);
+      assert.ok(!(await found(page)).includes('Item 1005'));
+      assert.deepEqual((await saved(page)).at(-1), { wallpaperFilters: { mine: {}, browse: {} } });
+      // From now on the new ones count, and 1.4.0 would still find its own.
+      const later = await browse(t, (steam, w, d) => { old(steam, w, d); d.settings.wallpaperFilters = { mine: {}, browse: {} }; });
+      assert.deepEqual(await asked(later), [FIRST]);
+      // The settings can come after the first question.
+      const late = await browse(t, old, { early: () => app.hold('app_attach') });
       assert.deepEqual(await asked(late), [FIRST]);
       await late.evaluate(() => app.release('app_attach'));
       await until(late, () => app.count('workshop_browse') === 2);
-      assert.deepEqual((await asked(late))[1], { ...FIRST, adult: true });
-      assert.equal(await count(late, 'settings_set'), 0);
+      assert.deepEqual((await asked(late))[1], { ...FIRST, ratings: EVERY });
+    });
+
+    test('the list does not wait for the filters', async (t) => {
+      const page = await tab(t, (w, d) => { d.settings.wallpaperFilters = { browse: { types: ['Scene'], ratings: ['Radio'] } }; }, { early: () => { document.addEventListener('DOMContentLoaded', () => app.hold('wallpapers_get')); }, waits: false });
+      await view(page, 'browse');
+      await until(page, () => app.count('workshop_browse') === 1);
+      assert.match(await text(page, SIDE), /Loading/);
+      await page.evaluate(() => app.release('wallpapers_get'));
+      await until(page, () => app.count('workshop_browse') === 2); // now it is known what makes sense
+      assert.deepEqual((await asked(page))[1], { ...FIRST, types: ['Scene'] });
+      assert.deepEqual(await ticked(page, SIDE, 'types'), ['Scene']);
+    });
+
+    test('the filters can be folded away, in each view', async (t) => {
+      const page = await browse(t);
+      const wide = (p = page) => p.evaluate(() => document.querySelector('#wbGrid').clientWidth);
+      const [before, sideBox] = [await wide(), await page.locator(SIDE).boundingBox()];
+      const button = page.locator('#wbFold');
+      assert.deepEqual([await button.getAttribute('aria-expanded'), await button.getAttribute('aria-controls')], ['true', 'wbSide']);
+      await button.click();
+      assert.ok(!await page.isVisible(SIDE));
+      assert.equal(await button.getAttribute('aria-expanded'), 'false');
+      assert.ok(await wide() >= before + sideBox.width, 'the cards have its place');
+      assert.equal(await count(page, 'workshop_browse'), 1);
+      assert.deepEqual(await saved(page), [{ wallpaperFilters: { mine: {}, browse: { folded: true } } }]);
+      await view(page, 'mine');
+      assert.ok(await page.isVisible('#wpSide'));
+      const again = await browse(t, (steam, w, d) => { d.settings.wallpaperFilters = { mine: {}, browse: { folded: true } }; });
+      assert.ok(!await again.isVisible(SIDE));
+      await again.focus('#wbFold');
+      await again.keyboard.press('Enter');
+      assert.ok(await again.isVisible(SIDE));
+      assert.equal(await wide(again), before);
+      assert.deepEqual((await saved(again)).at(-1), { wallpaperFilters: { mine: {}, browse: {} } });
+      // Escape is not for a sidebar that is in nobody's way.
+      await genre(again, SIDE, 'Nature').focus();
+      await again.keyboard.press('Escape');
+      assert.ok(await again.isVisible(SIDE));
+    });
+
+    test('in a narrow window the filters lie over the cards, when they are asked for', async (t) => {
+      const page = await browse(t, null, { viewport: { width: 760, height: 800 } });
+      const wide = () => page.evaluate(() => document.querySelector('#wbGrid').clientWidth);
+      const before = await wide();
+      assert.ok(!await page.isVisible(SIDE));
+      await page.click('#wbFold');
+      assert.ok(await page.isVisible(SIDE));
+      assert.equal(await wide(), before);
+      const [side, grid] = [await page.locator(SIDE).boundingBox(), await page.locator('#wbGrid').boundingBox()];
+      assert.ok(side.x < grid.x + 20 && side.x + side.width > grid.x + 200 && side.x + side.width < 760, JSON.stringify(side));
+      assert.ok(side.height > 250, `${side.height} high`);
+      await box(page, SIDE, 'only', 'HDR').click();
+      assert.ok(await page.isVisible(SIDE)); // more may be wanted
+      await page.keyboard.press('Escape');
+      assert.ok(!await page.isVisible(SIDE));
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'wbFold');
+      // A click beside it only closes it.
+      await page.selectOption('#wbSort', 'newest');
+      await box(page, SIDE, 'only', 'HDR').evaluate((i) => i.click());
+      await cards(page, 30);
+      await page.click('#wbFold');
+      await page.mouse.click(side.x + side.width + 40, side.y + 120);
+      assert.ok(!await page.isVisible(SIDE));
+      assert.equal(await count(page, 'workshop_open'), 0);
+      // The other view begins without them too, and none of this is remembered.
+      await page.click('#wbFold');
+      await view(page, 'mine');
+      assert.ok(!await page.isVisible('#wpSide'));
+      await view(page, 'browse');
+      assert.ok(!await page.isVisible(SIDE));
+      assert.ok(!JSON.stringify(await saved(page)).includes('folded'));
+      // Made wider, there is place for it.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await until(page, () => !document.querySelector('#wbSide').hidden);
+      // Nothing sticks out to the side.
+      for (const width of [760, 1000, 1001, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await settled(page);
+        assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#page-wallpapers, #page-wallpapers .card, .wf-side:not([hidden])')].filter((x) => x.scrollWidth > x.clientWidth).map((x) => x.className)), [], String(width));
+      }
     });
 
     test('a click opens Steam, and what has arrived plays with the next one', async (t) => {
@@ -2292,9 +2776,9 @@ describe('wallpapers', () => {
       assert.deepEqual(await opened(page), ['5005']);
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
       // It is waited for under another search as well.
-      await page.click('#wbKind button[data-v="scene"]');
+      await types(page, 'Scene');
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
-      await page.click('#wbKind button[data-v="all"]');
+      await allTypes(page);
       await cards(page, 30);
       await badgeIs(page, 'Item 1005', 'Waiting for Steam');
 
@@ -2374,9 +2858,9 @@ describe('wallpapers', () => {
       // That is still so when the user comes back, and under another search.
       await lookAgain(page);
       await whyIs(page, 'Item 1005', NOT_YET);
-      await page.click('#wbKind button[data-v="scene"]');
+      await types(page, 'Scene');
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
-      await page.click('#wbKind button[data-v="all"]');
+      await allTypes(page);
       await cards(page, 30);
       await whyIs(page, 'Item 1005', NOT_YET);
       await one.click();
@@ -2416,10 +2900,10 @@ describe('wallpapers', () => {
       await badgeIs(page, 'Item 1005', null);
       await whyIs(page, 'Item 1005', '');
       // It has come while another list was shown.
-      await page.click('#wbKind button[data-v="scene"]');
+      await types(page, 'Scene');
       await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length === 27);
       await page.evaluate((why) => app.download('5006', true, why), NO_BASE);
-      await page.click('#wbKind button[data-v="all"]');
+      await allTypes(page);
       await cards(page, 30);
       await whyIs(page, 'Item 1006', NO_BASE);
     });
@@ -2701,7 +3185,7 @@ describe('wallpapers', () => {
     test('the keyboard goes through the cards', async (t) => {
       const page = await browse(t);
       const at = () => page.evaluate(() => document.activeElement.querySelector('.wp-title').textContent);
-      await page.focus('#wbAdult');
+      await genre(page, SIDE, 'Unspecified').focus(); // the last of the filters
       await page.keyboard.press('Tab');
       assert.equal(await at(), 'Item 1001');
       await page.keyboard.press('Tab');
