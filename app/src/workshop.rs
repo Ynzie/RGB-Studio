@@ -869,7 +869,9 @@ mod tests {
         ] {
             assert!(asked.contains(part), "{asked}");
         }
-        assert!(!asked.contains("=Video&"), "{asked}");
+        let must = "requiredtags%5B%5D=";
+        assert_eq!(asked.matches(must).count(), 1, "{asked}");
+        assert!(asked.contains(&format!("{must}Video&")), "{asked}");
         assert!(!asked.contains("Everyone"));
     }
 
@@ -899,8 +901,7 @@ mod tests {
             "HDR",
             "Media Integration",
             "User Shortcut",
-            "Video Texture",
-            "Asset Pack"
+            "Video Texture"
         ]);
         assert_eq!(filters["only"], special);
         assert_eq!(filters["genres"].as_array().unwrap().len(), 25);
@@ -1673,97 +1674,32 @@ mod tests {
         assert_eq!(page.unwrap().unwrap().items.len(), 1);
     }
 
-    /// Prints how Steam's page names its filters, and what it makes of ours.
+    /// Compares the filters with those in Steam's page.
     #[cfg(windows)]
-    async fn look_around(web: &dyn Web) {
-        let first = Query::default().ask();
-        let Some(html) = steams_text(web, "the filters", &first).await else {
-            return;
+    async fn compare_filters(web: &dyn Web) {
+        let warn = |what: &str| println!("\n::warning title=Steam::{what}");
+        let page = steams_text(web, "the filters", &Query::default().ask()).await;
+        let steams = page.and_then(|page| steams_filters(&String::from_utf8_lossy(&page)));
+        let Some(steams) = steams else {
+            return warn("Steam's list of filters wasn't found, so nobody knows whether ours fit");
         };
-        let steams = steams_filters(&String::from_utf8_lossy(&html));
-        for (group, tags) in steams.iter().flatten() {
-            println!("  {group}: {tags:?}");
-        }
-        let steams = steams.into_iter().flatten().flat_map(|(_, tags)| tags);
-        let steams: Vec<_> = steams.collect();
         let known = known_tags();
-        let missing = known.iter().filter(|tag| !steams.iter().any(|s| s == *tag));
-        println!("  Steam lacks {:?}", missing.collect::<Vec<_>>());
-        let new = steams.iter().filter(|tag| !known.contains(&tag.as_str()));
-        println!("  the app lacks {:?}", new.collect::<Vec<_>>());
-
-        let add = |query: Value, name: &str, tags: Vec<&str>| {
-            let Ask::List(mut url) = query_of(&query).ask() else {
-                unreachable!();
-            };
-            for tag in tags {
-                url.query_pairs_mut().append_pair(name, tag);
+        let mut missing = known.clone();
+        for (group, tags) in &steams {
+            println!("  {group}: {tags:?}");
+            // Of assets, which aren't listed.
+            if ["Asset Type", "Asset Genre", "Script Type"].contains(&group.as_str()) {
+                continue;
             }
-            Ask::List(url)
-        };
-        let (must, never) = ("requiredtags[]", "excludedtags[]");
-        let mut asks = vec![
-            (
-                "two genres",
-                add(
-                    json!({"genres": {"wanted": ["Anime", "Nature"]}}),
-                    must,
-                    vec![],
-                ),
-            ),
-            (
-                "two others",
-                add(
-                    json!({"genres": {"wanted": ["Landscape", "Relaxing"]}}),
-                    must,
-                    vec![],
-                ),
-            ),
-            ("no genre", add(json!({}), never, GENRES.into())),
-            ("no type", add(json!({}), never, TYPES.into())),
-            ("no category", add(json!({}), never, CATEGORIES.into())),
-            (
-                "no resolution",
-                add(json!({}), never, resolutions().collect()),
-            ),
-            (
-                "one size",
-                add(json!({"resolutions": ["Dual 3840 x 1080"]}), must, vec![]),
-            ),
-            (
-                "one size, required",
-                add(
-                    json!({"resolutions": ["Dual 3840 x 1080"]}),
-                    must,
-                    vec!["Dual 3840 x 1080"],
-                ),
-            ),
-            (
-                "today, page 2",
-                add(json!({"days": 1, "page": 2}), must, vec![]),
-            ),
-            (
-                "today, page 3",
-                add(json!({"days": 1, "page": 3}), must, vec![]),
-            ),
-            (
-                "today, page 8",
-                add(json!({"days": 1, "page": 8}), must, vec![]),
-            ),
-        ];
-        let only = steams
-            .iter()
-            .take(10)
-            .map(|tag| (tag.as_str(), add(json!({}), must, vec![tag])));
-        asks.extend(only);
-        for (name, ask) in asks {
-            if let Some(text) = steams_text(web, name, &ask).await {
-                match workshop::read_list(&String::from_utf8_lossy(&text), 1) {
-                    Ok(page) => println!("  {} items, here {}", page.count, page.items.len()),
-                    Err(e) => println!("  {e:?}"),
+            missing.retain(|known| !tags.iter().any(|tag| tag == known));
+            for tag in tags.iter().map(String::as_str) {
+                let unused = ["Application", "Asset", "Asset Pack"].contains(&tag);
+                if !unused && !known.contains(&tag) {
+                    warn(&format!("Steam has a new filter in {group}: {tag}"));
                 }
             }
         }
+        assert!(missing.is_empty(), "Steam doesn't have {missing:?}");
     }
 
     /// Only this one asks Steam. The list isn't there for programs, so one day it
@@ -1773,32 +1709,51 @@ mod tests {
     #[tokio::test]
     #[ignore = "asks Steam over the internet"]
     async fn steam_still_answers() {
-        use rgb_core::wallpapers::library::Kind;
         let web = crate::net::Steam::new().unwrap();
+        compare_filters(&web).await;
         let mut all = Vec::new();
         for (name, query) in [
             ("the first page", json!({})),
             ("the second page", json!({"page": 2})),
-            ("rain", json!({"search": "rain"})),
+            ("rain, popular", json!({"search": "rain", "sort": "trend"})),
+            (
+                "rain, best match",
+                json!({"search": "rain", "sort": "match"}),
+            ),
+            (
+                "rain, updated",
+                json!({"search": "rain", "sort": "updated"}),
+            ),
             (
                 "popular scenes",
-                json!({"kind": "scene", "sort": "mostSubscribed"}),
+                json!({"types": ["Scene"], "sort": "mostSubscribed"}),
             ),
             (
                 "the best web pages",
-                json!({"kind": "web", "sort": "topRated"}),
+                json!({"types": ["Web"], "sort": "topRated"}),
             ),
             (
                 "new videos for all ages",
-                json!({"kind": "video", "sort": "newest", "adult": true}),
+                json!({"types": ["Video"], "sort": "newest", "ratings": RATINGS}),
             ),
-            ("nothing", json!({"search": "qzxjvkwqzxjvkwqzxjvkw"})),
+            (
+                "the year's best for some",
+                json!({"days": 365, "ratings": ["Questionable", "Mature"]}),
+            ),
+            (
+                "one size without games",
+                json!({"resolutions": ["Dual 3840 x 1080"],
+                "genres": {"hidden": ["Game"]}}),
+            ),
         ] {
-            all.push(ask_steam(&web, name, query_of(&query)).await);
+            let query = query_of(&query);
+            let page = ask_steam(&web, name, query.clone()).await;
+            all.push((name, query, page));
         }
-        look_around(&web).await;
+        let nothing = query_of(&json!({"search": "qzxjvkwqzxjvkwqzxjvkw"}));
+        let nothing = ask_steam(&web, "nothing", nothing).await;
         // One that is there for sure: whoever made it could take down any other.
-        let first = all[0].as_ref().and_then(|page| page.as_ref().ok());
+        let first = all[0].2.as_ref().and_then(|page| page.as_ref().ok());
         let listed = first.and_then(|page| page.items.first()).cloned();
         let one = match &listed {
             Some(item) => {
@@ -1807,30 +1762,30 @@ mod tests {
             }
             None => None,
         };
-        all.push(one);
-        if all.iter().any(Option::is_none) {
+        if all.iter().any(|(.., page)| page.is_none()) || nothing.is_none() || one.is_none() {
             println!(
                 "\n::warning title=Steam::Steam didn't answer everything, so nobody knows \
                  whether the Workshop's list can still be read"
             );
         }
 
-        let read = all.into_iter().map(|page| page.map(Result::unwrap));
-        let read: Vec<_> = read.collect();
-        let [lists @ .., nothing, one] = &read[..] else {
-            unreachable!();
-        };
-        assert!(nothing.as_ref().is_none_or(|page| page.items.is_empty()));
+        if let Some(nothing) = nothing {
+            assert!(nothing.unwrap().items.is_empty());
+        }
         if let Some(one) = one {
+            let one = one.unwrap();
             let [item] = &one.items[..] else {
                 panic!("not one item: {:?}", one.items);
             };
             let listed = listed.unwrap();
             assert_eq!((&item.id, item.kind), (&listed.id, listed.kind));
         }
-        let pages: Vec<_> = lists.iter().flatten().collect();
-        for page in &pages {
-            assert!(page.items.len() > 10);
+        let read = all
+            .into_iter()
+            .filter_map(|(name, query, page)| Some((name, query, page?.unwrap())));
+        let read: Vec<_> = read.collect();
+        for (n, (name, query, page)) in read.iter().enumerate() {
+            assert!(page.items.len() > 10, "{name}");
             assert!(page.pages > 0 && page.count >= page.items.len() as u64);
             // Single ones may lack something.
             for has in [
@@ -1842,15 +1797,40 @@ mod tests {
                 let have = page.items.iter().filter(|item| has(item)).count();
                 assert!(have * 2 > page.items.len(), "{:?}", page.items);
             }
+            for item in &page.items {
+                assert!(item.is_rated(&query.ratings), "{name}: {item:?}");
+                if let [only] = query.types[..] {
+                    let kind = item.kind.map(kind_for_page);
+                    assert_eq!(kind, Some(&*only.to_lowercase()), "{name}: {item:?}");
+                }
+            }
+            // Each is another list.
+            assert!(
+                !read[..n].iter().any(|(.., before)| before == page),
+                "{name}"
+            );
         }
-        // Each is another list.
-        for (n, page) in pages.iter().enumerate() {
-            assert!(!pages[..n].contains(page));
-        }
-        for (n, kind) in [(3, Kind::Scene), (4, Kind::Web), (5, Kind::Video)] {
-            for item in read[n].iter().flat_map(|page| &page.items) {
-                assert_eq!(item.kind, Some(kind), "{item:?}");
-                assert!(item.is_rated(&["Everyone"]) || n == 5, "{item:?}");
+        // Steam takes an order that it doesn't know for the popular one.
+        let list = |name: &str| {
+            read.iter()
+                .find(|(n, ..)| *n == name)
+                .map(|(.., page)| page)
+        };
+        if let Some(popular) = list("rain, popular") {
+            for name in ["rain, best match", "rain, updated"] {
+                let Some(other) = list(name) else {
+                    continue;
+                };
+                let is_popular = |item: &&Found| popular.items.iter().any(|p| p.id == item.id);
+                let same = other.items.iter().filter(is_popular).count();
+                println!(
+                    "{name}: {same} of {} are among the popular ones",
+                    other.items.len()
+                );
+                assert!(
+                    same * 2 < other.items.len(),
+                    "{name} is no order of its own"
+                );
             }
         }
     }

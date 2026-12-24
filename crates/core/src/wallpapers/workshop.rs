@@ -42,9 +42,9 @@ const UNTITLED: &str = "Untitled";
 /// Tags of the lists below.
 pub type Tags = Vec<&'static str>;
 
-// What an item can be tagged with, as Steam spells it. An item has all of these
-// that fit it, ...
-pub const ONLY: [&str; 10] = [
+// What an item can be tagged with, as Steam spells it. An item has any of these,
+// but seldom more than one genre, ...
+pub const ONLY: [&str; 9] = [
     "Approved",
     "Audio responsive",
     "3D",
@@ -54,7 +54,6 @@ pub const ONLY: [&str; 10] = [
     "Media Integration",
     "User Shortcut",
     "Video Texture",
-    "Asset Pack",
 ];
 pub const GENRES: [&str; 25] = [
     "Abstract",
@@ -83,7 +82,7 @@ pub const GENRES: [&str; 25] = [
     "Vehicle",
     "Unspecified",
 ];
-// ... and one of each of these.
+// ... and nearly always one of each of these.
 pub const TYPES: [&str; 3] = ["Scene", "Video", "Web"];
 pub const CATEGORIES: [&str; 2] = ["Wallpaper", "Preset"];
 pub const RATINGS: [&str; 3] = ["Everyone", "Questionable", "Mature"];
@@ -229,7 +228,7 @@ pub enum Ask {
     List(Url),
     /// One item by its number: the address, and the form that is sent there.
     Item(Url, String),
-    /// Nothing: a whole group is switched off, and every item is in one of it.
+    /// Nothing: a whole group is switched off, so no item can fit.
     Nothing,
 }
 
@@ -265,7 +264,7 @@ impl Query {
             let form = format!("itemcount=1&publishedfileids%5B0%5D={id}");
             return Ask::Item(address(ITEM), form);
         }
-        let groups = [types, categories, ratings.clone(), sizes];
+        let groups = [types, categories, ratings, sizes];
         if groups.iter().any(Vec::is_empty) {
             return Ask::Nothing;
         }
@@ -294,10 +293,10 @@ impl Query {
             parts.append_pair("searchtext", &search);
         }
         // Steam knows "all of these" and "none of these", but no "one of these". So
-        // what is switched off is left out. A single rating is asked for as well, or
-        // what isn't rated would come too.
-        let one = ratings.iter().filter(|_| ratings.len() == 1);
-        for tag in only.iter().chain(&wanted).chain(one) {
+        // what is switched off is left out. The only one of a group is asked for as
+        // well, or what has no tag of that group would come too.
+        let single = groups.iter().filter(|group| group.len() == 1).flatten();
+        for tag in only.iter().chain(&wanted).chain(single) {
             parts.append_pair("requiredtags[]", tag);
         }
         let all = TYPES.into_iter().chain(CATEGORIES).chain(RATINGS);
@@ -855,8 +854,7 @@ mod tests {
         let without = |change: fn(&mut Query)| {
             let mut query = query("");
             change(&mut query);
-            let [has, mut hasnt] = tags(query);
-            assert_eq!(has, ["Everyone"]);
+            let [_, mut hasnt] = tags(query);
             let first = |tag: &String| LEFT_OUT.contains(&tag.as_str());
             assert_eq!(hasnt.iter().filter(|tag| first(tag)).count(), 4);
             hasnt.retain(|tag| !first(tag));
@@ -870,6 +868,24 @@ mod tests {
         let all_but_one = without(|q| q.resolutions = vec!["1920 x 1080"]);
         assert_eq!(all_but_one.len(), resolutions().count() - 1);
         assert!(!all_but_one.contains(&"1920 x 1080".into()));
+    }
+
+    #[test]
+    fn the_only_one_of_a_group_is_asked_for() {
+        let [has, _] = tags(Query {
+            types: vec!["Web"],
+            categories: vec!["Preset"],
+            resolutions: vec!["Dual 3840 x 1080"],
+            ..query("")
+        });
+        assert_eq!(has, ["Web", "Preset", "Everyone", "Dual 3840 x 1080"]);
+        let [has, _] = tags(Query {
+            types: vec!["Scene", "Web"],
+            ratings: vec!["Questionable", "Mature"],
+            resolutions: vec!["1920 x 1080", "2560 x 1440"],
+            ..query("")
+        });
+        assert!(has.is_empty(), "{has:?}");
     }
 
     #[test]
