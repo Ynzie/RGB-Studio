@@ -21,6 +21,7 @@ pub mod paths;
 pub mod power;
 pub mod python;
 pub mod sensors;
+pub mod steam;
 pub mod unload;
 pub mod wallpapers;
 pub mod workshop;

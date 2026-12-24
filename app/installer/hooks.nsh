@@ -533,6 +533,7 @@ Function CheckCopy
     StrCpy $CopyProblem " ${MAINBINARYNAME}.exe"
   ${EndIf}
   ${IfNot} ${FileExists} "$INSTDIR\resources\bin\sensors.ps1"
+  ${OrIfNot} ${FileExists} "$INSTDIR\resources\bin\rgb-steam.exe"
   ${OrIfNot} ${FileExists} "$INSTDIR\resources\kraken\nzxt_kraken.py"
   ${OrIfNot} ${FileExists} "$INSTDIR\resources\kraken\monsgeek_he.py"
   ${OrIfNot} ${FileExists} "$INSTDIR\resources\peripherals\logi_hidpp.py"

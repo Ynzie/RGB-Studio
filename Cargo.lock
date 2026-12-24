@@ -2851,6 +2851,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgb-steam"
+version = "1.4.1"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "rgb-studio"
 version = "1.4.1"
 dependencies = [
@@ -2859,6 +2866,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "rgb-core",
+ "rgb-steam",
  "serde_json",
  "sha2 0.10.9",
  "tao",

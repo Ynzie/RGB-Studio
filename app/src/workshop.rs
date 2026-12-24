@@ -1,6 +1,7 @@
 //! Browsing Steam's Workshop: asks Steam for its lists, opens an item in Steam,
-//! and tells when Steam has downloaded it.
+//! and tells when Steam has downloaded it. Subscribing is in steam.rs.
 
+use crate::steam::{Start, Steam};
 use crate::wallpapers::{answered, blocking, kind_for_page, Wallpapers};
 use async_trait::async_trait;
 use rgb_core::settings::Shared;
@@ -42,7 +43,7 @@ const NOT_FOR_ALL: &str =
     "This one isn't rated for everyone. Switch on \"Show adult content\" to see it.";
 const NOT_RATED: &str = "This one has no age rating. Choose all under \"Age rating\" to see it.";
 const REPLACED: &str = "Something else was searched for since.";
-const NO_ITEM: &str = "This isn't the number of a Workshop item.";
+pub(crate) const NO_ITEM: &str = "This isn't the number of a Workshop item.";
 const NOT_OPENED: &str = "Windows took too long to open Steam.";
 const NOT_YET: &str = "Steam hasn't downloaded it so far. Click to open it again.";
 /// Steam has it, but the library has something else, or couldn't be read.
@@ -63,11 +64,12 @@ pub type Open = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// A handle; clones share the same.
 #[derive(Clone)]
-pub struct Workshop(Arc<Inner>);
+pub struct Workshop(pub(crate) Arc<Inner>);
 
-struct Inner {
-    shared: Arc<Shared>,
-    wallpapers: Wallpapers,
+pub(crate) struct Inner {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) wallpapers: Wallpapers,
+    pub(crate) steam: Steam,
     web: Arc<dyn Web>,
     open: Open,
     /// When Steam has answered the last time. Held by the one who asks.
@@ -130,10 +132,12 @@ impl Workshop {
         wallpapers: Wallpapers,
         web: Arc<dyn Web>,
         open: Open,
+        start: Start,
     ) -> Workshop {
         Workshop(Arc::new(Inner {
             shared,
             wallpapers,
+            steam: Steam::new(start),
             web,
             open,
             turn: AsyncMutex::default(),
@@ -176,6 +180,7 @@ impl Workshop {
                 "size": item.size,
                 "path": there.and_then(Result::ok),
                 "trouble": there.and_then(Result::err),
+                "progress": self.progress(&item.id),
             })
         };
         json!({
@@ -264,7 +269,7 @@ impl Workshop {
         });
     }
 
-    async fn log(&self, line: String) {
+    pub(crate) async fn log(&self, line: String) {
         let shared = self.0.shared.clone();
         let _ = blocking(move || shared.store.log(&line)).await;
     }
@@ -292,7 +297,7 @@ impl Workshop {
         opened.map_err(|_| NOT_OPENED)??
     }
 
-    fn wait_for(&self, id: String) {
+    pub(crate) fn wait_for(&self, id: String) {
         let mut waiting = lock(&self.0.waiting);
         let first = waiting.is_empty();
         waiting.retain(|one| one.id != id); // from now on again
@@ -308,6 +313,11 @@ impl Workshop {
             let all = self.clone();
             tokio::spawn(async move { all.look_after_waiting().await });
         }
+    }
+
+    /// Without a word: the page hears otherwise what became of it.
+    pub(crate) fn stop_waiting_for(&self, id: &str) {
+        lock(&self.0.waiting).retain(|one| one.id != id);
     }
 
     /// Until nothing is waited for any more.
@@ -751,7 +761,7 @@ mod tests {
             };
             let wallpapers = Wallpapers::on(shared.clone(), pc);
             Rig {
-                all: Workshop::on(shared, wallpapers, steam.clone(), open),
+                all: Workshop::on(shared, wallpapers, steam.clone(), open, no_helper()),
                 dir,
                 steam,
                 opened,
@@ -813,6 +823,11 @@ mod tests {
         }
     }
 
+    /// These tests don't subscribe to anything.
+    fn no_helper() -> Start {
+        Box::new(|_| Err("not here".into()))
+    }
+
     fn plays(id: &str, path: &str) -> Value {
         json!({"id": id, "path": path, "why": null, "listed": true})
     }
@@ -871,7 +886,7 @@ mod tests {
         let picture = "https://images.steamusercontent.com/ugc/1/A/";
         let card = |id: &str, title: &str, path: Option<&Path>| {
             json!({"id": id, "title": title, "picture": picture, "kind": "video",
-                "subscribers": 7, "size": 5, "path": path, "trouble": null})
+                "subscribers": 7, "size": 5, "path": path, "trouble": null, "progress": null})
         };
         let mut plain = card("14", "<b>Snow</b>", None);
         plain["kind"] = json!(null);

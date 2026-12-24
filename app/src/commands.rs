@@ -97,6 +97,8 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
             window_toggle_maximize,
             workshop_browse,
             workshop_open,
+            workshop_subscribe,
+            workshop_unsubscribe,
             zone_set_format,
             zones_auto_set,
         ]);
@@ -548,6 +550,16 @@ async fn workshop_browse(app: AppHandle, query: Value) -> Value {
 #[command]
 async fn workshop_open(app: AppHandle, id: Option<String>) -> Value {
     ready(&app).await.workshop.open(id).await
+}
+
+#[command]
+async fn workshop_subscribe(app: AppHandle, id: String) -> Value {
+    ready(&app).await.workshop.subscribe(id).await
+}
+
+#[command]
+async fn workshop_unsubscribe(app: AppHandle, id: String) -> Value {
+    ready(&app).await.workshop.unsubscribe(id).await
 }
 
 // ---------- the cooler's screen ----------

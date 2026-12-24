@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["app", "crates/core"]
+members = ["app", "crates/core", "crates/steam-helper"]
 
-# The only place with the version: both crates, the exe and the installer take it
+# The only place with the version: all crates, the exes and the installer take it
 # from here. "Publish Update.bat" raises it.
 [workspace.package]
 version = "1.4.1"

@@ -146,7 +146,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # The page is always built into the exe (custom-protocol in app\Cargo.toml).
-$build = @('build', '--release', '-p', 'rgb-studio')
+$build = @('build', '--release', '-p', 'rgb-studio', '-p', 'rgb-steam')
 if ($Target) { $build += '--target', $Target }
 Invoke-Tool cargo $build
 $metadata = (& cargo metadata --no-deps --format-version 1) -join '' | ConvertFrom-Json
@@ -163,6 +163,7 @@ New-Item -ItemType Directory -Force -Path $app | Out-Null
 Copy-Item $exe (Join-Path $app 'RGB Studio.exe')
 if ($Target -like '*-gnu') { Copy-Item (Join-Path $out 'WebView2Loader.dll') $app } # Microsoft's tools build it in
 foreach ($name in 'bin', 'kraken', 'peripherals') { Copy-Resources $name }
+Copy-Item (Join-Path $out 'rgb-steam.exe') (Join-Path $app (Join-Path 'resources' 'bin'))
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $app (Join-Path 'resources' 'LICENSE.txt'))
 Copy-Item (Join-Path $root 'crates\core\src\openrgb\LICENSE-openrgb-sdk') (Join-Path $app (Join-Path 'resources' 'LICENSE-openrgb-sdk.txt'))
 

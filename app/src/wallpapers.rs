@@ -498,6 +498,53 @@ impl Wallpapers {
         there.await.unwrap_or_default()
     }
 
+    /// Wallpaper Engine's own folder, if it is installed.
+    pub async fn engine_folder(&self) -> Option<PathBuf> {
+        let all = self.clone();
+        let assets = blocking(move || all.0.pc.engine()).await.ok().flatten();
+        assets?.parent().map(Path::to_path_buf)
+    }
+
+    /// Takes this item off all monitors, also as what another one is based on. It
+    /// isn't shown any more when this returns, unless its player doesn't end.
+    pub async fn stop_showing(&self, id: &str) -> Result<(), String> {
+        let (all, item) = (self.clone(), workshop::place_of(id));
+        let stopped = blocking(move || {
+            let Inner { shared, pc, .. } = &*all.0;
+            let engine = pc.engine();
+            let of_item = |path: &Path| {
+                let play = look_at(path, engine.as_deref()).play;
+                let play = play.iter().flat_map(|play| play.ancestors());
+                same_item(path, &item) || play.into_iter().any(|part| same_item(part, &item))
+            };
+            let picks = Choice::saved(shared).monitors.into_values();
+            let paths: Vec<_> = picks.filter(|path| of_item(path)).collect();
+            if !paths.is_empty() {
+                Choice::change(shared, |choice| {
+                    choice.monitors.retain(|_, picked| !paths.contains(picked));
+                })?;
+            }
+            Ok::<_, String>(paths)
+        });
+        let paths: Vec<_> = stopped.await??.iter().map(|path| text_of(path)).collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.0.players.apply().await;
+        let is_shown = || {
+            let status = self.0.players.status();
+            let mut all = status["monitors"].as_object().into_iter().flatten();
+            all.any(|(_, now)| paths.iter().any(|path| now["path"] == **path))
+        };
+        let ended = async {
+            while is_shown() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = timeout(STOP_WITHIN, ended).await;
+        Ok(())
+    }
+
     /// Reads the library anew, for the page to ask for it.
     pub async fn read_again(&self) -> Result<(), String> {
         self.library(true).await.map(drop)

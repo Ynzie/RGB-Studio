@@ -77,13 +77,16 @@ fn shorten(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use process::{as_user, local_app_data, open, start, StartError, Started, User};
+pub use process::{
+    as_user, local_app_data, open, start, start_to_talk, StartError, Started, Talk, User,
+};
 
 #[cfg(windows)]
 mod process {
     use super::*;
     use crate::job::{Apart, Job, Process};
     use std::ffi::c_void;
+    use std::io::{pipe, PipeReader, PipeWriter};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::PathBuf;
@@ -152,7 +155,51 @@ mod process {
         log: Option<&Path>,
         job: &Job,
     ) -> std::result::Result<Started, StartError> {
-        start_at(desktop(), exe, args, env, log, job)
+        let streams = log.map_or(Streams::Nothing, Streams::Log);
+        start_at(desktop(), exe, args, env, streams, job)
+    }
+
+    /// Our ends of what a program reads and prints. Whoever has them may be kept
+    /// waiting by it: by `said` until it prints something, and by `tell` once it has
+    /// much to read.
+    pub struct Talk {
+        /// Its input. It ends for the program when this is dropped.
+        pub tell: PipeWriter,
+        /// What it prints, but not as errors: those are lost. It ends with the
+        /// program, unless another has got hold of it.
+        pub said: PipeReader,
+    }
+
+    /// Like `start`, for a program that we talk to.
+    pub fn start_to_talk(
+        exe: &Path,
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+        job: &Job,
+    ) -> std::result::Result<(Started, Talk), StartError> {
+        // Only the program's own ends are for others, and only until it has them.
+        // Ours would keep the talk going after we have ended it.
+        let theirs = |end: OwnedHandle| shared(Ok(end.into())).map_err(failed("a pipe"));
+        let broken = |e: io::Error| failed("a pipe")(e.into());
+        let (input, tell) = pipe().map_err(broken)?;
+        let (said, output) = pipe().map_err(broken)?;
+        let streams = Streams::Talk {
+            input: theirs(input.into())?,
+            output: theirs(output.into())?,
+        };
+        let started = start_at(desktop(), exe, args, env, streams, job)?;
+        Ok((started, Talk { tell, said }))
+    }
+
+    /// What a program reads from and prints to.
+    pub(super) enum Streams<'a> {
+        Nothing,
+        Log(&'a Path),
+        /// Its ends of what we talk through.
+        Talk {
+            input: File,
+            output: File,
+        },
     }
 
     pub(super) fn start_at(
@@ -160,7 +207,7 @@ mod process {
         exe: &Path,
         args: &[OsString],
         env: &[(OsString, OsString)],
-        log: Option<&Path>,
+        streams: Streams,
         job: &Job,
     ) -> std::result::Result<Started, StartError> {
         let line = line_for(exe, args)?;
@@ -176,6 +223,11 @@ mod process {
         let users = users_variables(&user.0).map_err(failed("the user's environment"))?;
         let environment = environment_block(users, ours);
         let nothing = nothing()?;
+        let (log, talk) = match streams {
+            Streams::Nothing => (None, None),
+            Streams::Log(log) => (Some(log), None),
+            Streams::Talk { input, output } => (None, Some((input, output))),
+        };
         // A program that works matters more than its log.
         let opened = |log| shared(user.with_rights(|| open_log(log))?);
         let look_after = log.map(|log| (user.clone(), log.to_path_buf()));
@@ -184,8 +236,12 @@ mod process {
             Some(Err(e)) => (None, Some(e.to_string())),
             None => (None, None),
         };
-        let output = log.as_ref().unwrap_or(&nothing);
-        let (process, thread) = create(&user.0, exe, line, &environment, &nothing, output)?;
+        let printed = log.as_ref().unwrap_or(&nothing);
+        let streams = match &talk {
+            Some((input, output)) => [input, output, &nothing],
+            None => [&nothing, printed, printed],
+        };
+        let (process, thread) = create(&user.0, exe, line, &environment, streams)?;
 
         // From here on it is ended on every way out but the last. Only if we were
         // killed ourselves before it is in the job, it would stay, suspended.
@@ -238,7 +294,7 @@ mod process {
         let users = users_variables(&token).map_err(failed("the user's environment"))?;
         let environment = environment_block(users, Vec::new());
         let nothing = nothing()?;
-        let (process, thread) = create(&token, exe, line, &environment, &nothing, &nothing)?;
+        let (process, thread) = create(&token, exe, line, &environment, [&nothing; 3])?;
         let_run(&thread).inspect_err(|_| {
             // SAFETY: the handle is open. Nothing of it has run yet.
             let _ = unsafe { TerminateProcess(handle(&process), 1) };
@@ -265,14 +321,14 @@ mod process {
         nothing.map_err(failed("NUL"))
     }
 
-    /// Makes a process with these rights that doesn't run yet, and its thread.
+    /// Makes a process with these rights that doesn't run yet, and its thread. The
+    /// streams: what it reads, what it prints, and what it prints as errors.
     fn create(
         token: &OwnedHandle,
         exe: &Path,
         mut line: Vec<u16>,
         environment: &[u16],
-        input: &File,
-        output: &File,
+        [input, output, errors]: [&File; 3],
     ) -> std::result::Result<(OwnedHandle, OwnedHandle), StartError> {
         let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
         let how = STARTUPINFOW {
@@ -281,7 +337,7 @@ mod process {
             dwFlags: STARTF_USESTDHANDLES,
             hStdInput: HANDLE(input.as_raw_handle()),
             hStdOutput: HANDLE(output.as_raw_handle()),
-            hStdError: HANDLE(output.as_raw_handle()),
+            hStdError: HANDLE(errors.as_raw_handle()),
             ..Default::default()
         };
         let folder = HSTRING::from(exe.parent().unwrap_or(Path::new("")));
@@ -757,6 +813,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use super::process::Streams;
     use super::*;
     use crate::job::{quiet, Job};
     use crate::testdir::TestDir;
@@ -905,6 +962,63 @@ mod windows_tests {
         assert!(!groups.contains("S-1-16-12288"), "{groups}");
     }
 
+    /// Reads until this was said, or to the end.
+    fn hear(said: &mut impl Read, until: &str) -> String {
+        let (mut all, mut some) = (Vec::new(), [0; 512]);
+        loop {
+            let read = said.read(&mut some).unwrap();
+            all.extend(&some[..read]);
+            let text = String::from_utf8_lossy(&all);
+            if read == 0 || text.contains(until) {
+                return text.into_owned();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_answers_until_we_stop_talking() {
+        assert_admin();
+        let job = Job::new().unwrap();
+        // It does what it reads, line by line.
+        let cmd = paths::system().join("cmd.exe");
+        let env = [("RGB_STUDIO_TEST".into(), "ours".into())];
+        let talk = || start_to_talk(&cmd, &args(&["/d", "/q"]), &env, &job).unwrap();
+        let (mut one, mut one_talk) = talk();
+        // Neither another one nor a program that is started otherwise keeps the
+        // talk going.
+        let (mut two, two_talk) = talk();
+        let mut other = quiet(paths::system().join("ping.exe"));
+        other.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+        let mut other = other.spawn().unwrap();
+
+        writeln!(one_talk.tell, "echo it is %RGB_STUDIO_TEST%\r").unwrap();
+        let said = hear(&mut one_talk.said, "it is ours");
+        assert!(said.contains("it is ours"), "{said}");
+        // Medium, not high.
+        writeln!(one_talk.tell, "whoami /groups & echo that was all\r").unwrap();
+        let said = hear(&mut one_talk.said, "that was all");
+        println!("{said}");
+        assert!(said.contains("S-1-16-8192") && !said.contains("S-1-16-12288"));
+        let early = timeout(Duration::from_millis(300), one.wait()).await;
+        assert!(early.is_err(), "ended with {early:?}");
+
+        drop(one_talk.tell);
+        timeout(LONG, one.wait()).await.expect("still running");
+        // On another thread, as reading can't be given up.
+        let (tell, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            hear(&mut one_talk.said, "\0");
+            let _ = tell.send(());
+        });
+        timeout(LONG, ended).await.expect("it goes on").unwrap();
+        let early = timeout(Duration::from_millis(300), two.wait()).await;
+        assert!(early.is_err(), "ended with {early:?}");
+        drop(two_talk);
+        timeout(LONG, two.wait()).await.expect("still running");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
     #[test]
     fn our_variables_are_put_among_the_users() {
         let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
@@ -992,7 +1106,7 @@ mod windows_tests {
             };
             let ping = paths::system().join("ping.exe");
             let args = args(&["-n", "60", "127.0.0.1"]);
-            process::start_at(Ok(desktop), &ping, &args, &[], None, &job).unwrap()
+            process::start_at(Ok(desktop), &ping, &args, &[], Streams::Nothing, &job).unwrap()
         };
         let (mut one, mut two) = (start(), start());
         one.kill();

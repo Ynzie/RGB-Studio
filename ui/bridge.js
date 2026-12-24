@@ -202,6 +202,18 @@
       // there, and without a path it can't be played. `why`: for the user, if there
       // is anything to say.
       onArrived: on('workshop-arrived'),
+      // One click in Steam's place. `ok` only says that it is being done, and
+      // onProgress tells the rest, also of a second call for the same item, which
+      // does nothing. If it fails, openInSteam is the other way.
+      subscribe: (id) => tell('workshop_subscribe', { id }),
+      // Takes it off the monitors first. The page has asked before.
+      unsubscribe: (id) => tell('workshop_unsubscribe', { id }),
+      // { id, wish: 'subscribe' or 'unsubscribe', state, done, of, why }. The states:
+      // asking; downloading, with the bytes in done and of (0 while Steam doesn't say
+      // how much it is); done, then onArrived tells when it can be played; gone, once
+      // it is unsubscribed from; failed. `why` is for the user, and there for each
+      // failure. An item in browse() has the same as `progress` while it goes on.
+      onProgress: on('workshop-progress'),
     },
   };
 })();

@@ -103,6 +103,8 @@ const WITH_OK = [
   ['wallpapers.browse', [{ search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } }], 'workshop_browse',
     { query: { search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } } }],
   ['wallpapers.openInSteam', ['1234567'], 'workshop_open', { id: '1234567' }],
+  ['wallpapers.subscribe', ['1234567'], 'workshop_subscribe', { id: '1234567' }],
+  ['wallpapers.unsubscribe', ['1234567'], 'workshop_unsubscribe', { id: '1234567' }],
 ];
 const WITHOUT_OK = [
   ['listEffects', [], 'effects_list', {}],
@@ -137,6 +139,7 @@ const EVENTS = [
   ['wallpapers.onStatus', 'wallpapers-status'],
   ['wallpapers.onMonitors', 'wallpapers-monitors'],
   ['wallpapers.onArrived', 'workshop-arrived'],
+  ['wallpapers.onProgress', 'workshop-progress'],
 ];
 
 test('every function calls its command with named arguments and passes the reply on', async () => {

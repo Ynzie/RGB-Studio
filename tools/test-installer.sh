@@ -204,6 +204,7 @@ new_version() { # folder, hive, version
   for file in bin/sensors.ps1 kraken/nzxt_kraken.py kraken/monsgeek_he.py peripherals/logi_hidpp.py; do
     cmp -s "$ROOT/$file" "$folder/resources/$file" || fail "resources/$file"
   done
+  check "helper for Steam is there" test -s "$folder/resources/bin/rgb-steam.exe"
   check "one entry in the list of apps" test "$(entries | wc -l)" = 1
   check "its entry is in $2, for this folder" \
     test "$(reg_get "$2\\$UNINSTALL\\RGB Studio" UninstallString)" = "\"$1\\uninstall.exe\""
@@ -215,7 +216,7 @@ new_version() { # folder, hive, version
   check "app was started" wait_for running 'RGB Studio.exe'
 }
 only_new_files() {
-  local left; left=$(cd "$(unix "$1")" && find . -type f | grep -Ev '^\./(RGB Studio\.exe|WebView2Loader\.dll|uninstall\.exe|resources/(LICENSE(-openrgb-sdk)?\.txt|bin/sensors\.ps1|kraken/(nzxt_kraken|monsgeek_he)\.py|peripherals/logi_hidpp\.py))$')
+  local left; left=$(cd "$(unix "$1")" && find . -type f | grep -Ev '^\./(RGB Studio\.exe|WebView2Loader\.dll|uninstall\.exe|resources/(LICENSE(-openrgb-sdk)?\.txt|bin/(sensors\.ps1|rgb-steam\.exe)|kraken/(nzxt_kraken|monsgeek_he)\.py|peripherals/logi_hidpp\.py))$')
   check "nothing of the old app left" test -z "$left"
 }
 own_links() { check "desktop shortcut" link_leads_to "$desktop" "$1"; check "start menu shortcut" link_leads_to "$menu" "$1"; }

@@ -22,6 +22,7 @@ use rgb_studio_lib::net::{GitHub, Steam};
 use rgb_studio_lib::paths::{self, Paths};
 use rgb_studio_lib::python::{self, Python, CANDIDATES};
 use rgb_studio_lib::sensors::{self, Sensors};
+use rgb_studio_lib::steam;
 use rgb_studio_lib::wallpapers::{without_wallpapers, ThisPc, Wallpapers};
 use rgb_studio_lib::workshop::{open_steam, Workshop};
 use rgb_studio_lib::{actions, installer, launcher, power};
@@ -232,7 +233,8 @@ pub async fn start(
     let workshop = {
         let steam = Arc::new(Steam::new()?);
         let open = Box::new(open_steam);
-        Workshop::on(shared.clone(), wallpapers.clone(), steam, open)
+        let start = steam::starter(paths.clone(), job.clone());
+        Workshop::on(shared.clone(), wallpapers.clone(), steam, open, start)
     };
     let log = {
         let shared = shared.clone();

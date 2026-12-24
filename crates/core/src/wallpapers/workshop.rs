@@ -604,6 +604,12 @@ pub fn downloaded(steam: &[PathBuf], id: &str) -> Option<PathBuf> {
     folders.into_iter().find(|folder| is_complete(folder))
 }
 
+/// Stands for this item in any Steam library, to compare others with: see
+/// `library::same_item`.
+pub fn place_of(id: &str) -> PathBuf {
+    workshop_of(Path::new("")).join(id)
+}
+
 /// Whether Steam has finished the item in this folder: it says so, and nothing
 /// of it is left where Steam puts together what it downloads.
 pub fn is_complete(folder: &Path) -> bool {

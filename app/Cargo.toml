@@ -27,6 +27,8 @@ smoke-test = []
 async-trait = "0.1"
 base64 = "0.22"
 rgb-core = { path = "../crates/core" }
+# Only the lines that its helper for Steam understands.
+rgb-steam = { path = "../crates/steam-helper" }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 url = "2"

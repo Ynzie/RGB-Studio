@@ -70,6 +70,8 @@
     "allow-window-toggle-maximize",
     "allow-workshop-browse",
     "allow-workshop-open",
+    "allow-workshop-subscribe",
+    "allow-workshop-unsubscribe",
     "allow-zone-set-format",
     "allow-zones-auto-set"
   ]
