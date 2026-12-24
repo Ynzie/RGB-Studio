@@ -552,7 +552,7 @@ function Watch-Replaced([int]$before) {
     if (-not $shown -and -not $there) { $neither++ } elseif (-not $shown -and $next) { $both++ }
     Start-Sleep -Milliseconds 5
   }
-  @{ both = $shown -and $both -gt 0 -and $most -le 2; neither = $neither -gt 0
+  @{ shown = $shown; both = $shown -and $both -gt 0 -and $most -le 2; neither = $neither -gt 0; most = $most
     how = "next one shown: $shown; before that the old one was seen $both times beside it, and nothing $neither times; at most $most players" }
 }
 # Clicks a wallpaper whose window is hidden until it has its first picture, and
@@ -659,21 +659,28 @@ $parts = [ordered]@{
     Test-Seen 'web page' $colors.web
     Show-PlayerLogs
   }
-  # The page that plays gets another color and then its own again.
+  # The page that plays gets another color and then its own again. What a page stores
+  # must be there after each change, so the old one ends first: two can't use the
+  # monitor's one folder for that at a time.
   'a changed page' = {
     $path = "(await rgb.wallpapers.get()).items.find((one) => one.title === 'Smoke Page').path"
+    $stores = { @(Get-WebViews $last.Id | ForEach-Object { if ($_.CommandLine -match '--user-data-dir="?(.+?\\EBWebView)') { $Matches[1] } } | Sort-Object -Unique) -join ', ' }
     foreach ($one in @('changed', "setLook($path, { own: { shade: '#f08c14' } })", $colors.preset), @('as it was', "resetLook($path, 'own')", $colors.web)) {
       $what, $change, $color = $one
       $before = $last
-      Watch-Tab
+      $folder = & $stores
       $answer = Invoke-Page $page "rgb.wallpapers.$change"
       $seen = Watch-Replaced $before.Id
-      Check "${what}: the old one is seen while the next one loads" ($seen.both -and -not $seen.neither) $seen.how
-      Check "${what}: the tab says that it plays" (Wait-For 30 { $said = @(Invoke-Page $page 'window.smokeSaid' | ConvertFrom-Json | ForEach-Object { $_.text }); $said.Count -and $said[-1] -eq 'Playing' }) "$(Read-Rows), the app's answer: $("$answer".Substring(0, [math]::Min(80, "$answer".Length)))"
+      Check "${what}: there are never two players" ($seen.shown -and $seen.most -eq 1) "$($seen.how), the app's answer: $("$answer".Substring(0, [math]::Min(80, "$answer".Length)))"
+      Check "${what}: the tab says that it plays" (Wait-State 'Smoke Page' 'on') (Read-Rows)
       $script:last = Test-Player "page, $what"
       Check "${what}: the old one has ended" ($last -and $last.Id -ne $before.Id) "process $($before.Id), now $($last.Id)"
       Test-Seen "page, $what" $color
+      $now = & $stores
+      Check "${what}: it stores in the same folder" ($folder -and $now -eq $folder) "$folder, now $now"
     }
+    $folders = @(Get-ChildItem $browsers -Directory)
+    Check 'and there is no other one' ($folders.Count -eq 1) ($folders.Name -join ', ')
   }
   'a GIF' = {
     $title = [IO.Path]::GetFileNameWithoutExtension($gifFile)
@@ -694,6 +701,20 @@ $parts = [ordered]@{
     $script:last = Test-Player 'scene'
     Test-Seen 'scene' $colors.scene
     Show-PlayerLogs
+  }
+  # The old one goes on until there is something to see of the next one.
+  'a changed scene' = {
+    foreach ($fps in 15, 30) {
+      $before = $last
+      Watch-Tab
+      $answer = Invoke-Page $page "rgb.wallpapers.set({ fps: $fps })"
+      $seen = Watch-Replaced $before.Id
+      Check "${fps} FPS: the old one is seen while the next one loads" ($seen.both -and -not $seen.neither) "$($seen.how), the app's answer: $("$answer".Substring(0, [math]::Min(80, "$answer".Length)))"
+      Check "${fps} FPS: the tab says that it plays" (Wait-For 30 { $said = @(Invoke-Page $page 'window.smokeSaid' | ConvertFrom-Json | ForEach-Object { $_.text }); $said.Count -and $said[-1] -eq 'Playing' }) (Read-Rows)
+      $script:last = Test-Player "scene with $fps FPS"
+      Check "${fps} FPS: the old one has ended" ($last -and $last.Id -ne $before.Id) "process $($before.Id), now $($last.Id)"
+      Test-Seen "scene with $fps FPS" $colors.scene
+    }
   }
   'settings' = {
     Select-Wallpaper 'Smoke Video'

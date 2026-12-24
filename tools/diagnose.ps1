@@ -174,8 +174,8 @@ foreach ($line in Get-Content (Join-Path $ud 'app.log.old'), (Join-Path $ud 'app
 }
 foreach ($monitor in $last.Keys) { W ('last started on {0}: {1}{2}' -f $monitor, $last[$monitor], $(if ($logOf[$monitor]) { ', see ' + $logOf[$monitor] })) }
 # What a player has said of the card, of what it left out of a scene, and of trouble.
-# Each monitor has two logs that take turns: "last started" tells which is of the
-# player that runs, the other is of one before it. A monitor that is gone has old ones.
+# A monitor can have two logs: "last started" tells which is of the player that
+# runs, the other is of one before it. A monitor that is gone has old ones.
 $telling = '^(DPI|Host Mode|GPU|Scene Stats|Model Stats|Target FPS) *: | render warning: |device lost|\] (vo=|video stopped|could not)|^Error: |^Worker panic at '
 foreach ($log in Get-ChildItem $ud -Filter 'wallpaper-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) {
     W ('{0}: last written at {1:yyyy-MM-ddTHH:mm:ss}Z' -f $log.BaseName, $log.LastWriteTimeUtc)

@@ -230,7 +230,7 @@ has the installer it made.
 - Logs: `%APPDATA%\rgb-studio\app.log`, `kraken\driver.log`, `kraken\monsgeek.log`,
   `peripherals\peripherals.log`; the installer: `%APPDATA%\rgb-studio\install.log`; the wallpaper player:
   `%APPDATA%\rgb-studio\wallpaper-<monitor>.log` and `wallpaper-<monitor>-2.log`,
-  which take turns when one wallpaper replaces another.
+  which take turns when a wallpaper starts while the one before it still plays.
 
 ## Security notes
 
