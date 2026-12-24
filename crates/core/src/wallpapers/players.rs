@@ -52,6 +52,8 @@ const GAP: Duration = Duration::from_millis(500);
 
 /// Among a player's arguments if its window stays hidden until its first picture.
 pub const READY_EVENT: &str = "--ready-event";
+/// Has it draw on the dedicated graphics card.
+const HIGH_PERF: &str = "--high-perf";
 
 const PANICKED: &str = "RGB Studio had a problem with this wallpaper.";
 
@@ -144,6 +146,29 @@ struct Wishes {
     keepers: HashMap<String, Told>,
     /// How often `monitors_changed` was called.
     changes: u64,
+    /// By the monitor's id: its device, and the last `other_card` that was told
+    /// there.
+    cards: HashMap<String, (String, bool)>,
+}
+
+impl Wishes {
+    /// Where the card can't be told now, it is still the last one. Otherwise one
+    /// look that fails would start a player again, on the wrong card.
+    fn remember_cards(&mut self, monitors: &mut [Monitor]) {
+        for Monitor {
+            id,
+            device,
+            other_card,
+            ..
+        } in monitors
+        {
+            if let Some(card) = *other_card {
+                self.cards.insert(id.clone(), (device.clone(), card));
+            } else if let Some((at, card)) = self.cards.get(id) {
+                *other_card = (at == device).then_some(*card);
+            }
+        }
+    }
 }
 
 /// Our end of a keeper, which ends when this is gone.
@@ -160,7 +185,7 @@ struct Wish {
     path: PathBuf,
     /// None while the monitor isn't there.
     device: Option<String>,
-    /// As the monitor has it.
+    /// As the monitor has it, or had it when that could last be told.
     other_card: Option<bool>,
     choice: Arc<Choice>,
     /// Another monitor has the sound of this wallpaper.
@@ -260,7 +285,7 @@ impl Players {
     async fn apply_and_retry(&self, retry: Option<&str>) {
         let _one_at_a_time = self.0.applying.lock().await;
         let inner = self.0.clone();
-        let (choice, monitors) =
+        let (choice, mut monitors) =
             blocking(move || (Choice::saved(&inner.shared), inner.host.monitors())).await;
         let choice = Arc::new(choice);
 
@@ -268,6 +293,7 @@ impl Players {
         if !wishes.begun || wishes.stopped {
             return;
         }
+        wishes.remember_cards(&mut monitors);
         for id in choice.monitors.keys() {
             if !wishes.keepers.contains_key(id) {
                 let keeper = self.spawn_keeper(id);
@@ -646,6 +672,11 @@ impl Keeper {
                 what.push_str(&format!(", Workshop {number}"));
             }
         }
+        if chooses_card(item.kind) {
+            let with = args.iter().any(|arg| arg == HIGH_PERF);
+            let with = if with { "with" } else { "without" };
+            what.push_str(&format!(", {with} {HIGH_PERF}"));
+        }
         players.log(&format!("wallpaper player started on {device}: {what}"));
         if wish.other_card.is_none() && chooses_card(item.kind) {
             let line = "can't tell the graphics card of";
@@ -868,7 +899,7 @@ fn arguments(
         args.extend(["--preset-dir".into(), (&item.path).into()]);
     }
     if other_card == Some(true) && chooses_card(item.kind) {
-        args.push("--high-perf".into());
+        args.push(HIGH_PERF.into());
     }
     args.extend(["--no-tray", "--monitor", device].map(Into::into));
     if !choice.pause {
@@ -1485,6 +1516,13 @@ mod tests {
         cards(Some(true), Some(false));
         rig.begin().await;
         assert_eq!((told("a"), told("b")), (true, false));
+        for said in [
+            "1: Scene, with --high-perf",
+            "2: Scene, without --high-perf",
+        ] {
+            let line = format!("player started on \\\\.\\DISPLAY{said}\n");
+            assert!(rig.log().contains(&line), "{}", rig.log());
+        }
 
         rig.players.monitors_changed().await;
         sleep(secs(1)).await;
@@ -1502,6 +1540,44 @@ mod tests {
         cards(Some(true), Some(false));
         rig.apply().await;
         assert_eq!((rig.state("b").as_str(), starts()), ("failed", before));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_known_of_a_card_stays_while_it_is_unknown() {
+        let rig = Rig::new(&[]);
+        let scene = rig.item("1", "scene", "scene.pkg");
+        let now = |device, a| {
+            *lock(&rig.host.monitors) = vec![on_card("a", device, a), on_card("b", 2, None)];
+        };
+        let told = |id: &str| rig.last(id).args.contains(&"--high-perf".to_string());
+        let starts = || (rig.starts("a"), rig.starts("b"));
+        rig.pick("a", Some(&scene));
+        rig.pick("b", Some(&scene));
+        now(1, Some(true));
+        rig.begin().await;
+        assert_eq!((told("a"), told("b")), (true, false));
+
+        now(1, None);
+        rig.players.monitors_changed().await;
+        sleep(secs(1)).await;
+        rig.change(|c| (c.muted, c.volume) = (true, 20)).await;
+        assert_eq!((told("a"), starts()), (true, (1, 1)));
+        // Another change starts it again, still with what was known.
+        rig.change(|c| c.fps = 15).await;
+        assert_eq!((told("a"), told("b"), starts()), (true, false, (2, 2)));
+
+        now(1, Some(false));
+        rig.apply().await;
+        rig.apply().await;
+        assert_eq!((told("a"), starts()), (false, (3, 2)));
+
+        // At another device it may hang on another card.
+        now(1, Some(true));
+        rig.apply().await;
+        assert!(told("a"));
+        now(3, None);
+        rig.apply().await;
+        assert_eq!((told("a"), starts()), (false, (5, 2)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1567,7 +1643,12 @@ mod tests {
             rig.apply().await;
         }
         let log = rig.log();
-        for said in ["Web, Workshop 2", "Scene, Workshop 3", "Live2d", "Scene"] {
+        for said in [
+            "Web, Workshop 2",
+            "Scene, Workshop 3, without --high-perf",
+            "Live2d, without --high-perf",
+            "Scene, without --high-perf",
+        ] {
             let line = format!("started on \\\\.\\DISPLAY1: {said}\n");
             assert!(log.contains(&line), "{log}");
         }

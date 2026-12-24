@@ -1196,7 +1196,7 @@ $parts = [ordered]@{
     Stop-Process -Id $app.ProcessId -Force
   }
   # GitHub answers the runners' shared addresses with 403 now and then.
-  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|workshop: (?!can''t read |none of |Steam''s )' }
+  'the log' = { Test-AppLog 0 'log of the wallpaper player on \S+: wallpaper-[0-9a-f]{16}$|wallpaper player (started on \S+: \w+(, Workshop \d+)?(, with(out)? --high-perf)?|on \S+ ended( by itself)? \((code -?\d+|no code)\))$|wallpaper on \S+ failed: |update check failed: HTTP 403$|Steam wasn''t opened: Steam isn''t installed on this PC\.$|workshop: (?!can''t read |none of |Steam''s )' }
 }
 # The parts of a player's WebView2 that show the page: the browser and those that
 # draw. Others come and go.
