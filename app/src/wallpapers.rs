@@ -632,7 +632,10 @@ fn short_name(id: &str) -> String {
 fn write_settings(app_data: &Path, settings: &str) -> std::io::Result<()> {
     let folder = app_data.join("frame-rust");
     std::fs::create_dir_all(&folder)?;
-    std::fs::write(folder.join("settings.json"), settings)
+    let file = folder.join("settings.json");
+    // First, so that none is there if this one can't be written.
+    let _ = std::fs::remove_file(&file);
+    std::fs::write(file, settings)
 }
 
 fn end_of(log: &Path) -> Option<String> {
@@ -2151,6 +2154,12 @@ mod tests {
             let file = fs::read_to_string(own.join("frame-rust/settings.json"));
             assert_eq!(file.unwrap(), settings);
         }
+        // The old file goes first, so that it isn't used if this one can't be
+        // written: under another name it is still as it was.
+        let other = dir.0.join("other");
+        fs::hard_link(own.join("frame-rust/settings.json"), &other).unwrap();
+        write_settings(&own, "new").unwrap();
+        assert_eq!(fs::read_to_string(other).unwrap(), "{}");
         dir.file("file");
         fs::write(dir.0.join("file"), "x").unwrap();
         assert!(write_settings(&dir.0.join("file"), "{}").is_err());
