@@ -234,9 +234,10 @@ impl Workshop {
         if matches!(ask, Ask::List(_)) {
             let others = keep_rated(&mut page, &query.ratings);
             if page.items.is_empty() && others {
+                // Steam doesn't go by the ratings any more.
                 let ratings = query.ratings.join(" or ");
-                let line = format!("workshop: none of Steam's {before} items is rated {ratings}");
-                self.log(line).await;
+                let why = format!("none of Steam's {before} items is rated {ratings}");
+                return Err(Trouble::unreadable(why));
             }
         }
         let page = Arc::new(page);
@@ -1068,18 +1069,16 @@ mod tests {
             json!({"types": ["Web"]}),
             json!({"categories": ["Preset"]}),
             json!({"ratings": ["Everyone", "Questionable"]}),
-            json!({"ratings": ["Questionable", "Mature"], "types": ["Web"]}),
+            json!({"ratings": RATINGS, "types": ["Web"]}),
             json!({"resolutions": ["1920 x 1080"]}),
             json!({"genres": {"wanted": ["Anime"]}}),
             json!({"genres": {"hidden": ["Anime"]}}),
         ];
-        // Steam's made-up answer has only what is for everyone.
         for _ in 0..2 {
             for query in &queries {
                 rig.all.browse(query).await;
             }
         }
-        // The ones with nothing left are kept too.
         assert_eq!(rig.questions(), queries.len());
         // In another order it is the same question.
         let turned = json!({"ratings": ["Questionable", "Everyone"]});
@@ -1264,12 +1263,9 @@ mod tests {
         assert_eq!(rig.titles("").await.unwrap(), ["Rain"]);
         assert_eq!(rig.questions(), 2);
 
-        // Nothing is left of the third answer. The next page may have some.
-        let empty = rig.search("b", 1).await;
-        let nothing = json!({"ok": true, "items": [], "page": 1, "pages": 9, "count": 250});
-        assert_eq!(empty, nothing);
+        // Only a Steam that doesn't go by the ratings any more sends nothing else.
+        assert_eq!(rig.titles("b").await, Err((DIFFERENT.into(), true)));
         assert_eq!(titles(&rig.search("b", 2).await).unwrap(), ["Rain"]);
-        assert_eq!(rig.titles("b").await.unwrap().len(), 0);
         assert_eq!(rig.questions(), 4);
         let log = || std::fs::read_to_string(rig.dir.0.join("data/app.log")).unwrap_or_default();
         let line = "workshop: none of Steam's 2 items is rated Everyone";
@@ -1283,8 +1279,13 @@ mod tests {
 
         // Of two ratings Steam can't be asked for, so what has none comes too.
         rig.next([Does::Says(page_with(&json!([unrated])))]);
+        // Nothing is left of this page, but the next may have some. It is kept.
         let rated = json!({"ratings": ["Questionable", "Mature"], "search": "c"});
-        assert_eq!(rig.all.browse(&rated).await, nothing);
+        let nothing = json!({"ok": true, "items": [], "page": 1, "pages": 9, "count": 250});
+        for _ in 0..2 {
+            assert_eq!(rig.all.browse(&rated).await, nothing);
+        }
+        assert_eq!(rig.questions(), 7);
         assert_eq!(log().matches("none of").count(), 1, "{}", log());
     }
 
