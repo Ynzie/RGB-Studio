@@ -128,7 +128,8 @@ foreach ($card in Get-CimInstance Win32_VideoController -ErrorAction SilentlyCon
     W ('graphics card: {0}  driver {1} of {2:yyyy-MM-dd}, {3}' -f $card.Name, $card.DriverVersion, $card.DriverDate, $shows)
 }
 # Which card each monitor hangs on: a scene is to be drawn by that one.
-Add-Type -TypeDefinition @'
+try {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public static class Screens {
@@ -158,7 +159,10 @@ public static class Screens {
   }
 }
 '@
-foreach ($screen in [Screens]::All()) { W ('monitor ' + $screen) }
+    $screens = [Screens]::All()
+    if (-not $screens) { throw 'Windows tells of none' }
+    foreach ($screen in $screens) { W ('monitor ' + $screen) }
+} catch { W ('monitors: unknown, ' + ($_.Exception.Message -replace '\s+', ' ')) }
 # The player also reads what frame-rust's own app has set, scenes' quality too.
 # It is run by who is signed in, which may be another account than this one.
 $roaming = $env:APPDATA
