@@ -196,7 +196,8 @@ pub struct Query {
     pub categories: Tags,
     pub ratings: Tags,
     pub resolutions: Tags,
-    /// Genres. An item has all of these, and none of the hidden ones.
+    /// Genres. An item has any of these. Without any, it has none of the hidden
+    /// ones.
     pub wanted: Tags,
     pub hidden: Tags,
     /// The first one is 1.
@@ -292,11 +293,16 @@ impl Query {
         if !search.is_empty() {
             parts.append_pair("searchtext", &search);
         }
+        // Genres: a single wanted one is asked for, several are what is left of all.
+        let several = wanted.len() > 1;
+        let others = GENRES.into_iter().filter(|genre| !wanted.contains(genre));
+        let hidden = if several { others.collect() } else { hidden };
+        let wanted = wanted.iter().filter(|_| !several);
         // Steam knows "all of these" and "none of these", but no "one of these". So
         // what is switched off is left out. The only one of a group is asked for as
         // well, or what has no tag of that group would come too.
         let single = groups.iter().filter(|group| group.len() == 1).flatten();
-        for tag in only.iter().chain(&wanted).chain(single) {
+        for tag in only.iter().chain(wanted).chain(single) {
             parts.append_pair("requiredtags[]", tag);
         }
         let all = TYPES.into_iter().chain(CATEGORIES).chain(RATINGS);
@@ -618,8 +624,11 @@ pub struct Details {
 }
 
 impl Details {
+    /// The last second that a page can make a date of. No item has as many bytes.
+    const MOST: u64 = 8_640_000_000_000;
+
     fn note(&mut self, key: &str, value: &str) {
-        let value = || value.parse().ok().filter(|&n: &u64| n > 0);
+        let value = || value.parse().ok().filter(|n| (1..=Self::MOST).contains(n));
         if key.eq_ignore_ascii_case("size") {
             self.size = value();
         } else if key.eq_ignore_ascii_case("timeupdated") {
@@ -638,8 +647,11 @@ struct Workshop {
 
 impl Finished {
     pub fn has(&mut self, folder: &Path) -> bool {
+        if !folder.is_dir() {
+            return false;
+        }
         let known = self.known(folder);
-        known.is_some_and(|(id, workshop)| folder.is_dir() && workshop.has_finished(id))
+        known.is_some_and(|(id, workshop)| workshop.has_finished(id))
     }
 
     /// What Steam says about the item in this folder, also while it changes it.
@@ -915,13 +927,35 @@ mod tests {
     fn asks_for_what_an_item_must_have() {
         let [has, hasnt] = tags(Query {
             only: vec!["Approved", "Customizable"],
-            wanted: vec!["Nature", "Sci-Fi"],
+            wanted: vec!["Nature"],
             hidden: vec!["Anime"],
             ..query("")
         });
-        let must = ["Approved", "Customizable", "Nature", "Sci-Fi", "Everyone"];
+        let must = ["Approved", "Customizable", "Nature", "Everyone"];
         assert_eq!(has, must);
         assert_eq!(hasnt, [&LEFT_OUT[..], &["Anime"]].concat());
+    }
+
+    #[test]
+    fn of_several_wanted_genres_an_item_has_any() {
+        let several = Query {
+            wanted: vec!["Nature", "Sci-Fi"],
+            ..query("")
+        };
+        let [has, hasnt] = tags(several.clone());
+        assert_eq!(has, ["Everyone"]);
+        let others = GENRES
+            .into_iter()
+            .filter(|g| !["Nature", "Sci-Fi"].contains(g));
+        let others: Vec<_> = others.collect();
+        assert_eq!(others.len(), 23);
+        assert_eq!(hasnt, [&LEFT_OUT[..], &others].concat());
+        // The hidden ones are among the others, so it is the same question.
+        let hiding = Query {
+            hidden: vec!["Anime"],
+            ..several.clone()
+        };
+        assert_eq!(hiding.ask(), several.ask());
     }
 
     #[test]
@@ -1567,6 +1601,8 @@ mod tests {
         steam.manifest(&["11", "12"], &[]);
         let content = steam.0 .0.dir.join(Steam::WORKSHOP).join("content/431960");
         let mut finished = Finished::default();
+        assert!(!finished.has(&content.join("13")));
+        assert!(finished.0.is_empty(), "read for an item that isn't there");
         assert!(finished.has(&content.join("11")));
         steam.manifest(&[], &[]);
         assert!(finished.has(&content.join("12")));
@@ -1587,6 +1623,7 @@ mod tests {
                 "12" { "SIZE" "7" "more" { "size" "8" "timeupdated" "9" } }
                 "13" { "size" "0" "timeupdated" "0" }
                 "14" { "size" "-5" "timeupdated" "soon" }
+                "17" { "size" "18446744073709551615" "timeupdated" "8640000000001" }
                 "15" "size"
             }
             "WorkshopItemDetails" {
@@ -1598,11 +1635,11 @@ mod tests {
         );
         let is = |size, updated| Some(Details { size, updated });
         assert_eq!(details("11"), is(Some(1 << 20), Some(1_700_000_000)));
-        for id in ["12", "13", "14"] {
+        for id in ["12", "13", "14", "17"] {
             steam.item(id);
         }
         assert_eq!(details("12"), is(Some(7), None));
-        for id in ["13", "14"] {
+        for id in ["13", "14", "17"] {
             assert_eq!(details(id), is(None, None), "{id}");
         }
         for id in ["15", "16", ".."] {

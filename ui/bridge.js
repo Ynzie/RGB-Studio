@@ -183,7 +183,8 @@
       // genres: { wanted, hidden } }. sort: trend (of 1, 7, 30, 90, 180 or 365 days),
       // topRated, newest, updated, mostSubscribed or, for a search, match. What is
       // left out is as at first; in an empty list nothing is chosen, so nothing is
-      // found.
+      // found. Several wanted genres: any of them, and the hidden ones don't matter.
+      // A page without items isn't the end as long as there are more pages.
       browse: (query) => tell('workshop_browse', { query }),
       // No id: the whole Workshop.
       openInSteam: (id) => tell('workshop_open', { id }),
