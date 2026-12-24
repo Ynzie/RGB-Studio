@@ -127,6 +127,38 @@ foreach ($card in Get-CimInstance Win32_VideoController -ErrorAction SilentlyCon
     $shows = if ($card.CurrentHorizontalResolution) { 'shows {0}x{1}' -f $card.CurrentHorizontalResolution, $card.CurrentVerticalResolution } else { 'shows nothing' }
     W ('graphics card: {0}  driver {1} of {2:yyyy-MM-dd}, {3}' -f $card.Name, $card.DriverVersion, $card.DriverDate, $shows)
 }
+# Which card each monitor hangs on: a scene is to be drawn by that one.
+Add-Type -TypeDefinition @'
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class Screens {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string device, uint n, ref Device found, uint how);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int n, ref Mode mode);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Device {
+    public int Size; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Card; public int State;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+    public short Version, DriverVersion, Size, DriverExtra; public int Fields, X, Y, Orientation, FixedOutput;
+    public short Color, Duplex, YResolution, TrueType, Collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
+    public short LogPixels; public int Bits, Width, Height, Flags, Frequency, A, B, C, D, E, F, G, H; }
+  public static string[] All() {
+    var all = new List<string>();
+    var screen = new Device(); screen.Size = Marshal.SizeOf(screen);
+    for (uint i = 0; EnumDisplayDevices(null, i, ref screen, 0); i++) {
+      if ((screen.State & 1) == 0) continue; // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+      var mode = new Mode(); mode.Size = (short)Marshal.SizeOf(mode);
+      string size = EnumDisplaySettings(screen.Name, -1, ref mode) ? mode.Width + "x" + mode.Height + " at " + mode.Frequency + " Hz" : "size unknown";
+      all.Add(screen.Name + ": " + size + ", on " + screen.Card);
+    }
+    return all.ToArray();
+  }
+}
+'@
+foreach ($screen in [Screens]::All()) { W ('monitor ' + $screen) }
 # The player also reads what frame-rust's own app has set, scenes' quality too.
 # It is run by who is signed in, which may be another account than this one.
 $roaming = $env:APPDATA

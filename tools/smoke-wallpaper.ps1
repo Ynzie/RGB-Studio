@@ -689,6 +689,7 @@ $parts = [ordered]@{
     $players = @($part -match '^player: ')
     Check 'of its version' ($players.Count -ge 1 -and -not ($players -notmatch '  version \d+\.\d+\.\d+$')) ($players -join ' / ')
     Check 'of the graphics card and its driver' ($part -match '^graphics card: \S.*  driver \d[\d.]+ of \d{4}-') (($part -match '^graphics card') -join ' / ')
+    Check 'of the card that the monitor hangs on' ($part -match '^monitor \\\\\.\\DISPLAY\d+: \d+x\d+ at \d+ Hz, on \S') (($part -match '^monitor') -join ' / ')
     Check 'of what was started last, by its Workshop number, and of its log' (@($part -match '^last started on \\\\\.\\DISPLAY1: Video, Workshop 1001  at \d{4}-\S+, see wallpaper-[0-9a-f]{16}$').Count -eq 1) (($part -match '^last started') -join ' / ')
     Check 'and of how the player draws a scene' ($part -match '^wallpaper-scene: GPU +: Some card' -and $part -match '^wallpaper-scene: Scene Stats ' -and $part -match '^wallpaper-scene: Monitor .* render warning: .*  \(2 times\)$' -and $part -match '^wallpaper-scene: Error: not found: `<file>\.mp4` \(os error 2\)$' -and -not ($part -match '^(wallpaper-|last started).*(Smoke|My scene)')) (($part -match '^wallpaper-') -join ' / ')
     Check 'of both libraries and Wallpaper Engine' (@($part -match '^library: .* there, \d+ wallpapers').Count -eq 2 -and @($part -match 'has Wallpaper Engine$').Count -eq 1) (($part -match '^library') -join ' / ')
