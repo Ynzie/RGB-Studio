@@ -3218,7 +3218,6 @@ describe('wallpapers', () => {
       await box(page, SIDE, 'types', 'Web').click();
       await cards(page, 2);
       await calm(page);
-      const before = (await asked(page)).at(-1);
       for (const [v, grid] of views) {
         await view(page, v);
         const n = await count(page, 'workshop_browse');
@@ -3235,7 +3234,8 @@ describe('wallpapers', () => {
         assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), [v === 'browse' ? 'Browse Workshop' : 'My wallpapers']);
         await view(page, 'browse');
         await cards(page, 2);
-        assert.deepEqual((await asked(page)).at(-1), before);
+        await settled(page);
+        assert.deepEqual((await asked(page)).slice(n).map((q) => q.search), [BASE]); // what was here is still known
         assert.equal(await page.inputValue('#wbSearch'), 'Item 100');
       }
       assert.deepEqual([await subscribed(page), await opened(page)], [[], []]);
@@ -3268,6 +3268,162 @@ describe('wallpapers', () => {
       await view(page, 'browse');
       await inView('#wbGrid').locator('.wp-play').click();
       await nowIs(page, ['Item 1005 | Starting\u2026']);
+    });
+
+    // Far down in Browse there is a preset, and it is in view.
+    async function farDown(t) {
+      const page = await browse(t, (steam, w) => {
+        for (const n of ['5005', '5065']) w.items.push(workshop(n, 'Item 1' + n.slice(1), 'scene', { trouble: NO_BASE, needs: BASE }));
+        w.items.push(workshop('5006', 'Item 1006', 'scene', { trouble: NO_BASE, needs: '700701' }));
+        steam.items.push(...['Rain Base', 'Snow Base'].map((title, i) => ({ ...steam.items[0], id: '70070' + i, title })));
+      });
+      for (const n of [60, 77]) { await scroll(page, END); await cards(page, n); }
+      await item(page, 'Item 1065').scrollIntoViewIfNeeded();
+      await calm(page);
+      return page;
+    }
+    const place = (page) => page.evaluate(() => document.querySelector('#wbGrid').scrollTop);
+    const goBack = (page) => page.click('#wbFoot button:text-is("Go back")');
+    const show = (page, grid, title) => page.locator(`${grid} .wp-card`, { hasText: title }).locator('button', { hasText: SHOW }).click();
+    const focus = (page) => page.evaluate(() => {
+      const el = document.activeElement, card = el.closest('.wp-card');
+      return card ? `${card.querySelector('.wp-title').textContent}: ${el.className}` : el.tagName;
+    });
+
+    test('from what a preset needs, Go back leads to where one was', async (t) => {
+      const page = await farDown(t);
+      const top = await place(page), y = () => item(page, 'Item 1065').evaluate((el) => el.getBoundingClientRect().top), at = await y();
+      const n = await count(page, 'workshop_browse');
+      assert.ok(top > 1000);
+      await show(page, '#wbGrid', 'Item 1065');
+      await footIs(page, '\u201cItem 1065\u201d is based on this one.');
+      await goBack(page);
+      await cards(page, 77);
+      await settled(page);
+      assert.deepEqual([await place(page), await y()], [top, at]);
+      assert.equal(await focus(page), 'Item 1065: ws-needs');
+      await until(page, () => [...document.querySelectorAll('#wbGrid .wp-card')].find((c) => c.textContent.includes('Item 1065')).querySelector('img'));
+      await footIs(page, "That's all");
+      // The other part arrives while it is shown: that is to be seen afterwards.
+      await show(page, '#wbGrid', 'Item 1065');
+      await badgeIs(page, 'Rain Base', 'Subscribe');
+      await calm(page);
+      await item(page, 'Rain Base').locator('.wp-play').click();
+      await page.evaluate((id) => app.arrived(id), BASE);
+      await badgeIs(page, 'Rain Base', 'Play');
+      await settled(page);
+      await goBack(page);
+      assert.equal(await item(page, 'Item 1065').locator('.wp-badge').textContent(), 'Play'); // at once
+      await badgeIs(page, 'Item 1005', 'Play');
+      await badgeIs(page, 'Rain Base', 'Play');
+      await whyIs(page, 'Item 1065', '');
+      assert.ok(Math.abs(await y() - at) < 2);
+      assert.equal(await focus(page), 'Item 1065: wp-play');
+      assert.equal(await count(page, 'workshop_browse'), n + 2);
+      assert.deepEqual([await subscribed(page), await picks(page)], [[BASE], []]);
+      // From My wallpapers: Browse is as it was, too.
+      await scroll(page, top);
+      await view(page, 'mine');
+      await show(page, '#wpGrid', 'Item 1006');
+      await badgeIs(page, 'Snow Base', 'Subscribe');
+      await goBack(page);
+      assert.equal(await focus(page), 'Item 1006: ws-needs');
+      await view(page, 'browse');
+      await cards(page, 77);
+      await settled(page);
+      assert.equal(await place(page), top);
+      assert.equal(await count(page, 'workshop_browse'), n + 3);
+      // With other filters it is another list. The keyboard goes on there.
+      await scroll(page, 0);
+      await show(page, '#wbGrid', 'Item 1006');
+      await badgeIs(page, 'Snow Base', 'Subscribe');
+      await box(page, SIDE, 'types', 'Web').click();
+      await until(page, (m) => app.count('workshop_browse') === m, n + 5);
+      await footIs(page, '\u201cItem 1006\u201d is based on this one.');
+      await goBack(page);
+      await until(page, () => document.querySelectorAll('#wbGrid .wp-card').length > 1);
+      assert.deepEqual((await asked(page)).at(-1).types, ['Scene', 'Video']);
+      assert.match(await focus(page), /: wp-card/);
+    });
+
+    test('a second look at what a preset needs keeps the first way back', async (t) => {
+      const page = await farDown(t);
+      await page.fill('#wbSearch', 'Item 100');
+      await cards(page, 7);
+      await calm(page);
+      const mine = ['Item 1001', 'Item 1004', 'Item 1005', 'Item 1006', 'Item 1007', 'Item 1008', 'Item 1009'];
+      assert.deepEqual(await found(page), mine);
+      await show(page, '#wbGrid', 'Item 1005');
+      await badgeIs(page, 'Rain Base', 'Subscribe');
+      for (const [title, base] of [['Item 1006', 'Snow Base'], ['Item 1005', 'Rain Base']]) {
+        await view(page, 'mine');
+        await show(page, '#wpGrid', title);
+        await badgeIs(page, base, 'Subscribe');
+        await footIs(page, `\u201c${title}\u201d is based on this one.`);
+      }
+      await goBack(page);
+      assert.deepEqual(await page.locator('#wpView [aria-pressed="true"]').allTextContents(), ['My wallpapers']);
+      assert.equal(await focus(page), 'Item 1005: ws-needs');
+      await view(page, 'browse');
+      assert.equal(await page.inputValue('#wbSearch'), 'Item 100');
+      assert.deepEqual(await found(page), mine);
+      await footIs(page, "That's all of them.");
+    });
+
+    test('a question in Browse goes with the list it was asked in', async (t) => {
+      const page = await browse(t);
+      await item(page, 'Forest Rain').locator('.ws-leave').click();
+      assert.equal(await page.locator('.ws-ask').count(), 1);
+      await page.selectOption('#wbSort', 'newest');
+      await until(page, () => app.count('workshop_browse') === 2 && document.querySelectorAll('#wbGrid .wp-card').length);
+      await lookAgain(page);
+      assert.equal(await page.locator('.ws-ask').count(), 0);
+      await view(page, 'mine');
+      await card(page, 'Neon Street').locator('.ws-leave').click();
+      // One in My wallpapers stays, whatever becomes of the list in Browse.
+      await page.evaluate(() => { const box = document.querySelector('#wbSort'); box.value = 'trend'; box.dispatchEvent(new Event('change')); });
+      await page.waitForTimeout(500);
+      assert.equal(await page.locator('#wpGrid .ws-ask').count(), 1);
+    });
+
+    test('a card that the user has scrolled to takes the first click', async (t) => {
+      const page = await browse(t, (steam, w) => { w.items = []; steam.sends = { 1: 30 }; });
+      await scroll(page, 500);
+      await settled(page);
+      await calm(page);
+      const b = await page.locator('#wbGrid').boundingBox(), spot = [b.x + 60, b.y + b.height / 2];
+      const under = () => page.evaluate(([x, y]) => { const c = document.elementFromPoint(x, y).closest('.wp-card'); return c && c.dataset.id; }, spot);
+      await page.mouse.move(...spot);
+      const wheel = async (by) => {
+        const [was, id] = [await place(page), await under()];
+        await page.mouse.wheel(0, by);
+        await until(page, (y) => document.querySelector('#wbGrid').scrollTop === y, was + by);
+        await settled(page);
+        assert.ok(await under() && await under() !== id);
+      };
+      const clicked = async () => { const id = await under(); await page.mouse.click(...spot); return id; };
+      const wanted = [];
+      await wheel(-300);
+      wanted.push(await clicked());
+      assert.deepEqual(await subscribed(page), wanted);
+      // Also one that has only just been made, further down.
+      await page.evaluate(() => app.hold('workshop_browse'));
+      const end = await page.evaluate(() => { const g = document.querySelector('#wbGrid'); return g.scrollHeight - g.clientHeight; });
+      await scroll(page, end - 20);
+      await until(page, () => (app.held.workshop_browse || []).length);
+      await calm(page);
+      await page.evaluate(() => app.release('workshop_browse'));
+      await cards(page, 60);
+      await wheel(600);
+      wanted.push(await clicked());
+      assert.ok(+wanted[1] > 5030, wanted[1]);
+      assert.deepEqual(await subscribed(page), wanted);
+      // The page scrolls to the top for another list: nobody has asked for that card.
+      await page.evaluate(() => { const box = document.querySelector('#wbSort'); box.value = 'newest'; box.dispatchEvent(new Event('change')); });
+      await until(page, () => app.count('workshop_browse') === 3 && document.querySelectorAll('#wbGrid .wp-card').length);
+      await settled(page);
+      assert.ok(await clicked());
+      assert.deepEqual(await subscribed(page), wanted);
     });
 
     test('what a preset needs and cannot be shown says why, as for a pasted link', async (t) => {
@@ -4902,6 +5058,22 @@ describe('wallpapers', () => {
       await saidIs(page, BLAMED);
       await flip(2);
       await saidIs(page, BLAMED);
+    });
+
+    test('nor if the panel was opened while the wallpaper started', async (t) => {
+      const page = await tab(t, (w) => { plays(RAIN)(w); for (const s of Object.values(w.status.monitors)) s.state = 'waiting'; });
+      await page.evaluate(() => { app.slow = true; app.hold('wallpapers_look'); });
+      await button(page, 'Forest Rain').click();
+      await saidIs(page, 'Starting\u2026');
+      await state(page, 'playing');
+      await saidIs(page, 'Playing');
+      await page.evaluate(() => app.release('wallpapers_look')); // only now
+      await drawn(page);
+      await field(page, 'Mirrored').evaluate((i) => { i.click(); i.click(); });
+      await until(page, () => app.count('wallpapers_set_look') === 2);
+      await saidIs(page, 'Playing');
+      await state(page, 'failed', 'It broke.');
+      await saidIs(page, 'Failed: It broke.');
     });
 
     test('with two monitors it says which one failed', async (t) => {

@@ -4060,7 +4060,7 @@ function weSay() {
   const states = weOn(we.path).map((id) => ({ name: names[id], ...wpStateOf(id, we.path) })).filter(({ state }) => state !== 'away');
   const failed = states.filter(({ state }) => state === 'failed'), waits = states.some(({ state }) => state === 'waiting');
   const starts = waits || we.busy > 0 || performance.now() < we.until;
-  if (waits && !we.busy) Object.assign(we, { began: true, plays: JSON.stringify(we.look), left: null });
+  if (waits && !we.busy) Object.assign(we, { began: true, plays: we.look && JSON.stringify(we.look), left: null });
   let [state, text] = ['playing', WP_STATES.playing];
   if (!states.length) [state, text] = ['away', 'Not playing now. What you change is there when it plays.'];
   else if (starts) [state, text] = ['waiting', we.changed || we.busy ? 'Starting it with your change\u2026' : WP_STATES.waiting];
@@ -4526,7 +4526,7 @@ const wsHalf = new Set();          // ids that Steam has subscribed to, or keeps
 const wsHeard = new Set();         // ids the app has told something of since Browse has asked: its answer may be older
 let wsOpened = -Infinity;          // when Steam was last opened for one that failed
 let wsAsked = null;                // the card that asks "Unsubscribe?", with its box: { card, box }
-let wsPointer = null;              // where the pointer is, and since when the page has another button of a card there: { x, y, on, since }
+let wsPointer = null;              // where the pointer is, and since when the page has another button of a card there: { x, y, on, since, wanted: the user has scrolled to it }
 let wsGiven = null;                // the button that last got the focus from the page: { on, since }
 
 const wsLoads = (now) => now.wish === 'subscribe' && now.state === 'downloading';
@@ -4555,14 +4555,17 @@ const wsButton = (el) => (el && el.closest ? el.closest('.wp-card button') : nul
 for (const type of ['pointermove', 'pointerdown']) {
   document.addEventListener(type, ({ clientX: x, clientY: y, target }) => {
     const on = wsButton(target), was = wsPointer;
-    wsPointer = { x, y, on, since: was && was.on === on ? was.since : -Infinity };
+    wsPointer = { since: -Infinity, wanted: false, ...(was && was.on === on && was), x, y, on };
   }, { capture: true, passive: true });
 }
-new MutationObserver(() => {
+function wsUnder(wanted) {
   if (!wsPointer || !wpOpen()) return;
   const on = wsButton(document.elementFromPoint(wsPointer.x, wsPointer.y));
-  if (on !== wsPointer.on) Object.assign(wsPointer, { on, since: performance.now() });
-}).observe($('#page-wallpapers'), { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'class'] });
+  if (on !== wsPointer.on) Object.assign(wsPointer, { on, since: wanted ? -Infinity : performance.now(), wanted });
+}
+// What the page itself scrolls goes with a change, and is noticed with that before.
+document.addEventListener('scroll', () => wsUnder(true), { capture: true, passive: true });
+new MutationObserver(() => wsUnder(false)).observe($('#page-wallpapers'), { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'class'] });
 function wsGive(el) {
   wsGiven = { on: el, since: performance.now() };
   el.focus({ preventScroll: true });
@@ -4571,8 +4574,8 @@ for (const grid of [$('#wpGrid'), $('#wbGrid')]) {
   grid.addEventListener('click', (e) => {
     const on = wsButton(e.target), card = on && wbCards.get(on.closest('.wp-card').dataset.id);
     if (!on) return;
-    const by = e.detail ? wsPointer : wsGiven; // 0: a key
-    const since = Math.max(by && by.on === on ? by.since : -Infinity, card ? card.since : -Infinity);
+    const by = e.detail ? wsPointer : wsGiven, is = !!by && by.on === on; // 0: a key
+    const since = Math.max(is ? by.since : -Infinity, card && !(is && by.wanted) ? card.since : -Infinity);
     if (performance.now() - since < WS_NEW) e.stopPropagation();
   }, true);
   grid.addEventListener('keydown', (e) => { if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault(); }, true);
@@ -4798,7 +4801,7 @@ let wbBusy = false;                // a question is on its way
 let wbStop = null;                 // why no more is asked for by itself: { text, err, buttons }
 let wbPage = 0, wbEmpty = 0, wbThin = 0; // the last page that is here, and how many had nothing or little new since one had
 let wbAlone = 0;                   // how many were asked for since the user scrolled or clicked
-let wbFrom = null;                 // the preset whose other part is shown, and what was here before: { id: of the other part, of: its own, title, mine, search }
+let wbFrom = null;                 // the preset whose other part is shown, and the way back: { id: of the other part, title, of: the card to go back to, mine, search, list: see wbKeep }
 const wbCards = new Map();         // id -> its card, as wbCard makes it, in Steam's order
 const wbArrived = new Map();       // id -> { path, trouble }, since the last question: its answer may not know yet. Or it is `gone`
 
@@ -4829,27 +4832,56 @@ const wbFound = () => !!wbFrom && !!wbQuery && wbQuery.search === wbFrom.id;
 // Shows what a preset needs, as if its number was searched for. That number is out of
 // a stranger's file: nobody subscribes to it without having seen what it is.
 function wbFind({ item: { needs }, id, title }) {
-  wbFrom = { id: needs, of: id, title, mine: !wbBrowsing, search: $('#wbSearch').value };
-  wbSearch(needs);
+  const mine = !wbBrowsing, was = wbFrom;
+  $('#wpMine').hidden = true;
+  $('#wpBrowse').hidden = false; // or its list doesn't tell how far it is scrolled
+  wbFrom = { id: needs, title, of: id, mine, ...(was ? { search: was.search, list: was.list } : { search: $('#wbSearch').value, list: wbKeep() }) };
+  if (was && !mine) Object.assign(wbFrom, { of: was.of, mine: was.mine }); // that list has no other preset to go back to
+  $('#wbSearch').value = needs;
+  wbShowSort();
+  wbAnew();
   if (wbFrom.mine) $('#wpView [data-v="browse"]').click();
   $('#wbFoot').focus({ preventScroll: true }); // and then the card
 }
-function wbSearch(text) {
-  $('#wbSearch').value = text;
-  wbShowSort();
-  wbAnew();
-}
 function wbBack() {
-  const { of, mine, search } = wbFrom;
+  const { of, mine, search, list } = wbFrom;
   wbFrom = null;
+  $('#wbSearch').value = search;
+  wbShowSort();
+  const same = !!list && wbSame(list);
+  if (same) wbBring(list); // while it can be scrolled
   if (mine) $('#wpView [data-v="mine"]').click();
-  wbSearch(search);
-  const card = mine && [...wpCards.values()].find((c) => c.id === of && c.el.isConnected);
-  if (card && card.acts.needs && !card.acts.needs.hidden) card.acts.needs.focus(); else if (card) wsGive(card.play);
+  if (same) wbMore(); else wbAnew();
+  const card = [...(mine ? wpCards : wbCards).values()].find((c) => c.id === of && c.el.isConnected);
+  if (!card) return $(mine ? '#wpFold' : '#wbFoot').focus({ preventScroll: true });
+  card.el.scrollIntoView({ block: 'nearest' });
+  if (card.acts.needs && !card.acts.needs.hidden) card.acts.needs.focus(); else wsGive(card.play);
 }
+// Whether the list, that of now unless told, is still what is to be asked for.
+const wbSame = ({ query, notYet } = { query: wbQuery, notYet: wbNotYet }) => {
+  const now = wbAsks();
+  return JSON.stringify([now, wbLeavesOut(now)]) === JSON.stringify([query, notYet]);
+};
+// The list as it is now, and back again.
+const wbKeep = () => wbQuery && { cards: [...wbCards], query: wbQuery, notYet: wbNotYet, page: wbPage, empty: wbEmpty, thin: wbThin, stop: wbStop, top: $('#wbGrid').scrollTop };
+function wbBring(list) {
+  const grid = $('#wbGrid');
+  wbClear();
+  ({ query: wbQuery, notYet: wbNotYet, page: wbPage, empty: wbEmpty, thin: wbThin, stop: wbStop } = list);
+  for (const [id, card] of list.cards) {
+    wbCards.set(id, card);
+    $('#wbFoot').before(card.el);
+    wbNear.observe(card.el);
+  }
+  wbShowFoot();
+  wbMark();
+  grid.scrollTop = list.top;
+}
+// Those that are kept hear what is new too.
+const wbAll = () => [...wbCards.values(), ...(wbFrom && wbFrom.list ? wbFrom.list.cards.map(([, card]) => card) : [])];
 // The saved filters are here, or what there is to choose from: that may be another list.
 function wbAgain() {
-  if (wbQuery && JSON.stringify([wbAsks(), wbLeavesOut(wbAsks())]) !== JSON.stringify([wbQuery, wbNotYet])) wbAnew();
+  if (wbQuery && !wbSame()) wbAnew();
 }
 // Something was typed or clicked, and there may be more of it.
 function wbSoon() {
@@ -4859,20 +4891,26 @@ function wbSoon() {
   wbBusy = false;
 }
 
-// A new list, from the first page.
-function wbAnew() {
+// Takes the list away, and a question in it.
+function wbClear() {
   clearTimeout(wbTyping);
   wbTyping = null;
   wbTurn++;
   wbBusy = false;
-  wbStop = null;
-  wbPage = wbEmpty = wbThin = wbAlone = 0;
-  wbQuery = wbAsks();
-  wbNotYet = wbLeavesOut(wbQuery);
+  wbAlone = 0;
+  if (wsAsked && wbCards.get(wsAsked.card.id) === wsAsked.card) wsUnask();
   wbNear.disconnect();
   for (const card of wbCards.values()) { card.near = false; wbPicture(card); }
   wbCards.clear();
   $('#wbGrid').replaceChildren($('#wbFoot'));
+}
+// A new list, from the first page.
+function wbAnew() {
+  wbClear();
+  wbStop = null;
+  wbPage = wbEmpty = wbThin = 0;
+  wbQuery = wbAsks();
+  wbNotYet = wbLeavesOut(wbQuery);
   $('#wbGrid').scrollTop = 0;
   wbShowFoot();
   wbMore();
@@ -5027,9 +5065,8 @@ async function wbClick({ item: { id, path, trouble }, play, title }) {
 }
 // Something new of an item that a question on its way may not know of.
 function wbTake(id, news) {
-  const card = wbCards.get(id);
   wbArrived.set(id, news);
-  if (card) Object.assign(card.item, news);
+  for (const card of wbAll()) if (card.id === id) Object.assign(card.item, news);
 }
 // Something was subscribed to, or not any more, without this page. A library that
 // was read before a card was made has no news for it: the app has looked at both
@@ -5042,7 +5079,7 @@ function wbTakeLibrary(items, read, anew) {
   for (const id of wsHalf) if (all.has(id) || !wsWaiting.has(id)) wsHalf.delete(id);
   for (const { path, workshop, finished } of items) if (workshop && !finished) wsHalf.add(wsId(path));
   for (const [id, { wish }] of wsWhy) if (wish === 'subscribe' ? there.has(id) : !all.has(id)) wsWhy.delete(id);
-  for (const { item, since } of wbCards.values()) {
+  for (const { item, since } of wbAll()) {
     if (wsWaiting.has(item.id)) continue;
     const now = there.get(item.id);
     if (since <= read) Object.assign(item, now || { path: null, trouble: null, needs: null });
