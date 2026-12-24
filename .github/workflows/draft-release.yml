@@ -1,0 +1,51 @@
+# Puts an installer that the Windows workflow has built and tested into a draft
+# of a release. Nobody sees a draft, and no installed copy offers it, until it is
+# published on GitHub. Runs only when this file is changed.
+name: Draft release
+
+on:
+  push:
+    branches: [claude/kind-lovelace-qhaae7]
+    paths: ['.github/workflows/draft-release.yml']
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  VERSION: 1.4.0
+  # The run of windows.yml, and the commit it has tested.
+  RUN: 51431210557
+  COMMIT: e6773db601cded181a760d04ef391875f3b66502
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The run was green, and of that commit
+        run: |
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '[.path, .head_sha, .conclusion] | join(" ")')" \
+            = ".github/workflows/windows.yml $COMMIT success"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RGB-Studio-Setup
+          path: new
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - name: The files belong together
+        working-directory: new
+        run: |
+          ls -l
+          tr -d '\r' < RGB-Studio-Setup.exe.sha256 | sha256sum --check --strict
+      - name: Make the draft
+        run: |
+          gh release create "v$VERSION" --draft --target "$COMMIT" \
+            --title "RGB Studio v$VERSION" --notes-file .github/release-notes.md \
+            new/RGB-Studio-Setup.exe new/RGB-Studio-Setup.exe.sha256
