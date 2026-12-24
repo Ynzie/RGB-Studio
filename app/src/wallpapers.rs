@@ -1,6 +1,7 @@
 //! Puts the wallpapers together for the page and the rest of the app: what
 //! there is, what is picked, and the players that show it.
 
+use crate::workshop::filters;
 use rgb_core::settings::Shared;
 use rgb_core::wallpapers::choice::Choice;
 use rgb_core::wallpapers::library::{self, look_at, same_item, Kind, Library, Wallpaper};
@@ -180,6 +181,7 @@ impl Wallpapers {
             "monitors": monitors_for_page(&self.list_monitors().0),
             "choice": Choice::saved(&self.0.shared).to_json(),
             "status": players.status(),
+            "filters": filters(),
         })
     }
 
@@ -463,6 +465,12 @@ fn for_page(item: &Wallpaper) -> Value {
         "preview": item.preview.as_deref().map(text_of),
         "workshop": item.workshop,
         "finished": item.finished,
+        "tags": item.tags,
+        "rating": item.rating,
+        "customizable": item.customizable,
+        "added": item.added,
+        "updated": item.updated,
+        "size": item.size,
         "trouble": item.trouble,
     })
 }
@@ -1378,12 +1386,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_page_gets_everything_at_once() {
         let rig = Rig::new(&["a", "b"]);
-        let project =
-            r#"{"title": "Rain", "type": "video", "file": "rain.mp4", "preview": "p.jpg"}"#;
+        let project = r#"{"title": "Rain", "type": "video", "file": "rain.mp4", "preview": "p.jpg",
+            "tags": ["Nature"], "contentrating": "Everyone"}"#;
         let rain = rig.item("Steam", "1", project, "rain.mp4");
         fs::write(rain.join("p.jpg"), "x").unwrap();
         let game = rig.item("Steam", "2", PROGRAM, "game.exe");
-        let installed = r#""AppWorkshop" { "WorkshopItemsInstalled" { "1" { "size" "5" } } }"#;
+        let installed = r#""AppWorkshop" { "WorkshopItemsInstalled" {
+            "1" { "size" "5" "timeupdated" "1700000000" } } }"#;
         rig.put("Steam/steamapps/workshop/appworkshop_431960.acf", installed);
         rig.begin().await;
         let begin = std::time::Instant::now();
@@ -1391,6 +1400,14 @@ mod tests {
         let mut answer = rig.all.get().await;
         // The library's age is real time, and saving the pick may take some.
         let age = answer["age"].take().as_u64().unwrap();
+        // Not every disk tells when something was put on it.
+        for item in answer["items"].as_array_mut().unwrap() {
+            let added = item["added"].take();
+            assert!(
+                added.is_null() || added.as_u64() > Some(1_700_000_000),
+                "{added}"
+            );
+        }
         assert!(age <= begin.elapsed().as_secs(), "{age}");
         let trouble = "This one is a program. RGB Studio doesn't run those.";
         assert_eq!(
@@ -1403,10 +1420,15 @@ mod tests {
                 "installed": true,
                 "items": [
                     {"path": game, "title": "Game", "kind": "application", "preview": null,
-                        "workshop": true, "finished": false, "trouble": trouble},
+                        "workshop": true, "finished": false, "tags": [], "rating": null,
+                        "customizable": false, "added": null, "updated": null, "size": null,
+                        "trouble": trouble},
                     {"path": rain, "title": "Rain", "kind": "video", "preview": rain.join("p.jpg"),
-                        "workshop": true, "finished": true, "trouble": null},
+                        "workshop": true, "finished": true, "tags": ["Nature"],
+                        "rating": "Everyone", "customizable": false, "added": null,
+                        "updated": 1_700_000_000, "size": 5, "trouble": null},
                 ],
+                "filters": filters(),
                 "monitors": [
                     {"id": "a", "name": "Monitor a", "primary": true},
                     {"id": "b", "name": "Monitor b", "primary": false},

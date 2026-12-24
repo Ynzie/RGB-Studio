@@ -4,7 +4,7 @@
 //! All of it was made by strangers. Nothing found on disk makes a scan fail,
 //! and what can't be played says why.
 
-use super::workshop::Finished;
+use super::workshop::{resolutions, tag_of, Finished, Tags, GENRES, ONLY, RATINGS};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -21,6 +21,8 @@ const PROJECT_LIMIT: u64 = 4 << 20;
 /// A larger preview isn't shown.
 const PREVIEW_LIMIT: u64 = 16 << 20;
 pub(super) const MAX_TITLE: usize = 200;
+/// More tags of one item aren't looked at.
+const MAX_TAGS: usize = 100;
 /// So much of a video is looked at.
 const VIDEO_START: u64 = 64 << 10;
 
@@ -61,6 +63,17 @@ pub struct Wallpaper {
     /// Of a Workshop item: whether Steam has finished it, as far as a scan has
     /// seen. It is listed and played without that too.
     pub finished: bool,
+    /// Those that Steam has too, in its spelling.
+    pub tags: Tags,
+    /// One of `RATINGS`.
+    pub rating: Option<&'static str>,
+    /// Whether it has settings of its own.
+    pub customizable: Option<bool>,
+    /// Since when it is on this PC and when its maker has changed it, in seconds
+    /// since 1970, and its size in bytes. Only a scan looks for these.
+    pub added: Option<u64>,
+    pub updated: Option<u64>,
+    pub size: Option<u64>,
     /// Why it can't be played, for the user.
     pub trouble: Option<String>,
     /// What the player is given. None if there is trouble. A video's or
@@ -112,6 +125,7 @@ pub fn scan(steam: &[PathBuf], own: &[PathBuf], videos: &mut Videos) -> Library 
     let looked_at = paths.iter().map(|path| {
         let mut item = look(path, engine.as_deref(), video);
         item.finished = item.workshop && finished.has(path);
+        look_at_age(&mut item, &mut finished);
         item
     });
     let mut items = without_copies(looked_at);
@@ -129,6 +143,28 @@ fn engine_in(libraries: &[PathBuf]) -> Option<PathBuf> {
         .iter()
         .map(|library| tidy(&library.join("steamapps/common/wallpaper_engine/assets")))
         .find(|assets| assets.is_dir())
+}
+
+/// Since when it is here, how old it is and how large. Steam says that of its own
+/// items; the times of their files are only those of the download.
+fn look_at_age(item: &mut Wallpaper, finished: &mut Finished) {
+    let seconds = |time: std::io::Result<SystemTime>| {
+        let since = time.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(since.as_secs()).filter(|&seconds| seconds > 0)
+    };
+    let Ok(here) = fs::metadata(&item.path) else {
+        return;
+    };
+    item.added = seconds(here.created());
+    if item.workshop {
+        let details = finished.details(&item.path).unwrap_or_default();
+        (item.updated, item.size) = (details.updated, details.size);
+    } else if here.is_dir() {
+        let project = fs::metadata(item.path.join("project.json"));
+        item.updated = project.ok().and_then(|file| seconds(file.modified()));
+    } else {
+        (item.updated, item.size) = (seconds(here.modified()), Some(here.len()));
+    }
 }
 
 /// Moving an item to another library may leave a part of it behind, or all of
@@ -174,6 +210,12 @@ fn look(path: &Path, engine: Option<&Path>, video: &mut dyn FnMut(PathBuf) -> Pl
         preview: None,
         workshop: in_workshop(path),
         finished: false,
+        tags: vec![],
+        rating: None,
+        customizable: None,
+        added: None,
+        updated: None,
+        size: None,
         trouble: None,
         play: None,
     };
@@ -195,6 +237,7 @@ fn look(path: &Path, engine: Option<&Path>, video: &mut dyn FnMut(PathBuf) -> Pl
 
 fn look_at_file(found: &mut Wallpaper, video: &mut dyn FnMut(PathBuf) -> Play) -> Play {
     let file = fs::metadata(&found.path).map_err(|_| GONE)?;
+    found.customizable = Some(false);
     if is_picture(&found.path) && file.len() <= PREVIEW_LIMIT {
         found.preview = Some(found.path.clone());
     }
@@ -217,6 +260,8 @@ fn look_at_folder(
         if !title.is_empty() {
             found.title = title.chars().take(MAX_TITLE).collect();
         }
+        found.tags = tags(project);
+        found.rating = tag_of(RATINGS, &text(project, "contentrating"));
         found.preview = file_in(&found.path, &text(project, "preview"))
             .ok()
             .filter(|p| is_picture(p) && fs::metadata(p).is_ok_and(|m| m.len() <= PREVIEW_LIMIT));
@@ -232,19 +277,49 @@ fn look_at_folder(
                     match read_project(&folder) {
                         // One level only, so that no chain leads in a circle.
                         Ok(project) if is_preset(&project) => (Kind::Unknown, Err(BASE_IS_PRESET)),
-                        Ok(project) => judge(&folder, &project, engine, video),
+                        Ok(project) => {
+                            found.customizable = Some(has_settings(&project));
+                            judge(&folder, &project, engine, video)
+                        }
                         Err(trouble) => (Kind::Unknown, Err(trouble)),
                     }
                 }
             }
         }
-        Ok(project) => judge(&folder, project, engine, video),
+        Ok(project) => {
+            found.customizable = Some(has_settings(project));
+            judge(&folder, project, engine, video)
+        }
         Err(trouble) => (Kind::Unknown, Err(*trouble)),
     };
     found.kind = kind;
     play.map_err(|trouble| match trouble {
         INCOMPLETE if in_workshop(&folder) => DOWNLOADING,
         _ => trouble,
+    })
+}
+
+/// What it is tagged with, as far as one can filter by that.
+fn tags(project: &Map<String, Value>) -> Tags {
+    let all = project.get("tags").and_then(Value::as_array);
+    let all = all.into_iter().flatten().take(MAX_TAGS);
+    let mut found = vec![];
+    for tag in all.filter_map(Value::as_str) {
+        let known = ONLY.into_iter().chain(GENRES).chain(resolutions());
+        found.extend(tag_of(known, tag).filter(|tag| !found.contains(tag)));
+    }
+    found
+}
+
+/// Whether there is anything the user can set. The color that every item has for
+/// Windows doesn't count, nor do texts and headings.
+fn has_settings(project: &Map<String, Value>) -> bool {
+    let general = project.get("general").and_then(|g| g.get("properties"));
+    let all = general.and_then(Value::as_object).into_iter().flatten();
+    let mut all = all.filter(|(name, _)| *name != "schemecolor");
+    all.any(|(_, setting)| {
+        let setting = setting.as_object();
+        setting.is_some_and(|s| !matches!(&*text(s, "type").to_lowercase(), "text" | "group"))
     })
 }
 
@@ -895,8 +970,10 @@ mod tests {
         assert_eq!(found.engine.as_deref(), Some(&*assets));
         assert_eq!(engine(&[d.at("C/Steam")]), found.engine);
         assert_eq!(engine(&[d.at("D/Games")]), None);
+        let mut items = found.items.clone();
+        items[0].added = None;
         assert_eq!(
-            found.items,
+            items,
             [Wallpaper {
                 path: path.clone(),
                 title: "Forest".into(),
@@ -904,11 +981,17 @@ mod tests {
                 preview: None,
                 workshop: true,
                 finished: false,
+                tags: vec![],
+                rating: None,
+                customizable: Some(false),
+                added: None,
+                updated: None,
+                size: None,
                 trouble: None,
                 play: Some(path.clone()),
             }]
         );
-        assert_eq!(look_at(&path, Some(&assets)), found.items[0]);
+        assert_eq!(look_at(&path, Some(&assets)), items[0]);
 
         // The other way round.
         let d = Disk::new();
@@ -1434,6 +1517,132 @@ mod tests {
     }
 
     #[test]
+    fn an_item_says_what_it_is_tagged_with() {
+        let d = Disk::new();
+        let look = |project: &str| look_at(&d.item("Steam", "1", project, &["rain.mp4"]), None);
+        let tagged = look(
+            r#"{"type": "video", "file": "rain.mp4", "contentrating": "Questionable",
+                "tags": ["Pixel Art", "SCI-FI", "sci-fi", "<b>mine</b>", " ", 7, null]}"#,
+        );
+        assert_eq!(tagged.tags, ["Pixel art", "Sci-Fi"]);
+        assert_eq!(tagged.rating, Some("Questionable"));
+        assert_eq!(
+            look(r#"{"contentrating": "mature"}"#).rating,
+            Some("Mature")
+        );
+        for odd in [
+            VIDEO,
+            r#"{"contentrating": "Nice", "tags": "Anime"}"#,
+            r#"{"contentrating": ["Mature"], "tags": {"Anime": true}}"#,
+            r#"{"contentrating": null, "tags": null}"#,
+            "{oops",
+        ] {
+            let item = look(odd);
+            assert_eq!((item.tags.len(), item.rating), (0, None), "{odd}");
+        }
+        // A preset speaks for itself.
+        d.item(
+            "Steam",
+            "2",
+            r#"{"type": "web", "tags": ["Anime"], "contentrating": "Mature"}"#,
+            &[],
+        );
+        let preset = look(r#"{"dependency": "2", "tags": ["Music"], "contentrating": "Everyone"}"#);
+        assert_eq!(preset.tags, ["Music"]);
+        assert_eq!(preset.rating, Some("Everyone"));
+        let file = look_at(&d.put("Rain.mp4", "x"), None);
+        assert_eq!((file.tags.len(), file.rating), (0, None));
+    }
+
+    #[test]
+    fn an_item_with_settings_of_its_own_is_customizable() {
+        let d = Disk::new();
+        let look = |project: &str| look_at(&d.item("Steam", "1", project, &[]), None).customizable;
+        let with = |settings: &str| {
+            let general = format!(r#"{{"general": {{"properties": {settings}}}}}"#);
+            look(&general)
+        };
+        let color = r#""schemecolor": {"type": "color", "value": "1 1 1"}"#;
+        for yes in [
+            r#"{"speed": {"type": "slider", "value": 1}}"#,
+            r#"{"speed": {"value": 1}}"#,
+            &format!(r#"{{{color}, "rain": {{"type": "bool", "value": true}}}}"#),
+        ] {
+            assert_eq!(with(yes), Some(true), "{yes}");
+        }
+        // Every item gets a color for Windows from its maker. Texts can't be set.
+        for no in [
+            "{}",
+            "null",
+            "[1]",
+            r#"{"speed": 1}"#,
+            &format!("{{{color}}}"),
+            r#"{"thanks": {"type": "text", "text": "Hi"}, "colors": {"type": "Group"}}"#,
+        ] {
+            assert_eq!(with(no), Some(false), "{no}");
+        }
+        assert_eq!(look(VIDEO), Some(false));
+        assert_eq!(look("{oops"), None);
+        // A preset has the settings of its base.
+        assert_eq!(look(r#"{"dependency": "2"}"#), None);
+        let base = r#"{"type": "web", "general": {"properties": {"a": {"type": "bool"}}}}"#;
+        d.item("Steam", "2", base, &[]);
+        assert_eq!(look(r#"{"dependency": "2"}"#), Some(true));
+        d.item("Steam", "3", r#"{"dependency": "2"}"#, &[]);
+        assert_eq!(look(r#"{"dependency": "3"}"#), None);
+        let file = look_at(&d.put("Rain.mp4", "x"), None);
+        assert_eq!(file.customizable, Some(false));
+        assert_eq!(look_at(&d.at("gone.mp4"), None).customizable, None);
+    }
+
+    #[test]
+    fn a_scan_tells_how_large_and_how_old_items_are() {
+        let d = Disk::new();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let age = |path: &Path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+        };
+        let known = d.item("Steam", "1", VIDEO, &["rain.mp4"]);
+        d.item("Steam", "2", VIDEO, &["rain.mp4"]);
+        let manifest = r#""AppWorkshop" { "WorkshopItemsInstalled" {
+            "1" { "size" "1048576" "timeupdated" "1700000000" } } }"#;
+        d.put("Steam/steamapps/workshop/appworkshop_431960.acf", manifest);
+        // Of what Steam doesn't speak of, only the times of the files are known.
+        d.engine("Steam");
+        let mine = "Steam/steamapps/common/wallpaper_engine/projects/myprojects/mine";
+        age(&d.put(&format!("{mine}/project.json"), VIDEO)).unwrap();
+        let own = d.put("Own.mp4", "12345");
+        age(&own).unwrap();
+        let found = scan(&[d.at("Steam")], &[own.clone(), d.at("gone.mp4")]);
+        let item = |path: &Path| found.items.iter().find(|item| item.path == path).unwrap();
+        let about = |path: &Path| (item(path).updated, item(path).size);
+        assert_eq!(about(&known), (Some(1_700_000_000), Some(1 << 20)));
+        assert_eq!(about(&known.with_file_name("2")), (None, None));
+        assert_eq!(about(&d.at(mine)), (Some(1_600_000_000), None));
+        assert_eq!(about(&own), (Some(1_600_000_000), Some(5)));
+        assert_eq!(about(&d.at("gone.mp4")), (None, None));
+
+        assert_eq!(item(&d.at("gone.mp4")).added, None);
+        // Not every disk tells when something was put on it. Windows' do.
+        let tells = fs::metadata(&own).unwrap().created().is_ok();
+        assert!(tells || !cfg!(windows));
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        for path in [&known, &d.at(mine), &own] {
+            let added = item(path).added;
+            assert_eq!(added.is_some(), tells);
+            assert!(
+                added.is_none_or(|t| now - 60 <= t && t <= now + 1),
+                "{added:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_scene_may_be_packed() {
         let d = Disk::new();
         let engine = d.engine("Steam");
@@ -1462,6 +1671,12 @@ mod tests {
                 preview: None,
                 workshop: true,
                 finished: false,
+                tags: vec![],
+                rating: None,
+                customizable: None,
+                added: None,
+                updated: None,
+                size: None,
                 trouble: Some(GONE.into()),
                 play: None,
             }

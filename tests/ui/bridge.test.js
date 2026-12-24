@@ -96,7 +96,8 @@ const WITH_OK = [
   ['wallpapers.pick', ['m1', 'D:\\a.mp4'], 'wallpapers_pick', { monitorId: 'm1', path: 'D:\\a.mp4' }],
   ['wallpapers.add', [], 'wallpapers_add', {}],
   ['wallpapers.remove', ['D:\\a.mp4'], 'wallpapers_remove', { path: 'D:\\a.mp4' }],
-  ['wallpapers.browse', [{ search: 'rain', page: 2 }], 'workshop_browse', { query: { search: 'rain', page: 2 } }],
+  ['wallpapers.browse', [{ search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } }], 'workshop_browse',
+    { query: { search: 'rain', page: 2, ratings: [], genres: { wanted: ['Anime'], hidden: [] } } }],
   ['wallpapers.openInSteam', ['1234567'], 'workshop_open', { id: '1234567' }],
 ];
 const WITHOUT_OK = [

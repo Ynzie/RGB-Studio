@@ -167,6 +167,8 @@
     },
 
     wallpapers: {
+      // The answers of both have all filters too: { only, types, categories,
+      // ratings, resolutions: [{ name, tags: [{ tag, label }] }], genres }.
       get: () => tell('wallpapers_get'),
       scan: () => tell('wallpapers_scan'),
       set: (partial) => wallpaperSettings('wallpapers_set', { partial }, names(partial).join()),
@@ -176,7 +178,12 @@
       remove: (path) => wallpaper('wallpapers_remove', { path }),
       onStatus: on('wallpapers-status'),
       onMonitors: on('wallpapers-monitors'),
-      // A page of Steam's Workshop.
+      // A page of Steam's Workshop. The query: { search, sort, days, page, and lists
+      // of tags as get() has them: only, types, categories, ratings, resolutions,
+      // genres: { wanted, hidden } }. sort: trend (of 1, 7, 30, 90, 180 or 365 days),
+      // topRated, newest, updated, mostSubscribed or, for a search, match. What is
+      // left out is as at first; in an empty list nothing is chosen, so nothing is
+      // found.
       browse: (query) => tell('workshop_browse', { query }),
       // No id: the whole Workshop.
       openInSteam: (id) => tell('workshop_open', { id }),

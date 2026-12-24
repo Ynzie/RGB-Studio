@@ -39,26 +39,177 @@ const MAX_WITHIN: usize = 4;
 const MAX_FOLDERS: usize = 20;
 const UNTITLED: &str = "Untitled";
 
+/// Tags of the lists below.
+pub type Tags = Vec<&'static str>;
+
+// What an item can be tagged with, as Steam spells it. An item has all of these
+// that fit it, ...
+pub const ONLY: [&str; 3] = ["Approved", "Audio responsive", "Customizable"];
+pub const GENRES: [&str; 25] = [
+    "Abstract",
+    "Animal",
+    "Anime",
+    "Cartoon",
+    "CGI",
+    "Cyberpunk",
+    "Fantasy",
+    "Game",
+    "Girls",
+    "Guys",
+    "Landscape",
+    "Medieval",
+    "Memes",
+    "MMD",
+    "Music",
+    "Nature",
+    "Pixel art",
+    "Relaxing",
+    "Retro",
+    "Sci-Fi",
+    "Sports",
+    "Technology",
+    "Television",
+    "Vehicle",
+    "Unspecified",
+];
+// ... and one of each of these.
+pub const TYPES: [&str; 3] = ["Scene", "Video", "Web"];
+pub const CATEGORIES: [&str; 2] = ["Wallpaper", "Preset"];
+pub const RATINGS: [&str; 3] = ["Everyone", "Questionable", "Mature"];
+pub const RESOLUTIONS: [Resolutions; 6] = [
+    Resolutions {
+        name: "Widescreen",
+        begins: "",
+        tags: &[
+            "Standard Definition",
+            "1280 x 720",
+            "1366 x 768",
+            "1920 x 1080",
+            "2560 x 1440",
+            "3840 x 2160",
+        ],
+    },
+    Resolutions {
+        name: "Ultrawide",
+        begins: "Ultrawide ",
+        tags: &[
+            "Ultrawide Standard Definition",
+            "Ultrawide 2560 x 1080",
+            "Ultrawide 3440 x 1440",
+        ],
+    },
+    Resolutions {
+        name: "Dual monitor",
+        begins: "Dual ",
+        tags: &[
+            "Dual Standard Definition",
+            "Dual 3840 x 1080",
+            "Dual 5120 x 1440",
+            "Dual 7680 x 2160",
+        ],
+    },
+    Resolutions {
+        name: "Triple monitor",
+        begins: "Triple ",
+        tags: &[
+            "Triple Standard Definition",
+            "Triple 4096 x 768",
+            "Triple 5760 x 1080",
+            "Triple 7680 x 1440",
+            "Triple 11520 x 2160",
+        ],
+    },
+    Resolutions {
+        name: "Portrait",
+        begins: "Portrait ",
+        tags: &[
+            "Portrait Standard Definition",
+            "Portrait 720 x 1280",
+            "Portrait 1080 x 1920",
+            "Portrait 1440 x 2560",
+            "Portrait 2160 x 3840",
+        ],
+    },
+    Resolutions {
+        name: "Other",
+        begins: "",
+        tags: &["Other resolution", "Dynamic resolution"],
+    },
+];
+/// A type and a category that are never listed.
+const NEVER: [&str; 2] = ["Application", "Asset"];
+
+/// Some of the resolutions, for the kind of screen they are made for.
+pub struct Resolutions {
+    pub name: &'static str,
+    /// What the tags begin with, which goes without saying below the name.
+    pub begins: &'static str,
+    pub tags: &'static [&'static str],
+}
+
+pub fn resolutions() -> impl Iterator<Item = &'static str> {
+    RESOLUTIONS.iter().flat_map(|some| some.tags).copied()
+}
+
+/// This tag of `list` as it is there, however it is written.
+pub fn tag_of(list: impl IntoIterator<Item = &'static str>, text: &str) -> Option<&'static str> {
+    let mut list = list.into_iter();
+    list.find(|tag| tag.eq_ignore_ascii_case(text.trim()))
+}
+
+/// The time ranges of `Sort::Trend`, in days.
+const DAYS: [u32; 6] = [1, 7, 30, 90, 180, 365];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
-    /// Popular in the last seven days.
+    /// Popular in the last `days`.
     Trend,
     TopRated,
     Newest,
+    Updated,
     MostSubscribed,
+    /// How well it fits the words that are searched for.
+    Match,
 }
 
+/// A list of tags has those that are chosen of its group. An item has one of
+/// them, but for `only` and the genres.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     /// Words, an item's number, or a link to one.
     pub search: String,
     pub sort: Sort,
-    /// Scene, Video or Web. Steam has no others to choose from.
-    pub kind: Option<Kind>,
-    /// Also what isn't rated for everyone.
-    pub adult: bool,
+    pub days: u32,
+    /// An item has all of these.
+    pub only: Tags,
+    pub types: Tags,
+    pub categories: Tags,
+    pub ratings: Tags,
+    pub resolutions: Tags,
+    /// Genres. An item has all of these, and none of the hidden ones.
+    pub wanted: Tags,
+    pub hidden: Tags,
     /// The first one is 1.
     pub page: u32,
+}
+
+/// Popular ones of the week, of every kind, but only what is rated for everyone.
+impl Default for Query {
+    fn default() -> Query {
+        Query {
+            search: String::new(),
+            sort: Sort::Trend,
+            days: 7,
+            only: vec![],
+            types: TYPES.into(),
+            categories: CATEGORIES.into(),
+            ratings: vec![RATINGS[0]],
+            resolutions: resolutions().collect(),
+            wanted: vec![],
+            hidden: vec![],
+            page: 1,
+        }
+    }
 }
 
 /// What to ask Steam.
@@ -67,6 +218,8 @@ pub enum Ask {
     List(Url),
     /// One item by its number: the address, and the form that is sent there.
     Item(Url, String),
+    /// Nothing: a whole group is switched off, and every item is in one of it.
+    Nothing,
 }
 
 impl Query {
@@ -74,6 +227,12 @@ impl Query {
     pub fn tidied(mut self) -> Query {
         self.search = self.search.trim().chars().take(MAX_SEARCH).collect();
         self.page = self.page.clamp(1, MAX_PAGE);
+        if !DAYS.contains(&self.days) {
+            self.days = 7;
+        }
+        if self.sort == Sort::Match && self.search.is_empty() {
+            self.sort = Sort::Trend; // there is nothing to fit
+        }
         self
     }
 
@@ -81,19 +240,32 @@ impl Query {
         let Query {
             search,
             sort,
-            kind,
-            adult,
+            days,
+            only,
+            types,
+            categories,
+            ratings,
+            resolutions: sizes,
+            wanted,
+            hidden,
             page,
         } = self.clone().tidied();
         if let Some(id) = item_meant(&search) {
             let form = format!("itemcount=1&publishedfileids%5B0%5D={id}");
             return Ask::Item(address(ITEM), form);
         }
+        let groups = [types, categories, ratings.clone(), sizes];
+        if groups.iter().any(Vec::is_empty) {
+            return Ask::Nothing;
+        }
+        let on = groups.concat();
         let sort = match sort {
             Sort::Trend => "trend",
             Sort::TopRated => "toprated",
             Sort::Newest => "mostrecent",
+            Sort::Updated => "lastupdated",
             Sort::MostSubscribed => "totaluniquesubscribers",
+            Sort::Match => "textsearch",
         };
         let mut url = address(LIST);
         let mut parts = url.query_pairs_mut();
@@ -105,21 +277,23 @@ impl Query {
             .append_pair("p", &page.to_string())
             .append_pair("numperpage", &ITEMS_ON_A_PAGE.to_string());
         if sort == "trend" {
-            parts.append_pair("days", "7");
+            parts.append_pair("days", &days.to_string());
         }
         if !search.is_empty() {
             parts.append_pair("searchtext", &search);
         }
-        let kind = match kind {
-            Some(Kind::Scene) => Some("Scene"),
-            Some(Kind::Video) => Some("Video"),
-            Some(Kind::Web) => Some("Web"),
-            _ => None,
-        };
-        for tag in kind.into_iter().chain((!adult).then_some("Everyone")) {
+        // Steam knows "all of these" and "none of these", but no "one of these". So
+        // what is switched off is left out. A single rating is asked for as well, or
+        // what isn't rated would come too.
+        let one = ratings.iter().filter(|_| ratings.len() == 1);
+        for tag in only.iter().chain(&wanted).chain(one) {
             parts.append_pair("requiredtags[]", tag);
         }
-        parts.append_pair("excludedtags[]", "Application");
+        let all = TYPES.into_iter().chain(CATEGORIES).chain(RATINGS);
+        let off = all.chain(resolutions()).filter(|tag| !on.contains(tag));
+        for tag in NEVER.into_iter().chain(off).chain(hidden) {
+            parts.append_pair("excludedtags[]", tag);
+        }
         drop(parts);
         Ask::List(url)
     }
@@ -179,14 +353,24 @@ pub struct Found {
     /// An address at one of `PICTURE_HOSTS`.
     pub picture: Option<String>,
     pub kind: Option<Kind>,
-    /// Rated for everyone, by the one who made it.
-    pub everyone: bool,
+    /// For whom it is, by the one who made it: some of `RATINGS`. None if it isn't
+    /// rated.
+    pub ratings: Tags,
     pub subscribers: u64,
     /// In bytes.
     pub size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Found {
+    /// Whether it may be shown to someone who has chosen these ratings. What isn't
+    /// rated could be anything.
+    pub fn is_rated(&self, chosen: &[&str]) -> bool {
+        chosen.len() == RATINGS.len()
+            || !self.ratings.is_empty() && self.ratings.iter().all(|r| chosen.contains(r))
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Page {
     pub items: Vec<Found>,
     /// How many pages and items there are in all.
@@ -338,7 +522,7 @@ fn read_item_of_list(item: &Value, id: String) -> Option<Found> {
         tags.iter()
             .any(|tag| is_it(&tag["tag"]) || is_it(&tag["display_name"]))
     };
-    if has("Application") {
+    if NEVER.into_iter().any(has) {
         return None;
     }
     let kinds = [
@@ -352,7 +536,7 @@ fn read_item_of_list(item: &Value, id: String) -> Option<Found> {
         title: title(item["title"].as_str().unwrap_or("")),
         picture: item["preview_url"].as_str().and_then(picture),
         kind: kind.map(|(_, kind)| kind),
-        everyone: has("Everyone"),
+        ratings: RATINGS.into_iter().filter(|name| has(name)).collect(),
         subscribers: number(item.get("subscriptions")).unwrap_or(0),
         size: number(item.get("file_size")).unwrap_or(0),
     })
@@ -414,9 +598,29 @@ pub fn is_complete(folder: &Path) -> bool {
 #[derive(Default)]
 pub struct Finished(HashMap<PathBuf, Workshop>);
 
+/// Of an item that Steam has installed. None is what it doesn't say.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Details {
+    /// In bytes.
+    pub size: Option<u64>,
+    /// When its maker has changed it the last time, in seconds since 1970.
+    pub updated: Option<u64>,
+}
+
+impl Details {
+    fn note(&mut self, key: &str, value: &str) {
+        let value = || value.parse().ok().filter(|&n: &u64| n > 0);
+        if key.eq_ignore_ascii_case("size") {
+            self.size = value();
+        } else if key.eq_ignore_ascii_case("timeupdated") {
+            self.updated = value();
+        }
+    }
+}
+
 /// What a library's `steamapps/workshop` says about the items in it.
 struct Workshop {
-    installed: HashSet<String>,
+    installed: HashMap<String, Details>,
     /// Where Steam puts together what it downloads. It may leave empty folders.
     downloads: PathBuf,
     downloading: HashSet<OsString>,
@@ -424,17 +628,25 @@ struct Workshop {
 
 impl Finished {
     pub fn has(&mut self, folder: &Path) -> bool {
+        let known = self.known(folder);
+        known.is_some_and(|(id, workshop)| folder.is_dir() && workshop.has_finished(id))
+    }
+
+    /// What Steam says about the item in this folder, also while it changes it.
+    pub fn details(&mut self, folder: &Path) -> Option<Details> {
+        let (id, workshop) = self.known(folder)?;
+        workshop.installed.get(id).copied()
+    }
+
+    /// The item's number, and what is known of the library that it is in.
+    fn known<'a>(&mut self, folder: &'a Path) -> Option<(&'a str, &Workshop)> {
         // <library>/steamapps/workshop/content/431960/<id>
-        let (Some(id), Some(workshop)) = (folder.file_name(), folder.ancestors().nth(3)) else {
-            return false;
-        };
-        if !id.to_str().is_some_and(is_id) || !folder.is_dir() {
-            return false;
-        }
+        let id = folder.file_name()?.to_str().filter(|id| is_id(id))?;
+        let workshop = folder.ancestors().nth(3)?;
         if !self.0.contains_key(workshop) {
             self.0.insert(workshop.into(), Workshop::read(workshop));
         }
-        self.0[workshop].has_finished(id)
+        Some((id, &self.0[workshop]))
     }
 }
 
@@ -444,32 +656,35 @@ impl Workshop {
         let downloads = folder.join("downloads").join(APP);
         let entries = fs::read_dir(&downloads).into_iter().flatten().flatten();
         Workshop {
-            installed: manifest.map_or(HashSet::new(), |text| installed(&text)),
+            installed: manifest.map_or(HashMap::new(), |text| installed(&text)),
             downloading: entries.map(|entry| entry.file_name()).collect(),
             downloads,
         }
     }
 
-    fn has_finished(&self, id: &OsStr) -> bool {
-        id.to_str().is_some_and(|id| self.installed.contains(id))
-            && !(self.downloading.contains(id) && has_files(&self.downloads.join(id), MAX_FOLDERS))
+    fn has_finished(&self, id: &str) -> bool {
+        self.installed.contains_key(id)
+            && !(self.downloading.contains(OsStr::new(id))
+                && has_files(&self.downloads.join(id), MAX_FOLDERS))
     }
 }
 
 /// The items that an appworkshop_431960.acf has among the installed ones. It is
 /// made of `"key" "value"` and `"key" { ... }`.
-fn installed(manifest: &str) -> HashSet<String> {
+fn installed(manifest: &str) -> HashMap<String, Details> {
     const INSTALLED: &str = "WorkshopItemsInstalled";
-    let mut found = HashSet::new();
+    let mut found = HashMap::new();
     let mut within: Vec<String> = Vec::new();
+    let is_listed =
+        |within: &[String]| within.len() >= 2 && within[1].eq_ignore_ascii_case(INSTALLED);
     let mut key: Option<String> = None;
     let mut chars = manifest.chars();
     while let Some(c) = chars.next() {
         match c {
             '{' => {
                 let name = key.take().unwrap_or_default();
-                if within.len() == 2 && within[1].eq_ignore_ascii_case(INSTALLED) {
-                    found.insert(name.clone());
+                if within.len() == 2 && is_listed(&within) {
+                    found.insert(name.clone(), Details::default());
                 }
                 within.push(name);
             }
@@ -479,6 +694,11 @@ fn installed(manifest: &str) -> HashSet<String> {
             }
             '"' => match (quoted(&mut chars), key.take()) {
                 (Some(word), None) => key = Some(word),
+                (Some(word), Some(key)) if within.len() == 3 && is_listed(&within) => {
+                    if let Some(item) = found.get_mut(&within[2]) {
+                        item.note(&key, &word);
+                    }
+                }
                 (Some(_), Some(_)) => {}
                 (None, _) => break,
             },
@@ -510,12 +730,23 @@ mod tests {
     fn query(search: &str) -> Query {
         Query {
             search: search.into(),
-            sort: Sort::Trend,
-            kind: None,
-            adult: false,
-            page: 1,
+            ..Query::default()
         }
     }
+
+    /// The tags an item must have, and those it can't have.
+    fn tags(query: Query) -> [Vec<String>; 2] {
+        let Ask::List(url) = query.ask() else {
+            panic!("{query:?} isn't a list");
+        };
+        ["requiredtags[]", "excludedtags[]"].map(|name| {
+            let tags = url.query_pairs().filter(|(n, _)| n == name);
+            tags.map(|(_, tag)| tag.into_owned()).collect()
+        })
+    }
+
+    /// What is left out with the filters as they are at first.
+    const LEFT_OUT: [&str; 4] = ["Application", "Asset", "Questionable", "Mature"];
 
     /// What is asked for, without what is the same each time.
     fn asked(query: Query) -> Vec<(String, String)> {
@@ -529,13 +760,13 @@ mod tests {
             ("appid", "431960"),
             ("section", "readytouseitems"),
             ("numperpage", "30"),
-            ("excludedtags[]", "Application"),
         ] {
             let same = |part: &(String, String)| part.0 == name;
             let place = parts.iter().position(same).expect(name);
             assert_eq!(parts.remove(place).1, value);
             assert!(!parts.iter().any(same), "{name} twice");
         }
+        parts.retain(|(name, _)| !name.ends_with("tags[]"));
         parts
     }
 
@@ -550,34 +781,151 @@ mod tests {
             (Sort::Trend, "trend"),
             (Sort::TopRated, "toprated"),
             (Sort::Newest, "mostrecent"),
+            (Sort::Updated, "lastupdated"),
             (Sort::MostSubscribed, "totaluniquesubscribers"),
+            (Sort::Match, "textsearch"),
         ] {
             let mut expected = vec![("browsesort", name), ("actualsort", name), ("p", "1")];
             expected.extend((sort == Sort::Trend).then_some(("days", "7")));
-            expected.push(("requiredtags[]", "Everyone"));
-            let query = Query { sort, ..query("") };
+            expected.push(("searchtext", "rain"));
+            let query = Query {
+                sort,
+                ..query("rain")
+            };
             assert_eq!(asked(query), parts(&expected));
         }
     }
 
     #[test]
-    fn asks_for_a_kind_and_for_whom() {
-        let tags = |kind, adult| {
+    fn only_a_search_has_a_best_match() {
+        for nothing in ["", "  "] {
             let query = Query {
-                kind,
-                adult,
+                sort: Sort::Match,
+                ..query(nothing)
+            };
+            let trend = [
+                ("browsesort", "trend"),
+                ("actualsort", "trend"),
+                ("p", "1"),
+                ("days", "7"),
+            ];
+            assert_eq!(asked(query), parts(&trend));
+        }
+    }
+
+    #[test]
+    fn only_what_is_popular_is_so_for_some_days() {
+        let days = |sort, days| {
+            let query = Query {
+                sort,
+                days,
                 ..query("")
             };
-            let tags = asked(query).into_iter();
-            let tags = tags.filter(|(name, _)| name == "requiredtags[]");
-            tags.map(|(_, tag)| tag).collect::<Vec<_>>()
+            let found = asked(query).into_iter().find(|(name, _)| name == "days");
+            found.map(|(_, days)| days)
         };
-        assert_eq!(tags(None, false), ["Everyone"]);
-        assert_eq!(tags(Some(Kind::Scene), false), ["Scene", "Everyone"]);
-        assert_eq!(tags(Some(Kind::Video), true), ["Video"]);
-        assert_eq!(tags(Some(Kind::Web), true), ["Web"]);
-        assert!(tags(None, true).is_empty());
-        assert!(tags(Some(Kind::Application), true).is_empty());
+        for good in [1, 7, 30, 90, 180, 365] {
+            assert_eq!(days(Sort::Trend, good), Some(good.to_string()));
+            assert_eq!(days(Sort::Updated, good), None);
+        }
+        for odd in [0, 2, 366, u32::MAX] {
+            assert_eq!(days(Sort::Trend, odd).as_deref(), Some("7"));
+        }
+    }
+
+    #[test]
+    fn asks_for_what_is_for_everyone_at_first() {
+        // Nothing about resolutions, genres and the rest.
+        assert_eq!(tags(query("")), [vec!["Everyone"], LEFT_OUT.to_vec()]);
+    }
+
+    #[test]
+    fn what_is_switched_off_is_left_out() {
+        let without = |change: fn(&mut Query)| {
+            let mut query = query("");
+            change(&mut query);
+            let [has, mut hasnt] = tags(query);
+            assert_eq!(has, ["Everyone"]);
+            let first = |tag: &String| LEFT_OUT.contains(&tag.as_str());
+            assert_eq!(hasnt.iter().filter(|tag| first(tag)).count(), 4);
+            hasnt.retain(|tag| !first(tag));
+            hasnt
+        };
+        assert_eq!(without(|q| q.types = vec!["Scene", "Web"]), ["Video"]);
+        assert_eq!(without(|q| q.types = vec!["Web"]), ["Scene", "Video"]);
+        assert_eq!(without(|q| q.categories = vec!["Wallpaper"]), ["Preset"]);
+        let one = without(|q| q.resolutions.retain(|tag| *tag != "Dual 3840 x 1080"));
+        assert_eq!(one, ["Dual 3840 x 1080"]);
+        let all_but_one = without(|q| q.resolutions = vec!["1920 x 1080"]);
+        assert_eq!(all_but_one.len(), resolutions().count() - 1);
+        assert!(!all_but_one.contains(&"1920 x 1080".into()));
+    }
+
+    #[test]
+    fn asks_only_for_the_chosen_ratings() {
+        for (chosen, has, hasnt) in [
+            (
+                &["Everyone"][..],
+                &["Everyone"][..],
+                &["Questionable", "Mature"][..],
+            ),
+            (&["Mature"], &["Mature"], &["Everyone", "Questionable"]),
+            (&["Everyone", "Questionable"], &[], &["Mature"]),
+            (&RATINGS, &[], &[]),
+        ] {
+            let ratings = chosen.to_vec();
+            let [required, excluded] = tags(Query {
+                ratings,
+                ..query("")
+            });
+            assert_eq!(required, has, "{chosen:?}");
+            assert_eq!(excluded[..2], NEVER);
+            assert_eq!(excluded[2..], *hasnt, "{chosen:?}");
+        }
+    }
+
+    #[test]
+    fn asks_for_what_an_item_must_have() {
+        let [has, hasnt] = tags(Query {
+            only: vec!["Approved", "Customizable"],
+            wanted: vec!["Nature", "Sci-Fi"],
+            hidden: vec!["Anime"],
+            ..query("")
+        });
+        let must = ["Approved", "Customizable", "Nature", "Sci-Fi", "Everyone"];
+        assert_eq!(has, must);
+        assert_eq!(hasnt, [&LEFT_OUT[..], &["Anime"]].concat());
+    }
+
+    #[test]
+    fn a_group_that_is_switched_off_leaves_nothing_to_ask_for() {
+        for change in [
+            (|q| q.types.clear()) as fn(&mut Query),
+            |q| q.categories.clear(),
+            |q| q.ratings.clear(),
+            |q| q.resolutions.clear(),
+        ] {
+            let mut none = query("rain");
+            change(&mut none);
+            assert_eq!(none.ask(), Ask::Nothing, "{none:?}");
+            // One by its number is there all the same.
+            none.search = "1234567".into();
+            assert!(matches!(none.ask(), Ask::Item(..)));
+        }
+    }
+
+    #[test]
+    fn no_tag_is_there_twice() {
+        let all = [&ONLY[..], &GENRES, &TYPES, &CATEGORIES, &RATINGS, &NEVER].concat();
+        let mut seen = HashSet::new();
+        for tag in all.into_iter().chain(resolutions()) {
+            assert!(seen.insert(tag.to_lowercase()), "{tag}");
+        }
+        for some in &RESOLUTIONS {
+            for tag in some.tags {
+                assert!(tag.starts_with(some.begins), "{tag}");
+            }
+        }
     }
 
     #[test]
@@ -719,7 +1067,7 @@ mod tests {
                     title: "Rain".into(),
                     picture: Some("https://images.steamusercontent.com/ugc/11/ABC/".into()),
                     kind: Some(Kind::Video),
-                    everyone: true,
+                    ratings: vec!["Everyone"],
                     subscribers: 4321,
                     size: 1 << 20,
                 }
@@ -762,7 +1110,7 @@ mod tests {
             title: "Untitled".into(),
             picture: None,
             kind: None,
-            everyone: false,
+            ratings: vec![],
             subscribers: 0,
             size: 0,
         };
@@ -787,6 +1135,7 @@ mod tests {
         }
         for (key, value) in [
             ("tags", json!([{"tag": "Application"}])),
+            ("tags", json!([{"tag": "Scene"}, {"tag": "Asset"}])),
             (
                 "tags",
                 json!([{"tag": "Video"}, {"display_name": "application"}]),
@@ -802,6 +1151,33 @@ mod tests {
         items.push(item("12", "Snow"));
         let titles: Vec<_> = read(json!(items)).into_iter().map(|i| i.title).collect();
         assert_eq!(titles, ["Rain", "Snow"]);
+    }
+
+    #[test]
+    fn a_rating_that_isnt_chosen_isnt_shown() {
+        let rated = |tags: &[&str]| {
+            let tags: Vec<_> = tags.iter().map(|tag| json!({"tag": tag})).collect();
+            let mut item = item("11", "Rain");
+            item["tags"] = json!(tags);
+            read(json!([item])).remove(0)
+        };
+        for (tags, chosen, shown) in [
+            (&["Video", "Everyone"][..], &["Everyone"][..], true),
+            (&["everyone"], &["Everyone"], true),
+            (&["Mature"], &["Everyone"], false),
+            (&["Mature"], &["Everyone", "Questionable"], false),
+            (&["Questionable"], &["Everyone", "Questionable"], true),
+            (&["Everyone"], &["Mature"], false),
+            // Whoever made it could have meant either.
+            (&["Everyone", "Mature"], &["Everyone"], false),
+            (&["Video"], &["Everyone", "Questionable"], false),
+            (&["Video"], &RATINGS, true),
+            (&["Mature"], &RATINGS, true),
+            (&["Everyone"], &[], false),
+            (&["Video"], &[], false),
+        ] {
+            assert_eq!(rated(tags).is_rated(chosen), shown, "{tags:?}, {chosen:?}");
+        }
     }
 
     #[test]
@@ -1036,7 +1412,7 @@ mod tests {
             (found.title.as_str(), found.kind),
             ("Rain", Some(Kind::Scene))
         );
-        assert!(!found.everyone);
+        assert_eq!(found.ratings, ["Mature"]);
 
         let mut other = rain.clone();
         other["consumer_app_id"] = json!(730);
@@ -1168,6 +1544,43 @@ mod tests {
         steam.manifest(&[], &[]);
         assert!(finished.has(&content.join("12")));
         assert!(!is_complete(&content.join("12")));
+    }
+
+    #[test]
+    fn steam_says_how_large_an_item_is_and_how_old() {
+        let steam = Steam::new();
+        let content = steam.0 .0.dir.join(Steam::WORKSHOP).join("content/431960");
+        let details = |id: &str| Finished::default().details(&content.join(id));
+        steam.item("11");
+        assert_eq!(details("11"), None);
+        // The second list has other times in it, of what isn't downloaded yet.
+        let manifest = r#""AppWorkshop" { "appid" "431960" "SizeOnDisk" "99"
+            "WorkshopItemsInstalled" {
+                "11" { "size" "1048576" "timeupdated" "1700000000" "manifest" "77" }
+                "12" { "SIZE" "7" "more" { "size" "8" "timeupdated" "9" } }
+                "13" { "size" "0" "timeupdated" "0" }
+                "14" { "size" "-5" "timeupdated" "soon" }
+                "15" "size"
+            }
+            "WorkshopItemDetails" {
+                "11" { "timeupdated" "1800000000" "timetouched" "1800000001" }
+                "16" { "timeupdated" "1800000000" } } }"#;
+        steam.put(
+            &format!("{}/appworkshop_431960.acf", Steam::WORKSHOP),
+            manifest,
+        );
+        let is = |size, updated| Some(Details { size, updated });
+        assert_eq!(details("11"), is(Some(1 << 20), Some(1_700_000_000)));
+        for id in ["12", "13", "14"] {
+            steam.item(id);
+        }
+        assert_eq!(details("12"), is(Some(7), None));
+        for id in ["13", "14"] {
+            assert_eq!(details(id), is(None, None), "{id}");
+        }
+        for id in ["15", "16", ".."] {
+            assert_eq!(details(id), None, "{id}");
+        }
     }
 
     #[test]
