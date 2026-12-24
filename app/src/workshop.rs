@@ -2,7 +2,7 @@
 //! and tells when Steam has downloaded it. Subscribing is in steam.rs.
 
 use crate::steam::{Start, Steam};
-use crate::wallpapers::{answered, blocking, kind_for_page, Wallpapers};
+use crate::wallpapers::{answered, blocking, kind_for_page, CantPlay, Wallpapers};
 use async_trait::async_trait;
 use rgb_core::settings::Shared;
 use rgb_core::updater::Response;
@@ -179,7 +179,8 @@ impl Workshop {
                 "subscribers": item.subscribers,
                 "size": item.size,
                 "path": there.and_then(Result::ok),
-                "trouble": there.and_then(Result::err),
+                "trouble": there.and_then(Result::err).map(|trouble| &trouble.why),
+                "needs": there.and_then(Result::err).and_then(|trouble| trouble.needs.as_ref()),
                 "progress": self.progress(&item.id),
             })
         };
@@ -352,10 +353,10 @@ impl Workshop {
 
     /// Nobody waits for this one any more. `listed`: the library has it, so `why`
     /// is what that says of it. Else it is `otherwise`, if there is anything to say.
-    fn ended(&self, id: &str, there: Option<&Result<String, String>>, otherwise: Option<&str>) {
+    fn ended(&self, id: &str, there: Option<&Result<String, CantPlay>>, otherwise: Option<&str>) {
         let (path, why) = match there {
             Some(Ok(path)) => (Some(path), None),
-            Some(Err(trouble)) => (None, Some(trouble.as_str())),
+            Some(Err(trouble)) => (None, Some(trouble.why.as_str())),
             None => (None, otherwise),
         };
         let what = json!({"id": id, "path": path, "why": why, "listed": there.is_some()});
@@ -886,7 +887,8 @@ mod tests {
         let picture = "https://images.steamusercontent.com/ugc/1/A/";
         let card = |id: &str, title: &str, path: Option<&Path>| {
             json!({"id": id, "title": title, "picture": picture, "kind": "video",
-                "subscribers": 7, "size": 5, "path": path, "trouble": null, "progress": null})
+                "subscribers": 7, "size": 5, "path": path, "trouble": null, "needs": null,
+                "progress": null})
         };
         let mut plain = card("14", "<b>Snow</b>", None);
         plain["kind"] = json!(null);

@@ -464,7 +464,7 @@ impl Wallpapers {
     /// Those of these items that are there, by their numbers: with the path that
     /// the page knows it by, or with why it can't be played. Goes by the library as
     /// it was last read, but an item that Steam is still changing isn't among them.
-    pub async fn there(&self, ids: Vec<String>) -> HashMap<String, Result<String, String>> {
+    pub async fn there(&self, ids: Vec<String>) -> HashMap<String, Result<String, CantPlay>> {
         let Ok(library) = self.library(false).await else {
             return HashMap::new();
         };
@@ -478,7 +478,10 @@ impl Wallpapers {
                 let wanted = ids.iter().any(|wanted| wanted == id);
                 let plays = match &item.trouble {
                     None => Ok(text_of(&item.path)),
-                    Some(trouble) => Err(trouble.clone()),
+                    Some(trouble) => Err(CantPlay {
+                        why: trouble.clone(),
+                        needs: item.needs.clone(),
+                    }),
                 };
                 (wanted && finished.has(&item.path)).then(|| (id.to_string(), plays))
             });
@@ -602,6 +605,12 @@ fn text_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Why an item can't be played, and the number of the one that it needs for that.
+pub struct CantPlay {
+    pub why: String,
+    pub needs: Option<String>,
+}
+
 fn for_page(item: &Wallpaper) -> Value {
     json!({
         "path": text_of(&item.path),
@@ -617,6 +626,7 @@ fn for_page(item: &Wallpaper) -> Value {
         "updated": item.updated,
         "size": item.size,
         "trouble": item.trouble,
+        "needs": item.needs,
     })
 }
 
@@ -1682,11 +1692,11 @@ mod tests {
                     {"path": game, "title": "Game", "kind": "application", "preview": null,
                         "workshop": true, "finished": false, "tags": [], "rating": null,
                         "customizable": false, "added": null, "updated": null, "size": null,
-                        "trouble": trouble},
+                        "trouble": trouble, "needs": null},
                     {"path": rain, "title": "Rain", "kind": "video", "preview": rain.join("p.jpg"),
                         "workshop": true, "finished": true, "tags": ["Nature"],
                         "rating": "Everyone", "customizable": false, "added": null,
-                        "updated": 1_700_000_000, "size": 5, "trouble": null},
+                        "updated": 1_700_000_000, "size": 5, "trouble": null, "needs": null},
                 ],
                 "filters": filters(),
                 "monitors": [

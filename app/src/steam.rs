@@ -1112,6 +1112,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_preset_can_be_played_once_its_base_arrives() {
+        let mut rig = Rig::new();
+        let look = rig.put("5", r#"{"title": "Look", "dependency": "6", "preset": {}}"#);
+        rig.finished(&["5"]);
+        rig.wallpapers.begin().await;
+        let everything = json!({"search": "", "page": 1, "ratings": ["Everyone"]});
+        // In the library, and in Steam's list: what the page knows of it.
+        let known = || async {
+            let mine = rig.wallpapers.get().await["items"].take();
+            let mine = mine.as_array().unwrap().iter();
+            let mine = mine.clone().find(|item| item["path"] == json!(look));
+            let listed = rig.all.browse(&everything).await["items"][0].take();
+            [mine.unwrap().clone(), listed]
+                .map(|item| (item["trouble"].clone(), item["needs"].clone()))
+        };
+        let missing = "The wallpaper this preset is based on isn't installed.";
+        let missing = (json!(missing), json!("6"));
+        assert_eq!(known().await, [missing.clone(), missing]);
+        // Nobody has asked for that one.
+        assert_eq!(rig.starts(), 0);
+
+        rig.begun(&["6"]).await;
+        rig.says("state 6 done").await;
+        rig.put("6", RAIN);
+        rig.finished(&["5", "6"]);
+        seconds(4).await;
+        assert_eq!(
+            known().await,
+            [(Value::Null, Value::Null), (Value::Null, Value::Null)]
+        );
+        let news = rig.news();
+        assert_eq!(news.last().unwrap(), "6 arrived: true");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn one_that_steam_refuses_doesnt_stop_the_others() {
         let mut rig = Rig::new();
         rig.begun(&["1", "2"]).await;

@@ -76,6 +76,8 @@ pub struct Wallpaper {
     pub size: Option<u64>,
     /// Why it can't be played, for the user.
     pub trouble: Option<String>,
+    /// The number of the Workshop item that it is based on, if that one isn't here.
+    pub needs: Option<String>,
     /// What the player is given. None if there is trouble. A video's or
     /// picture's file; else the item's folder, of a preset that of its base.
     pub play: Option<PathBuf>,
@@ -217,6 +219,7 @@ fn look(path: &Path, engine: Option<&Path>, video: &mut dyn FnMut(PathBuf) -> Pl
         updated: None,
         size: None,
         trouble: None,
+        needs: None,
         play: None,
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -271,7 +274,13 @@ fn look_at_folder(
     let (kind, play) = match &project {
         Ok(project) if is_preset(project) => {
             match base_of(&found.path, &text(project, "dependency"), engine) {
-                None => (Kind::Unknown, Err(BASE_MISSING)),
+                None => {
+                    let id = text(project, "dependency");
+                    // Only as Steam writes it.
+                    let number = id.parse::<u64>().ok().filter(|&number| number > 0);
+                    found.needs = number.map(|n| n.to_string()).filter(|n| *n == id);
+                    (Kind::Unknown, Err(BASE_MISSING))
+                }
                 Some(base) => {
                     folder = base;
                     let base = read_project(&folder);
@@ -1025,6 +1034,7 @@ mod tests {
                 updated: None,
                 size: None,
                 trouble: None,
+                needs: None,
                 play: Some(path.clone()),
             }]
         );
@@ -1176,6 +1186,40 @@ mod tests {
                 (Kind::Unknown, BASE_MISSING),
                 "{project}"
             );
+        }
+    }
+
+    #[test]
+    fn a_preset_without_its_base_says_which_one_it_needs() {
+        let d = Disk::new();
+        // `dependency` as it is in the file.
+        let needs = |dependency: &str| {
+            let project = format!(r#"{{"type": "preset", "dependency": {dependency}}}"#);
+            let item = look_at(&d.item("Steam", "1", &project, &[]), None);
+            (trouble(&item).to_string(), item.needs)
+        };
+        for (dependency, id) in [
+            (r#""7""#, "7"),
+            ("7", "7"),
+            (r#""18446744073709551615""#, "18446744073709551615"),
+        ] {
+            let missing = (BASE_MISSING.to_string(), Some(id.to_string()));
+            assert_eq!(needs(dependency), missing, "{dependency}");
+        }
+        // What isn't an item's number is no help.
+        let odd = r#""" "0" "07" "+7" "7x" "../7" "18446744073709551616" -7 7.5 null [7]"#;
+        for dependency in odd.split(' ') {
+            let missing = (BASE_MISSING.to_string(), None);
+            assert_eq!(needs(dependency), missing, "{dependency}");
+        }
+        // One that is here isn't needed, whatever is wrong with it.
+        for (project, files, why) in [
+            ("{oops", &[][..], UNREADABLE),
+            (VIDEO, &[], DOWNLOADING),
+            (VIDEO, &["rain.mp4"], "none"),
+        ] {
+            d.item("Steam", "7", project, files);
+            assert_eq!(needs("7"), (why.into(), None));
         }
     }
 
@@ -1737,6 +1781,7 @@ mod tests {
                 updated: None,
                 size: None,
                 trouble: Some(GONE.into()),
+                needs: None,
                 play: None,
             }
         );
